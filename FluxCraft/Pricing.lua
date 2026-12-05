@@ -12,6 +12,100 @@ local function validAmount(value)
     return type(value) == "number" and value >= 0 and value < math.huge
 end
 
+function Pricing.CanAuctionOutput(itemID, itemLink)
+    local network = FluxCraft.Network
+    return itemID ~= nil and (not network or not network.CanAuctionItem or network.CanAuctionItem(itemID, itemLink) ~= false)
+end
+
+local function canUsePurchaseQuote(quote, itemID)
+    return type(quote) == "table" and quote.valid ~= false and not quote.stale and not quote.ageUnknown
+        and (quote.estimate == false or validAmount(quote.age))
+        and (not quote.itemID or quote.itemID == itemID) and quote.unit == "item" and quote.variantExact ~= false
+        and validAmount(quote.unitPrice) and quote.unitPrice > 0
+end
+
+function Pricing.CompareCraftPurchase(make, buy, quantity, estimated)
+    if not (validAmount(make) and validAmount(buy) and buy > 0 and validAmount(quantity) and quantity > 0) then return end
+    return {make = make, buy = buy, quantity = quantity, estimated = estimated == true,
+        cheaper = buy < make and "buy" or make < buy and "make" or "equal"}
+end
+
+function Pricing.CompareAuctionPurchase(make, itemID, quantity, quotes, depth, incomplete)
+    local planner = FluxCraft.Planner
+    if incomplete or not (planner and planner.DirectCost and validAmount(quantity) and quantity > 0) then return end
+    local key = tostring(itemID)
+    local observed = depth and (depth[itemID] or depth[key])
+    local quote = quotes and (quotes[itemID] or quotes[key])
+    if not observed and not canUsePurchaseQuote(quote, itemID) then return end
+    local buy, covered, evidence = planner.DirectCost(quotes, itemID, quantity, depth)
+    if not covered or covered < quantity or observed and (not evidence or not evidence.observed or not evidence.complete) then return end
+    return Pricing.CompareCraftPurchase(make, buy, quantity, not observed and quote.estimate ~= false)
+end
+
+-- Observed shortage or incomplete depth takes precedence over a cached auction price.
+function Pricing.PrepareAuctionPurchase(itemID, itemLink, settings, exact)
+    if not Pricing.CanAuctionOutput(itemID, itemLink) then return end
+    local logistics, planner = FluxCraft.Logistics, FluxCraft.Planner
+    local book = logistics and logistics.GetObservedAuctionBook and logistics.GetObservedAuctionBook(itemID)
+    if book then
+        if not book.complete then return end
+        local costAt = planner and planner.PrepareDirectCost({}, itemID, {[itemID] = book})
+        if not costAt then return end
+        return function(quantity)
+            local buy, covered, evidence = costAt(quantity)
+            if buy and covered == quantity and evidence.complete then return buy, false, nil, book end
+        end
+    end
+    local fallback
+    local checkedMarket
+    local function cachedPrice(quantity)
+        if not checkedMarket then
+            checkedMarket = true
+            local market = FluxCraft.MarketAdapter or FluxCraft.AuctionatorAdapter
+            local quote = market and market.GetQuote and market.GetQuote(itemID, itemLink,
+                settings and settings.provider, settings and settings.allowFallback)
+            if canUsePurchaseQuote(quote, itemID) then
+                local costAt = planner and planner.PrepareDirectCost and planner.PrepareDirectCost({[itemID] = quote}, itemID)
+                fallback = function(units)
+                    local buy, covered, evidence
+                    if costAt then
+                        buy, covered, evidence = costAt(units)
+                    else
+                        local bundle = validAmount(quote.bundleSize) and quote.bundleSize > 0 and quote.bundleSize or 1
+                        covered = math.ceil(units / bundle) * bundle
+                        if validAmount(quote.availableUnits) and quote.availableUnits < covered then return end
+                        buy = validAmount(quote.bundlePrice) and covered / bundle * quote.bundlePrice
+                            or covered * quote.unitPrice
+                    end
+                    if covered and covered >= units and (not exact or covered == units)
+                        and validAmount(buy) and buy > 0 and (not evidence or not evidence.observed or evidence.complete) then
+                        return buy, quote.estimate ~= false, quote
+                    end
+                end
+            end
+        end
+        if fallback then return fallback(quantity) end
+    end
+    if logistics and not logistics.GetObservedAuctionBook and logistics.GetObservedAuctionPrice then
+        return function(quantity)
+            local price, observed = logistics.GetObservedAuctionPrice(itemID, quantity)
+            if price or observed then
+                if price and price.complete == true and validAmount(price.quantity) and price.quantity >= quantity
+                    and (not exact or price.quantity == quantity) and validAmount(price.totalCopper)
+                    and price.totalCopper > 0 then return price.totalCopper, false end
+                return
+            end
+            return cachedPrice(quantity)
+        end
+    end
+    return cachedPrice
+end
+
+function Pricing.GetAuctionPurchaseEstimate(itemID, quantity, itemLink, settings)
+    local costAt = Pricing.PrepareAuctionPurchase(itemID, itemLink, settings)
+    if costAt then return costAt(quantity) end
+end
+
 local function validSaleQuote(quote, itemID)
     if type(quote) ~= "table" or quote.stale or quote.valid == false then return false end
     if quote.itemID and tostring(quote.itemID) ~= tostring(itemID) then return false end
@@ -35,6 +129,37 @@ function Pricing.OutputUnitCost(summary)
     end
 end
 
+local function expectedOutput(summary, profile)
+    if type(profile) ~= "table" or profile.bonusKnown ~= true or profile.bonusPossible ~= true
+        or profile.skillOutput or profile.bonusUnitsModifiers then return end
+    local casts, minimum, chance, bonus = summary.executions, profile.outputMin, profile.chance, profile.extraMin
+    if not (validAmount(casts) and casts > 0 and casts % 1 == 0
+        and validAmount(minimum) and minimum > 0 and minimum % 1 == 0 and profile.outputMax == minimum
+        and summary.output == casts * minimum and validAmount(chance) and chance > 0 and chance <= 1
+        and validAmount(bonus) and bonus > 0 and bonus % 1 == 0 and bonus == profile.extraMax
+        and (profile.possibleOutputMax == nil or profile.possibleOutputMax == minimum + bonus)) then return end
+    return summary.output + casts * chance * bonus
+end
+
+function Pricing.ExpectedOutputText(projection, canSell)
+    local expected = projection and projection.expected
+    if type(expected) ~= "table" or not validAmount(expected.output) then return end
+    local L = FluxCraft.L
+    local lines = {L.planExpectedOutput:format(expected.output)}
+    if validAmount(expected.costPerOutput) then
+        lines[#lines + 1] = L.planExpectedCost:format(Pricing.FormatCopper(expected.costPerOutput))
+    end
+    if canSell ~= false and type(expected.profit) == "number" and validAmount(math.abs(expected.profit)) then
+        lines[#lines + 1] = L.planExpectedProfit:format(Pricing.FormatProfit(expected.profit))
+    end
+    return table.concat(lines, "\n")
+end
+
+function Pricing.AcceptedExpectedOutputText(job, canSell)
+    local expected = Pricing.ExpectedOutputText(job and job.projection, canSell)
+    return expected and (FluxCraft.L.planExpectedQueued .. "\n" .. expected)
+end
+
 local function plannedSaleQuantity(summary)
     local output = summary and summary.output
     local requested = summary and summary.requested or output
@@ -42,12 +167,76 @@ local function plannedSaleQuantity(summary)
     return 0
 end
 
+function Pricing.GetMarketSaleProjection(itemID, itemLink, summary, requireExact)
+    local market = FluxCraft.MarketAdapter or FluxCraft.AuctionatorAdapter
+    if not (market and market.GetQuote and plannedSaleQuantity(summary) > 0
+        and Pricing.CanAuctionOutput(itemID, itemLink)) then return end
+    local logistics = FluxCraft.Logistics
+    local settings = logistics and logistics.GetSettings and logistics.GetSettings() or {}
+    local identity = requireExact and {itemLink = itemLink, requireExact = true} or itemLink
+    local quote = market.GetQuote(itemID, identity, settings.provider, settings.allowFallback)
+    if validSaleQuote(quote, itemID) and (not requireExact or quote.variantExact == true) then
+        return Pricing.Project({rootItemID = itemID, summary = summary}, {saleQuote = quote, outputLink = itemLink})
+    end
+end
+
+function Pricing.GetSelectedCraftProjection(output)
+    if type(output) ~= "table" or not validAmount(output.outputMin) or output.outputMin < 1 then return end
+    local market = FluxCraft.MarketAdapter or FluxCraft.AuctionatorAdapter
+    local logistics = FluxCraft.Logistics
+    local settings = logistics and logistics.GetSettings and logistics.GetSettings() or {}
+    local summary = {executions = 1, output = output.outputMin, requested = output.outputMin,
+        fullValue = 0, valueKnown = type(output.reagents) == "table"}
+    local materials = {}
+    local function quote(itemID, identity)
+        if market and market.GetQuote then return market.GetQuote(itemID, identity, settings.provider, settings.allowFallback) end
+    end
+    for _, reagent in ipairs(output.reagents or {}) do
+        local price = quote(reagent.itemID)
+        local unit = validSaleQuote(price, reagent.itemID) and price.variantExact ~= false and price.unitPrice or nil
+        local cost = unit and unit * reagent.quantity
+        summary.fullValue = summary.fullValue + (cost or 0)
+        if not cost then summary.valueKnown = false end
+        materials[#materials + 1] = {itemID = reagent.itemID, required = reagent.quantity, nativePreview = true,
+            fullValue = cost, displayUnitPrice = unit}
+    end
+    if not summary.valueKnown then summary.fullValue = nil end
+
+    local saleQuote
+    local link = output.hyperlink
+    if output.qualityGuaranteed and type(link) == "string" and Pricing.CanAuctionOutput(output.itemID, link) then
+        local exact = not output.distinctQualityItemID
+        local variant = exact and {itemLink = link, requireExact = true, variantKey = link:match("|H(item:[^|]+)|h")} or link
+        local price = quote(output.itemID, variant)
+        if validSaleQuote(price, output.itemID) and price.variantExact ~= false and (not exact or price.variantExact == true) then
+            saleQuote = price
+        end
+    end
+    local projection = Pricing.Project({rootItemID = output.itemID, summary = summary},
+        {saleQuote = saleQuote, outputLink = link, outputProfile = output.profile})
+    return summary, (saleQuote or projection.expected) and projection or nil, materials
+end
+
 function Pricing.AcceptedJobProjection(job)
-    local gross = job and job.projection and job.projection.estimatedGrossSaleProceeds
-    if not validAmount(gross) then return nil end
+    if not job or job.outputKind == "enchant" then return end
+    local gross = job.projection and job.projection.estimatedGrossSaleProceeds
     local summary = job.summary
+    local sale = job.projection and job.projection.saleAssumptions or {}
+    local link = sale.itemLink
+    if job.rootItemID and not link and job.rootRecipeId then
+        local catalog = FluxCraft.Catalog
+        local recipe = catalog and catalog.Get and catalog.Get(job.rootRecipeId)
+        if recipe and recipe.outputItemID == job.rootItemID
+            and (not recipe.qualityID or job.goal and job.goal.outputVariant == recipe.outputVariantKey) then link = recipe.outputLink end
+    end
+    if job.rootItemID and not Pricing.CanAuctionOutput(job.rootItemID, link) then return end
+    if not validAmount(gross) then
+        local exactVariant = type(job.rootRecipeId) == "string"
+            and (job.rootRecipeId:match("^level:%d+:%d+$") or job.rootRecipeId:match("^quality:%d+:%d+$"))
+        if exactVariant and not link then return end
+        return Pricing.GetMarketSaleProjection(job.rootItemID, link, summary, exactVariant ~= nil and exactVariant ~= false)
+    end
     local cost = summary and summary.valueKnown ~= false and summary.fullValue or nil
-    local sale = job.projection.saleAssumptions or {}
     local quantity = sale.quantity
     if not validAmount(quantity) or quantity == 0 then quantity = plannedSaleQuantity(summary) end
     local projection = {
@@ -62,6 +251,20 @@ function Pricing.AcceptedJobProjection(job)
     }
     projectProfit(projection, cost)
     return projection
+end
+
+function Pricing.QueueTotals(jobs)
+    local cost, output, profit = 0, 0, 0
+    for _, job in ipairs(jobs) do
+        local summary = job.summary
+        local value = summary and summary.valueKnown ~= false and summary.fullValue
+        cost = cost and validAmount(value) and cost + value or nil
+        output = output and summary and validAmount(summary.output) and output + summary.output or nil
+        local projection = profit and Pricing.AcceptedJobProjection(job)
+        local result = projection and projection.estimatedProfit
+        profit = type(result) == "number" and profit + result or nil
+    end
+    return cost, cost and output and output > 0 and cost / output or nil, profit
 end
 
 -- This is an estimate over the exact planner revision supplied by the caller.
@@ -88,7 +291,10 @@ function Pricing.Project(plan, options)
     local quote = options.saleQuote
     local market = options.market or standardAuctionMarket
     local saleUnits = plannedSaleQuantity(summary)
-    local gross = saleUnits > 0 and validSaleQuote(quote, plan and plan.rootItemID) and quote.unitPrice * saleUnits
+    local itemID = plan and plan.rootItemID
+    local gross = saleUnits > 0 and validSaleQuote(quote, itemID)
+        and Pricing.CanAuctionOutput(itemID or quote.itemID, options.outputLink or quote.itemLink or quote.requestedItemLink)
+        and quote.unitPrice * saleUnits
     if gross then
         projection.estimatedGrossSaleProceeds = gross
         projection.estimatedGrossSaleUnitPrice = quote.unitPrice
@@ -130,6 +336,20 @@ function Pricing.Project(plan, options)
         end
     end
 
+    local average = expectedOutput(summary, options.outputProfile)
+    if average and validAmount(average) then
+        local expected = {output = average}
+        projection.expected = expected
+        if summary.valueKnown ~= false and validAmount(summary.fullValue) then
+            expected.costPerOutput = summary.fullValue / average
+            if projection.estimatedNetSaleProceeds then
+                -- Value all produced units at the same quote and after-fee rate as the minimum.
+                local extraSales = (average - saleUnits) * quote.unitPrice * (1 - market.cutRate)
+                expected.profit = projection.estimatedNetSaleProceeds + extraSales - summary.fullValue
+            end
+        end
+    end
+
     local actual = options.actual
     if type(actual) == "table" and actual.complete == true
         and validAmount(actual.inputCost) and validAmount(actual.netProceeds) then
@@ -149,9 +369,12 @@ function Pricing.MaterialUnitPrice(node)
         return true
     end
     if node.ownedUsed and node.ownedUsed > 0 and not add(node.ownedUsed) then return nil end
+    if node.vendorSurplusUnits and not add(node.vendorSurplusUnits) then return nil end
+    if node.essenceSurplusUsed and not add(node.essenceSurplusUsed) then return nil end
     local purchases = node.purchases or {}
     for _, purchase in ipairs(purchases) do
-        if not add(purchase.purchased) then return nil end
+        local unitsUsed = purchase.materialValue ~= nil and purchase.required or purchase.purchased
+        if not add(unitsUsed) then return nil end
         if type(purchase.quote) == "table" and purchase.quote.isUnitPriceAverage then isUnitPriceAverage = true end
     end
     if #purchases == 0 and (node.buy or 0) > 0 and not add(node.purchased) then return nil end
@@ -160,24 +383,59 @@ function Pricing.MaterialUnitPrice(node)
         if not add(craft.outputQuantity) then return nil end
     end
     if #crafts == 0 and (node.craftCount or 0) > 0 then return nil end
+    units = units - (node.essenceSpare or 0)
     if units > 0 then return node.fullValue / units, isUnitPriceAverage or components > 1 end
 end
 
--- Current gold prices come from the qualified offers in the preview.
--- The owner's remembered and catalog terms are useful for display only.
-function Pricing.GetVendorPrice(itemID, acquisitions)
-    local best
-    for _, offer in ipairs(acquisitions and acquisitions[itemID] or {}) do
-        if offer.kind == "vendor" and offer.qualified == true and offer.itemID == itemID
-            and offer.unit == "item" and validAmount(offer.bundlePrice) and offer.bundlePrice > 0
-            and type(offer.bundleSize) == "number" and offer.bundleSize >= 1 then
-            local unitPrice = offer.bundlePrice / offer.bundleSize
-            if not best or unitPrice < best.unitPrice then
-                best = {unitPrice = unitPrice, bundlePrice = offer.bundlePrice, bundleSize = offer.bundleSize}
-            end
+-- Offer terms here are for pricing. The owner still requalifies every purchase.
+function Pricing.VendorIncrement(offer)
+    return offer.exactQuantity == true and 1 or offer.bundleSize
+end
+
+function Pricing.VendorOrderQuantity(offer, units)
+    local step = Pricing.VendorIncrement(offer)
+    return math.ceil(units / step) * step
+end
+
+function Pricing.VendorCost(offer, units)
+    local cost = units * offer.bundlePrice / offer.bundleSize
+    return offer.exactQuantity == true and math.ceil(cost) or cost
+end
+
+function Pricing.VendorAffordableQuantity(offer, units, budget)
+    local step = Pricing.VendorIncrement(offer)
+    units = math.min(units, offer.availableUnits or units)
+    if offer.bundlePrice > 0 then
+        units = math.min(units, math.floor(math.floor(budget) * offer.bundleSize / offer.bundlePrice))
+    end
+    return math.max(0, math.floor(units / step) * step)
+end
+
+function Pricing.GetVendorPrice(itemID, acquisitions, quantity)
+    local best, hasLive
+    local function consider(offer)
+        if type(offer) ~= "table" or offer.kind ~= "vendor" or offer.qualified ~= true
+            or offer.itemID ~= itemID or offer.unit ~= "item" or offer.valid == false or offer.stale or offer.estimate
+            or offer.extraCurrency and (type(offer.extraCurrency) ~= "table" or next(offer.extraCurrency))
+            or not validAmount(offer.bundlePrice) or offer.bundlePrice <= 0 or offer.bundlePrice % 1 ~= 0
+            or not validAmount(offer.bundleSize) or offer.bundleSize < 1 or offer.bundleSize % 1 ~= 0 then return end
+        hasLive = true
+        local units = Pricing.VendorOrderQuantity(offer, quantity or 1)
+        if offer.availableUnits ~= nil and (not validAmount(offer.availableUnits)
+            or offer.availableUnits % 1 ~= 0 or offer.availableUnits < units) then return end
+        local unitPrice = offer.bundlePrice / offer.bundleSize
+        if not best or unitPrice < best.unitPrice then
+            best = {itemID = itemID, unit = "item", source = "vendor", estimate = false, unitPrice = unitPrice,
+                bundlePrice = offer.bundlePrice, bundleSize = offer.bundleSize, availableUnits = offer.availableUnits,
+                exactQuantity = offer.exactQuantity == true or nil}
         end
     end
-    if best then return best end
+    if acquisitions then
+        for _, offer in ipairs(acquisitions[itemID] or {}) do consider(offer) end
+    elseif FluxVendorAuto and FluxVendorAuto.GetLogisticsOffer then
+        consider(FluxVendorAuto.GetLogisticsOffer(itemID))
+    end
+    if hasLive then return best end
     local owner = Flux and Flux.RestockPolicy
     if owner and owner.version == 1 and owner.GetVendorPriceEstimate then
         return owner.GetVendorPriceEstimate(itemID)
@@ -210,6 +468,13 @@ function Pricing.FormatCopper(amount)
     local silver = math.floor((rounded % 10000) / 100)
     local copper = rounded % 100
     return string.format("%s%dg %ds %dc", sign, gold, silver, copper)
+end
+
+function Pricing.BuyInsteadText(comparison)
+    if not comparison or comparison.cheaper ~= "buy" then return end
+    local L = FluxCraft.L
+    local format = comparison.estimated and L.craftBuyInsteadEstimate or L.craftBuyInstead
+    return format:format(Pricing.FormatCopper(comparison.buy), Pricing.FormatCopper(comparison.make))
 end
 
 local profitCoins = {

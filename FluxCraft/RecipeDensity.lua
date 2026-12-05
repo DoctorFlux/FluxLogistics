@@ -1,8 +1,7 @@
 local _, FC = ...
-local RecipeDensity = {}
+local RecipeDensity = {WorkbenchRowHeight = 15}
 FC.RecipeDensity = RecipeDensity
 
-local recipeHeight = 15
 local overlays = {"SelectedOverlay", "HighlightOverlay"}
 
 local function isRecipe(node)
@@ -23,7 +22,7 @@ function RecipeDensity.Attach(recipeList)
 
     local function compactExtent(index, node)
         local extent = nativeExtent(index, node)
-        if isRecipe(node) and type(extent) == "number" then return math.min(recipeHeight, extent) end
+        if isRecipe(node) and type(extent) == "number" then return math.min(RecipeDensity.WorkbenchRowHeight, extent) end
         return extent
     end
 

@@ -68,7 +68,8 @@ function Comparison.Build(plan, catalog, inventory, quotes, characterKey, acquis
     local inspected = {}
     for _, node in ipairs(plan.tree.children) do
         local producers = catalog.byOutput and catalog.byOutput[node.itemID]
-        if producers and #producers > 0 and not inspected[node.itemID] then
+        if not inspected[node.itemID] and (producers and #producers > 0
+            or FC.Essences and FC.Essences.FromOutput(node.itemID)) then
             inspected[node.itemID] = true
             local entry = Comparison.BuildForNode(plan, node, observations, characterKey)
             result.intermediates[#result.intermediates + 1] = entry

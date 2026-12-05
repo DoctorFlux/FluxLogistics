@@ -1,8 +1,15 @@
 local saleTemplate = "A buyer has been found for your auction of %s."
 local unpackValues = table.unpack or unpack
+local packValues = table.pack or function(...) return {n = select("#", ...), ...} end
 
-local function fixture(client, legacy, savedListings)
-    local state = {messages = {}, events = {}, timers = {}, owned = {}, inbox = {}, secrets = {}, now = 10000}
+local function loadInEnvironment(path, env)
+    local chunk = assert(loadfile(path, "t", env))
+    if setfenv then setfenv(chunk, env) end
+    return chunk
+end
+
+local function fixture(client, legacy, savedListings, noChat)
+    local state = {messages = {}, events = {}, timers = {}, owned = {}, inbox = {}, secrets = {}, payouts = {}, now = 10000}
     local env = setmetatable({}, {__index = _G})
     env._G = env
     env.FluxLogisticsAuctionSalesDB = savedListings
@@ -64,10 +71,11 @@ local function fixture(client, legacy, savedListings)
     env.AuctionHouseFrame = {IsShown = function() return state.auctionVisible end}
     env.GetNumAuctionItems = function(kind)
         assert(kind == "owner")
-        return #state.owned, #state.owned
+        return #state.owned, state.ownedTotal or #state.owned
     end
     env.GetAuctionItemInfo = function(kind, index)
         assert(kind == "owner")
+        state.ownedReads = (state.ownedReads or 0) + 1
         local row = state.owned[index]
         return row.name, 0, row.quantity, 1, true, 0, "", 0, 0, row.buyoutAmount,
             row.bidAmount, "Buyer", "Buyer-Realm", "Seller", "Seller-Realm", row.status, row.itemKey.itemID
@@ -75,6 +83,8 @@ local function fixture(client, legacy, savedListings)
     env.GetAuctionItemLink = function(_, index) return state.owned[index].itemLink end
     env.GetAuctionItemTimeLeft = function() return 3000 end
     env.GetInboxNumItems = function() return #state.inbox, #state.inbox end
+    env.InboxFrame = {}
+    env.OpenMailFrame = {IsVisible = function() return state.letterOpen == true end}
     env.GetInboxHeaderInfo = function(index)
         local invoice = state.inbox[index]
         local attachedMoney = invoice.attachedMoney or (invoice.kind == "seller_temp_invoice" and 0
@@ -93,7 +103,7 @@ local function fixture(client, legacy, savedListings)
 
     local chat = {}
     function chat:AddMessage(...)
-        state.messages[#state.messages + 1] = table.pack(...)
+        state.messages[#state.messages + 1] = packValues(...)
     end
     function chat:GetNumMessages() return #state.messages end
     function chat:GetMessageInfo(index)
@@ -103,7 +113,7 @@ local function fixture(client, legacy, savedListings)
     function chat:TransformMessages(predicate, transform)
         for index, message in ipairs(state.messages) do
             if predicate(unpackValues(message, 1, message.n)) then
-                state.messages[index] = table.pack(transform(unpackValues(message, 1, message.n)))
+                state.messages[index] = packValues(transform(unpackValues(message, 1, message.n)))
             end
         end
     end
@@ -116,7 +126,7 @@ local function fixture(client, legacy, savedListings)
         end
         state.messages = remaining
     end
-    env.DEFAULT_CHAT_FRAME = chat
+    if not noChat then env.DEFAULT_CHAT_FRAME = chat end
     env.CHAT_FRAMES = {"ChatFrame1"}
     env.ChatFrame1 = chat
     env.hooksecurefunc = function(owner, method, callback)
@@ -130,9 +140,14 @@ local function fixture(client, legacy, savedListings)
     function state:emit(event, ...)
         if event == "AUCTION_HOUSE_SHOW" then self.auctionVisible = true end
         if event == "AUCTION_HOUSE_CLOSED" then self.auctionVisible = false end
+        if event == "MAIL_CLOSED" then self.letterOpen = false end
         for _, frame in ipairs(self.events) do
             if frame.registered[event] then frame:OnEvent(event, ...) end
         end
+    end
+    function state:openLetter(index)
+        env.InboxFrame.openMailID = index
+        self.letterOpen = index ~= nil
     end
     function state:advance(seconds)
         local untilTime, passes = self.now + seconds, 0
@@ -167,8 +182,14 @@ local function fixture(client, legacy, savedListings)
     function addon:On(event, callback)
         if event == "READY" then callback(self) end
     end
-    assert(loadfile("FluxCraft/Locale.lua", "t", env))("FluxLogistics", addon)
-    assert(loadfile("FluxCraft/AuctionSales.lua", "t", env))("FluxLogistics", addon)
+    function addon:Emit(event, payload)
+        local observed = state.payouts[event] or {}
+        state.payouts[event] = observed
+        observed[#observed + 1] = payload
+    end
+    loadInEnvironment("FluxCraft/Locale.lua", env)("FluxLogistics", addon)
+    loadInEnvironment("FluxCraft/AuctionSales.lua", env)("FluxLogistics", addon)
+    state.auctionSales = addon.AuctionSales
     state:emit("ADDON_LOADED", "FluxLogistics")
     state:emit("PLAYER_LOGIN")
     return state
@@ -284,6 +305,47 @@ for _, client in ipairs({"classic", "anniversary", "era"}) do
 end
 
 do
+    local sales = fixture("forever", true)
+    local auction = row(55, "Free Action Potion", 5, 12000)
+    auction.status = 0
+    sales.owned = {auction}
+    sales:emit("AUCTION_HOUSE_SHOW")
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    sales:flush()
+
+    auction.status = 1
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    sales:flush()
+    sales:advance(1)
+    sales:notice("Free Action Potion", nil, true)
+    sales:advance(60)
+    assertSale(sales.messages[1], "Free Action Potion", 5, 11400, true, 2280)
+    assert(sales.messages[1][1]:find("amount(11400) incoming", 1, true), sales.messages[1][1])
+
+    sales:notice("Free Action Potion", nil, true)
+    sales:advance(60)
+    assert(sales.messages[2][1]:find("payout pending", 1, true), "a later sale reused a claimed owned row")
+end
+
+do
+    local sales = fixture("forever", true)
+    sales:emit("AUCTION_HOUSE_SHOW")
+    for id = 1, 250 do
+        local listing = row(id, "Material " .. id, 1, 200)
+        listing.status = 0
+        sales.owned[id] = listing
+    end
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    assert(sales.ownedReads == 250 and #sales:savedListings() == 250,
+        "legacy owned rows feed the active cache and sale observer in one pass")
+    local saved = sales:savedListings()
+    sales.owned[250], sales.ownedTotal = nil, 250
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    assert(sales.ownedReads == 499 and sales:savedListings() == saved,
+        "legacy partial results still observe visible rows and retain the complete cache")
+end
+
+do
     local sales = fixture("forever", false)
     sales:notice("Runecloth", nil, true)
     sales:advance(75 * 60)
@@ -294,6 +356,39 @@ do
     sales:flush()
     assert(#sales.messages == 1, "delivered sale proceeds should update the original line")
     assertSale(sales.messages[1], "Runecloth", 12, 23780)
+end
+
+do
+    local sales = fixture("forever", false)
+    local id = 101
+    local payoutMinute = (math.floor(sales.now / 60) + 60) % 1440
+    sales.inbox = {{kind = "seller_temp_invoice", name = "Dream Dust", quantity = 1, total = 24000,
+        deposit = 280, cut = 1200, eta = payoutMinute}}
+    sales:emit("MAIL_SHOW")
+    sales:emit("MAIL_INBOX_UPDATE")
+    sales:flush()
+    sales:advance(1)
+    sales:notice("Dream Dust", id, true)
+    sales:advance(60)
+    assertSale(sales.messages[1], "Dream Dust", 1, 23080)
+    for _ = 1, 2 do sales:emit("MAIL_INBOX_UPDATE"); sales:flush() end
+    local quotes = sales.payouts.AUCTION_EXPECTED_PAYOUT
+    assert(#quotes == 1 and quotes[1].auctionID == id and quotes[1].payoutCopper == 23080,
+        "a temporary invoice must emit one auction-linked exact quote")
+    assert(not sales.payouts.AUCTION_CONFIRMED_PAYOUT, "a temporary invoice must leave the sale unsettled")
+    assertSale(sales.messages[1], "Dream Dust", 1, 23080)
+    assert(sales.messages[1][1]:find("amount(23080) incoming", 1, true), sales.messages[1][1])
+
+    sales:advance(59 * 60)
+    sales.inbox[1] = {name = "Dream Dust", quantity = 1, total = 24000,
+        deposit = 260, cut = 1210, attachedMoney = 23050}
+    for _ = 1, 2 do sales:emit("MAIL_INBOX_UPDATE"); sales:flush() end
+    local payouts = sales.payouts.AUCTION_CONFIRMED_PAYOUT
+    assert(payouts and #payouts == 1 and payouts[1].auctionID == id and payouts[1].payoutCopper == 23050
+        and payouts[1].deposit == 260 and payouts[1].cut == 1210,
+        "a unique paid invoice must reconcile after the temporary quote and ignore repeated refreshes")
+    assertSale(sales.messages[1], "Dream Dust", 1, 23050)
+    assert(not sales.messages[1][1]:find("incoming", 1, true), sales.messages[1][1])
 end
 
 do
@@ -410,7 +505,7 @@ end
 do
     local sales = fixture("forever", false)
     local oldLine = saleTemplate:format("Thorium Ore")
-    sales.messages[1] = table.pack(oldLine, 1, 1, 0, 7)
+    sales.messages[1] = packValues(oldLine, 1, 1, 0, 7)
     local payoutMinute = (math.floor(sales.now / 60) + 60) % 1440
     sales:notice("Thorium Ore", nil, true)
     sales:notice("Thorium Ore", nil, false)
@@ -431,6 +526,73 @@ do
     assert(#sales.messages == 2, "a complete set of invoices should update the existing summary")
     assertSale(sales.messages[2], "Thorium Ore", 6, 13300, false, nil)
     assert(sales.messages[2][1]:find("~amount(2217) avg/ea", 1, true), sales.messages[2][1])
+    assert(sales.messages[2][1]:find("amount(13300) incoming", 1, true), sales.messages[2][1])
+
+    sales:advance(59 * 60)
+    sales.inbox[2] = {name = "Thorium Ore", quantity = 4, total = 10000, cut = 500, deposit = 60}
+    sales:emit("MAIL_INBOX_UPDATE")
+    sales:flush()
+    assert(sales.messages[2][1]:find("amount(13300) incoming", 1, true),
+        "a mixed invoice set should not finalize an ambiguous group")
+
+    sales.inbox = {
+        sales.inbox[2],
+        {name = "Thorium Ore", quantity = 2, total = 4000, cut = 200, deposit = 30},
+    }
+    sales:emit("MAIL_INBOX_UPDATE")
+    sales:flush()
+    assert(#sales.messages == 2, "delivered group payouts should update the original line")
+    assertSale(sales.messages[2], "Thorium Ore", 6, 13390)
+    assert(not sales.messages[2][1]:find("incoming", 1, true), sales.messages[2][1])
+end
+
+do
+    local legacy = fixture("forever", true, {{auctionID = 33, itemID = 1002, quantity = 1, expires = 30000}})
+    local api = legacy.auctionSales
+    assert(api.SupportsLegacyInvoiceReview() and not api.GetOwnedLot(33), "legacy must not reuse a modern cached auction ID")
+    local invoice = {name = "Strange Dust", total = 500, quantity = 2, deposit = 10, cut = 25, daysLeft = 29.5}
+    legacy.inbox[1] = invoice
+    legacy:openLetter(1)
+    assert(not api.GetOpenLegacyInvoice(), "the selected native letter must be in an open mailbox")
+    legacy:emit("MAIL_SHOW")
+    local review = assert(api.GetOpenLegacyInvoice())
+    assert(review.name == "Strange Dust" and review.quantity == 2 and review.payoutCopper == 485
+        and review.deposit == 10 and review.cut == 25)
+    assert(api.RecheckLegacyInvoice(review))
+    legacy:openLetter(nil)
+    assert(not api.RecheckLegacyInvoice(review), "closing the invoice must invalidate its review")
+    legacy:openLetter(1)
+    legacy:emit("MAIL_INBOX_UPDATE")
+    assert(not api.RecheckLegacyInvoice(review), "an inbox update invalidates the volatile letter selection")
+    invoice.kind = "seller_temp_invoice"
+    assert(not api.GetOpenLegacyInvoice(), "future payment is not a final receipt")
+    invoice.kind, invoice.attachedMoney = "seller", 480
+    assert(not api.GetOpenLegacyInvoice(), "inconsistent attached amount is not a verified receipt")
+    invoice.attachedMoney, invoice.quantity = nil, nil
+    assert(not api.GetOpenLegacyInvoice(), "unknown native quantity stays unknown")
+    invoice.quantity = 2
+    local indistinguishable = {}
+    for key, value in pairs(invoice) do indistinguishable[key] = value end
+    legacy.inbox[2] = indistinguishable
+    assert(not api.GetOpenLegacyInvoice(), "same-timestamp indistinguishable receipts stay unresolved")
+    indistinguishable.daysLeft = 29.49
+    assert(api.GetOpenLegacyInvoice(), "different receipt windows are independently reviewable")
+    legacy:openLetter(2)
+    assert(not api.RecheckLegacyInvoice(review), "another selection cannot consume the previous review")
+
+    local modern = fixture("retail", false, {{auctionID = 33, itemID = 1002, quantity = 1, expires = 30000}})
+    modern.inbox[1] = invoice
+    modern:openLetter(1)
+    modern:emit("MAIL_SHOW")
+    assert(not modern.auctionSales.SupportsLegacyInvoiceReview() and not modern.auctionSales.GetOpenLegacyInvoice())
+    local lot = assert(modern.auctionSales.GetOwnedLot(33))
+    assert(lot.auctionID == 33 and lot.itemID == 1002 and lot.quantity == 1)
+
+    local mailOnly = fixture("era", true, nil, true)
+    mailOnly.inbox[1] = invoice
+    mailOnly:openLetter(1)
+    mailOnly:emit("MAIL_SHOW")
+    assert(mailOnly.auctionSales.GetOpenLegacyInvoice(), "legacy invoice review is independent of chat capabilities")
 end
 
 print("auction sale chat fixtures passed")

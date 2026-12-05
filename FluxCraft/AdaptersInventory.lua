@@ -9,7 +9,7 @@ ns.InventoryAdapter = Adapter
 local listenerKey = "FluxCraft.Inventory"
 local boundInventory
 local onChange
-local revision = 0
+local revision, nonBagRevision = 0, 0
 local sourceGeneration = 0
 local lastSource
 
@@ -18,13 +18,21 @@ local function Inventory()
     return flux and flux.Inventory or nil
 end
 
-local function Status()
-    local inv = Inventory()
+local unavailable = "FluxUI inventory unavailable"
+
+local function Readiness(inv)
     if not inv or type(inv.GetCount) ~= "function" then
-        return { ready = false, reliable = false, source = "none", reason = "FluxUI inventory unavailable" }
+        return nil, false, unavailable
     end
     local ready = type(inv.IsReady) == "function" and inv.IsReady() == true
     local reliable = ready and (type(inv.IsReliable) ~= "function" or inv.IsReliable() == true)
+    local reason = not ready and "FluxUI inventory initializing" or not reliable and "FluxUI inventory settling" or nil
+    return ready, reliable, reason
+end
+
+local function Status(inv)
+    local ready, reliable, reason = Readiness(inv)
+    if ready == nil then return {ready = false, reliable = false, source = "none", reason = reason} end
     local source = type(inv.GetSource) == "function" and inv.GetSource() or "none"
     local bagGeneration = type(inv.GetSnapshotGeneration) == "function"
         and (tonumber(inv.GetSnapshotGeneration("bags")) or 0) or 0
@@ -35,23 +43,30 @@ local function Status()
         bagGeneration = bagGeneration,
         sourceGeneration = sourceGeneration,
         revision = revision,
-        reason = not ready and "FluxUI inventory initializing"
-            or not reliable and "FluxUI inventory settling" or nil,
+        reason = reason,
     }
 end
 
 function Adapter.GetStatus()
-    return Status()
+    return Status(Inventory())
 end
 
 function Adapter.GetRevision()
-    local status = Status()
+    local status = Status(Inventory())
     return tostring(status.source) .. ":" .. tostring(status.sourceGeneration)
         .. ":" .. tostring(status.bagGeneration) .. ":" .. tostring(status.revision)
 end
 
+-- A repeated bag notification can share the same published snapshot. Mail
+-- verification and other inventory regions must still invalidate the plan.
+function Adapter.GetPlanningRevision()
+    local status = Status(Inventory())
+    return tostring(status.source) .. ":" .. status.sourceGeneration .. ":" .. status.bagGeneration
+        .. ":" .. tostring(status.reliable) .. ":" .. (status.bagGeneration > 0 and nonBagRevision or revision)
+end
+
 local function HandleChange(ctx)
-    local status = Status()
+    local status = Status(Inventory())
     if status.source ~= lastSource then
         lastSource = status.source
         sourceGeneration = sourceGeneration + 1
@@ -59,6 +74,10 @@ local function HandleChange(ctx)
         status.handover = true
     end
     revision = revision + 1
+    local regions = ctx and ctx.regions
+    if not regions or not regions.bags or regions.mail or regions.bank or regions.warband or regions.professions then
+        nonBagRevision = nonBagRevision + 1
+    end
     status.revision = revision
     if type(onChange) == "function" then
         onChange(status, ctx)
@@ -71,20 +90,21 @@ function Adapter.Start(callback)
     end
     local inv = Inventory()
     if not inv or type(inv.Register) ~= "function" or type(inv.GetCount) ~= "function" then
-        return false, "FluxUI inventory unavailable"
+        return false, unavailable
     end
-    if boundInventory and boundInventory ~= inv and type(boundInventory.Unregister) == "function" then
+    local newInventory = boundInventory and boundInventory ~= inv
+    if newInventory and type(boundInventory.Unregister) == "function" then
         boundInventory.Unregister(listenerKey)
     end
     boundInventory = inv
-    inv.Register(listenerKey, HandleChange, { tier = "light", regions = { "bags", "professions", "mail" } })
+    inv.Register(listenerKey, HandleChange, { tier = "light", regions = { "bags", "bank", "professions", "mail" } })
     local source = type(inv.GetSource) == "function" and inv.GetSource() or "none"
-    if source ~= lastSource then
+    if newInventory or source ~= lastSource then
         lastSource = source
         sourceGeneration = sourceGeneration + 1
         revision = revision + 1
     end
-    return true, Status()
+    return true, Status(inv)
 end
 
 function Adapter.Stop()
@@ -100,31 +120,96 @@ local bagsOnly = {
     mail = false, void = false, auctions = false, guild = false,
 }
 
+local function readable(value)
+    return not issecretvalue or not issecretvalue(value)
+end
+
+local function wholeCount(value)
+    return readable(value) and type(value) == "number" and value >= 0 and value < math.huge and value % 1 == 0
+end
+
 local function CarriedCount(inv, itemID)
     itemID = tonumber(itemID)
     if not itemID or itemID <= 0 then
         return nil, "invalid item ID"
     end
     local ok, count = pcall(inv.GetCount, itemID, bagsOnly)
-    if not ok or type(count) ~= "number" or count < 0 then
+    if not ok or not readable(count) or type(count) ~= "number" or count < 0 or count >= math.huge then
         return nil, "FluxUI count unavailable"
     end
     return math.floor(count), nil
 end
 
 function Adapter.Count(itemID)
-    local status = Status()
-    if not status.reliable then return nil, status.reason end
-    return CarriedCount(Inventory(), itemID)
+    local inv = Inventory()
+    local _, reliable, reason = Readiness(inv)
+    if not reliable then return nil, reason end
+    return CarriedCount(inv, itemID)
+end
+
+function Adapter.CraftVariantKey(itemID, link)
+    if not wholeCount(itemID) or itemID == 0 or not readable(link) or type(link) ~= "string" then return end
+    local payload = link:match("|H(item:[%d:%-]+)|h") or link:match("^(item:[%d:%-]+)$")
+    if not payload or tonumber(payload:match("^item:(%d+):") or payload:match("^item:(%d+)$")) ~= itemID then return end
+    -- Strip viewer level and specialization. Keep the item's context, bonuses and modifiers.
+    payload = payload:gsub("^(item:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*):[^:]*:[^:]*", "%1::")
+    return (payload:gsub(":+$", ""))
+end
+
+local function scanVariant(bags, container, itemID, variantKey)
+    local exact, total, seen = 0, 0, {}
+    if type(bags) ~= "table" or #bags == 0 then return end
+    for _, bag in ipairs(bags) do
+        if not readable(bag) or type(bag) ~= "number" or bag % 1 ~= 0 or seen[bag] then return end
+        seen[bag] = true
+        local slots = container.GetNumSlots(bag)
+        if not wholeCount(slots) then return end
+        for slot = 1, slots do
+            local info, empty = container.GetItemInfo(bag, slot)
+            if not readable(info) then return end
+            if info ~= nil then
+                if type(info) ~= "table" or not wholeCount(info.itemID) or info.itemID == 0 then return end
+                if info.itemID == itemID then
+                    local key = Adapter.CraftVariantKey(itemID, info.hyperlink)
+                    local count = info.stackCount
+                    if not key or not wholeCount(count) or count == 0 then return end
+                    if key == variantKey then exact = exact + count end
+                    total = total + count
+                end
+            elseif empty == false then
+                return
+            end
+        end
+    end
+    return exact, total
+end
+
+-- Confirm native slot detail against the selected inventory source before reporting carried variant units.
+function Adapter.CountVariant(itemID, variantKey)
+    if not variantKey or Adapter.CraftVariantKey(itemID, variantKey) ~= variantKey then return end
+    local flux = rawget(_G, "Flux")
+    local inv, container = flux and flux.Inventory, flux and flux.Container
+    local containers = inv and inv.Containers
+    local status = Status(inv)
+    if not (status.reliable and containers and type(containers.GetCarriedBagIDs) == "function"
+        and container and type(container.GetNumSlots) == "function" and type(container.GetItemInfo) == "function") then return end
+    local ok, bags = pcall(containers.GetCarriedBagIDs)
+    if not ok or not readable(bags) then return end
+    local scanned, exact, total = pcall(scanVariant, bags, container, itemID, variantKey)
+    if not scanned or exact == nil or total ~= CarriedCount(inv, itemID) then return end
+    local current = Status(Inventory())
+    if Inventory() ~= inv or not current.reliable or current.source ~= status.source
+        or current.sourceGeneration ~= status.sourceGeneration or current.bagGeneration ~= status.bagGeneration then return end
+    return exact
 end
 
 -- Returns a detached map. No direct Syndicator or FluxUI snapshot handles escape.
 function Adapter.Snapshot(itemIDs)
-    local status = Status()
+    local inv = Inventory()
+    local status = Status(inv)
     if not status.reliable then
         return nil, status.reason, status
     end
-    local inv = Inventory()
     local counts = {}
     if type(itemIDs) == "table" then
         for _, itemID in ipairs(itemIDs) do
@@ -149,12 +234,39 @@ function Adapter.Snapshot(itemIDs)
     else
         return nil, "FluxUI item snapshot unavailable", status
     end
-    local current = Status()
+    local currentInventory = Inventory()
+    local current = Status(currentInventory)
     if not current.reliable or current.source ~= status.source or current.sourceGeneration ~= status.sourceGeneration
-        or current.bagGeneration ~= status.bagGeneration or Inventory() ~= inv then
+        or current.bagGeneration ~= status.bagGeneration or currentInventory ~= inv then
         return nil, current.reason or "FluxUI inventory changed during capture", current
     end
     return counts, nil, status
+end
+
+-- Inbox observations describe this character's mail, separate from predicted deliveries.
+function Adapter.InformationalMailCount(itemID)
+    local inv = Inventory()
+    local mail = inv and inv.Mail
+    if not mail or type(mail.GetObservedCount) ~= "function" then return end
+    local ok, observed, cached = pcall(mail.GetObservedCount, itemID)
+    if not ok then return end
+    if wholeCount(observed) then return observed, false end
+    if wholeCount(cached) and cached > 0 then return cached, true end
+end
+
+-- Network inventory rows from another crafter are display-only observations.
+function Adapter.InformationalRecordedStock(itemID, actorKey, snapshot)
+    local bags, bank, mail = 0, 0, 0
+    local rows = snapshot and snapshot.byItem and snapshot.byItem[itemID]
+    for _, row in ipairs(rows or {}) do
+        if row.characterKey == actorKey and (row.status == "live" or row.status == "cached")
+            and wholeCount(row.quantity) then
+            if row.location == "bags" then bags = bags + row.quantity
+            elseif row.location == "bank" then bank = bank + row.quantity
+            elseif row.location == "mail" then mail = mail + row.quantity end
+        end
+    end
+    return bags, bank, mail
 end
 
 -- Cached bank stock is informational. The planner never calls this method.

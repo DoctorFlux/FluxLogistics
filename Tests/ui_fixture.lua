@@ -1,8 +1,9 @@
 local events, timers = {}, {}
+local unpack = table.unpack or unpack
 local methods = {}
 
 local function frame(parent)
-    return setmetatable({parent = parent, scripts = {}, hooks = {}, points = {}, shown = true,
+    return setmetatable({parent = parent, scripts = {}, hooks = {}, points = {}, pointOrder = {}, shown = true,
         alpha = 1, level = 10, text = "", width = 780, height = 595}, {__index = methods})
 end
 
@@ -16,8 +17,19 @@ function methods:HookScript(name, callback)
     table.insert(self.hooks[name], callback)
 end
 function methods:RegisterEvent(event) events[event] = self end
-function methods:SetPoint(key, ...) self.points[key] = {...} end
-function methods:ClearAllPoints() self.points = {} end
+function methods:SetPoint(key, ...)
+    if not self.points[key] then self.pointOrder[#self.pointOrder + 1] = key end
+    self.points[key] = {...}
+end
+function methods:ClearAllPoints() self.points, self.pointOrder = {}, {} end
+function methods:GetNumPoints() return #self.pointOrder end
+function methods:GetPoint(index)
+    local key = self.pointOrder[index or 1]
+    if not key then return end
+    local relative, relativeKey, x, y = unpack(self.points[key])
+    if type(relative) == "number" then return key, self.parent, key, relative, relativeKey or 0 end
+    return key, relative or self.parent, relativeKey or key, x or 0, y or 0
+end
 function methods:SetSize(w, h)
     if w == self.width and h == self.height then return end
     self.width, self.height = w, h
@@ -28,15 +40,38 @@ function methods:SetHeight(h) self:SetSize(self.width, h) end
 function methods:GetSize() return self.width, self.height end
 function methods:GetWidth() return self.width end
 function methods:GetHeight() return self.height end
-function methods:GetLeft() return self.left or 0 end
+function methods:GetLeft()
+    local point = self.trackPanelAnchors and self.points.TOPLEFT
+    if point and point[1] == UIParent and point[2] == "TOPLEFT" then return point[3] or 0 end
+    return self.left or 0
+end
 function methods:GetRight() return self:GetLeft() + self:GetWidth() end
-function methods:GetTop() return self.top or (self.parent and self.parent:GetTop()) or self.height end
+function methods:GetTop()
+    local point = self.trackPanelAnchors and self.points.TOPLEFT
+    if point and point[1] == UIParent and point[2] == "TOPLEFT" then return UIParent:GetTop() + (point[4] or 0) end
+    return self.top or (self.parent and self.parent:GetTop()) or self.height
+end
+function methods:GetBottom() return self:GetTop() - self:GetHeight() end
 function methods:SetScale(scale) self.scale = scale end
+function methods:GetScale() return self.scale or 1 end
 function methods:GetEffectiveScale() return (self.scale or 1) * (self.parent and self.parent:GetEffectiveScale() or 1) end
 function methods:GetFrameLevel() return self.level end
 function methods:SetFrameLevel(level) self.level = level end
+function methods:SetFrameStrata(strata) self.strata = strata end
+function methods:GetName() return self.name end
+function methods:GetAttribute(key) return self.attributes and self.attributes[key] end
+function methods:SetAttribute(key, value)
+    self.attributes = self.attributes or {}
+    self.attributes[key] = value
+end
 function methods:GetParent() return self.parent end
-function methods:SetStatusBarTexture(texture) self.statusBarTexture = texture end
+function methods:SetParent(parent) self.parent = parent end
+function methods:SetStatusBarTexture(texture)
+    self.statusBarTexture = texture
+    self.statusBarFill = self.statusBarFill or frame(self)
+    self.statusBarFill:SetTexture(texture)
+end
+function methods:GetStatusBarTexture() return self.statusBarFill end
 function methods:SetStatusBarColor(r, g, b) self.statusBarColor = {r, g, b} end
 function methods:SetMinMaxValues(minimum, maximum) self.minimum, self.maximum = minimum, maximum end
 function methods:SetValue(value) self.value = value end
@@ -47,6 +82,7 @@ function methods:SetText(value)
     self:Fire("OnTextChanged", false)
 end
 function methods:GetText() return self.text end
+function methods:GetStringWidth() return #tostring(self.text) * 6 end
 function methods:SetShown(shown)
     if shown == self.shown then return end
     self.shown = shown
@@ -59,22 +95,44 @@ function methods:IsVisible() return self.shown and (not self.parent or self.pare
 function methods:SetAlpha(value) self.alpha = value end
 function methods:GetAlpha() return self.alpha end
 function methods:SetEnabled(value) self.enabled = value end
+function methods:IsEnabled() return self.enabled ~= false end
 function methods:SetClipsChildren(value) self.clips = value end
+function methods:SetScrollChild(child) self.scrollChild = child end
+function methods:SetVerticalScroll(offset) self.verticalScroll = offset end
 function methods:CreateFontString() return frame(self) end
 function methods:CreateTexture() return frame(self) end
+function methods:SetFont(font, size, flags) self.font = {font, size, flags} end
+function methods:GetFont()
+    if self.font then return self.font[1], self.font[2], self.font[3] end
+    return "Fonts\\FRIZQT__.TTF", 11, ""
+end
+function methods:SetBlendMode(mode) self.blendMode = mode end
 function methods:HasFocus() return false end
 function methods:SetChecked(checked) self.checked = checked end
 function methods:GetChecked() return self.checked end
-for _, method in ipairs({"SetAllPoints", "SetColorTexture", "SetTexture", "SetWordWrap", "SetJustifyV",
-    "SetJustifyH", "SetAutoFocus", "EnableMouse", "EnableMouseWheel", "SetNumeric", "SetMaxLetters",
-    "RegisterForClicks", "SetClampedToScreen", "SetFrameStrata", "ClearFocus", "SetTextColor",
-    "SetNormalTexture", "SetHighlightTexture", "SetPushedTexture", "SetMovable", "RegisterForDrag",
-    "StartMoving", "StopMovingOrSizing", "SetBackdropColor", "SetBackdropBorderColor"}) do
+function methods:SetVertexColor(r, g, b, a) self.vertexColor = {r, g, b, a} end
+function methods:SetWordWrap(enabled) self.wordWrap = enabled end
+for _, method in ipairs({"SetAllPoints", "SetColorTexture", "SetTexture", "SetJustifyV",
+    "SetJustifyH", "SetAutoFocus", "EnableMouseWheel", "SetNumeric", "SetMaxLetters",
+    "RegisterForClicks", "SetClampedToScreen", "ClearFocus", "SetTextColor",
+    "SetNormalTexture", "SetHighlightTexture", "SetPushedTexture", "SetNormalFontObject", "SetHighlightFontObject",
+    "SetDisabledFontObject", "SetHitRectInsets",
+    "SetMovable", "RegisterForDrag", "StartMoving", "StopMovingOrSizing", "SetBackdropColor", "SetBackdropBorderColor"}) do
     methods[method] = function() end
 end
 function methods:SetTexture(texture) self.texture = texture end
+function methods:SetAtlas(atlas) self.atlas = atlas end
+function methods:EnableMouse(enabled) self.mouseEnabled = enabled end
+function methods:SetTexCoord(...) self.texCoord = {...} end
+function methods:SetOrientation(orientation) self.orientation = orientation end
+function methods:SetValueStep(step) self.valueStep = step end
+function methods:SetThumbTexture(texture) self.thumbTexture = texture end
 
-CreateFrame = function(_, _, parent) return frame(parent) end
+CreateFrame = function(_, name, parent)
+    local widget = frame(parent)
+    widget.name = name
+    return widget
+end
 UIParent = frame()
 UIParent:SetSize(1600, 900)
 SlashCmdList = {}
@@ -117,7 +175,8 @@ local function setup(target, savedUI, configure)
     }
     local snapshot = {recipesById = known, byOutput = {[100] = {11}, [200] = {22}, [110] = {33}},
         revision = 1, characterKey = ns.state.characterKey}
-    ns.Catalog = {Snapshot = function() return snapshot end, Get = function(id) return known[id] end}
+    ns.Catalog = {Snapshot = function() return snapshot end, Get = function(id) return known[id] end,
+        IsForeignSession = function() return false end}
     ns.Clients = {
         CurrentProfessionID = function() return 5 end,
         ListProfessions = function() return {{id = 5, name = "Tailoring", rank = 200}, {id = 6, name = "Other"}} end,
@@ -146,15 +205,25 @@ local function setup(target, savedUI, configure)
         return {[100] = {unitPrice = 100, unit = "item", provider = "Auctionator"}, [200] = 90, [300] = 1}
     end}
     GetServerTime = function() return 50 end
-    ProfessionsFrame, TradeSkillFrame = nil, nil
-    if target == "forever" then
+    ProfessionsFrame, TradeSkillFrame, CraftFrame, TradeSkillRankFrame = nil, nil, nil, nil
+    local modern = target == "forever" or target == "retail"
+    if modern then
         ProfessionsFrame = frame(UIParent)
         local page = frame(ProfessionsFrame)
         ProfessionsFrame.CraftingPage = page
         page.RecipeList = frame(page)
         page.RecipeList:SetWidth(304)
-        ProfessionsFrame.BookPage = frame(ProfessionsFrame)
-        ProfessionsFrame.BookPage:Hide()
+        if target == "retail" then
+            page.RecipeList:SetWidth(274)
+            ProfessionsFrame.MaximizeMinimize = frame(ProfessionsFrame)
+            ProfessionsFrame.SpecPage = frame(ProfessionsFrame)
+            ProfessionsFrame.OrdersPage = frame(ProfessionsFrame)
+            ProfessionsFrame.SpecPage:Hide()
+            ProfessionsFrame.OrdersPage:Hide()
+        else
+            ProfessionsFrame.BookPage = frame(ProfessionsFrame)
+            ProfessionsFrame.BookPage:Hide()
+        end
         page.SchematicForm = frame(page)
         page.SchematicForm.selectedID = 11
         page.SchematicForm.GetRecipeInfo = function(self)
@@ -163,16 +232,31 @@ local function setup(target, savedUI, configure)
         page.SchematicForm.Reagents = frame(page.SchematicForm)
         page.CreateButton = frame(page)
     else
-        TradeSkillFrame = frame(UIParent)
+        TradeSkillFrame = CreateFrame("Frame", "TradeSkillFrame", UIParent)
+        TradeSkillFrame:SetSize(384, 512)
+        TradeSkillFrame.trackPanelAnchors = true
+        TradeSkillListScrollFrame = CreateFrame("ScrollFrame", "TradeSkillListScrollFrame", TradeSkillFrame)
+        TradeSkillListScrollFrame:SetPoint("TOPLEFT", TradeSkillFrame, "TOPLEFT", 21, -73)
+        TradeSkillListScrollFrame:SetPoint("TOPRIGHT", TradeSkillFrame, "TOPRIGHT", -47, -73)
+        TradeSkillRankFrame = frame(TradeSkillFrame)
+        TradeSkillRankFrame:SetSize(304, 16)
+        TradeSkillRankFrame:SetPoint("TOPLEFT", TradeSkillFrame, "TOPLEFT", 49, -30)
+        TradeSkillRankFrame:SetStatusBarTexture("Fixture rank fill")
     end
     if configure then configure(ns) end
-    for _, name in ipairs({"Locale", "Queue", "Planner", "Pricing", "Comparison", "Book",
-        "Logistics", "RecipeList", "RecipeProfit", "Graph", "UI"}) do
+    for _, name in ipairs({"Locale", "CraftOutput", "Queue", "Planner", "Pricing", "Comparison", "Book",
+        "Logistics", "RecipeList", "RecipeDensity", "RecipeProfit", "Graph", "ClassicProfessionTabs", "ClassicNativeLayout",
+        "ClassicProfessions", "ClassicWindowMove", "ClassicRecipeDetails", "ClassicLinkedRecipes", "ClassicWorkbenchSkin",
+        "ClassicRecipeTracking", "UI"}) do
         assert(loadfile("FluxCraft/" .. name .. ".lua"))("FluxLogistics", ns)
     end
     assert(ns.Queue.Initialize(ns.state.char))
     ns:Emit("READY")
     flush()
+    if not modern then
+        if not (ns.UI.window and ns.UI.window:IsVisible()) then ns.UI.ShowWorkbench(true) end
+        flush()
+    end
     return ns, flush, stock, events
 end
 

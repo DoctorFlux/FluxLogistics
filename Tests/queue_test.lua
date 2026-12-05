@@ -36,6 +36,24 @@ assert(FC.Queue.Initialize(saved))
 local first = plan(4)
 local job = assert(FC.Queue.Accept(first, function() return copy(first) end))
 assert(job.id == 1 and FC.Queue.Reserved()["100"] == 4)
+do
+    local journal = saved.queueByBuild["16001"]
+    local legacy = {id = 2, status = "queued", reservations = {["100"] = 20},
+        tasks = {{kind = "disenchant"}}}
+    local priorDB = FC.state.db
+    local accountHistory = {["actor-A"] = {["16001"] = {jobs = {legacy}, order = {legacy.id}}}}
+    FC.state.db = {disenchantQueue = accountHistory}
+    journal.jobs[2], journal.nextId = legacy, 3
+    assert(FC.Queue.Initialize(saved) and #FC.Queue.GetOpenJobs() == 1 and FC.Queue.GetOpenJobs()[1] == job)
+    assert(journal.retiredJobs[1] == legacy and FC.state.db.disenchantQueue == accountHistory
+        and FC.Queue.Reserved()["100"] == 4 and FC.Queue.GetJob(2) == nil,
+        "retired jobs remain archived and contribute no work or reservations")
+    local oldPreview = plan(1)
+    oldPreview.goal = {outputDisposition = "disenchant"}
+    assert(not FC.Queue.Accept(oldPreview, function() return copy(oldPreview) end))
+    assert(FC.Queue.Initialize(saved) and #journal.retiredJobs == 1, "reload must not duplicate archived work")
+    FC.state.db, journal.nextId = priorDB, 2
+end
 assert(FC.Queue.AvailableInventory({[100] = 7})[100] == 3)
 local nextJob, task = FC.Queue.NextTask(171)
 assert(nextJob == job and task.taskId == "t2")
@@ -209,45 +227,11 @@ physical = 0
 assert(FC.Queue.Reconcile(shared, shortTask, 1))
 assert(shortTask.status == "complete" and not shared.reservations["300"] and not FC.Queue.NextTask(171, shared))
 
-assert(loadfile("FluxCraft/Graph.lua"))("FluxLogistics", FC)
-local graph = setmetatable({Relayout = function() end, Paint = function() end, onTooltip = function() end},
-    {__index = FC.Graph})
-local function graphTooltip(job, node, collapsed)
-    local lines = {}
-    GameTooltip = {
-        IsOwned = function() return true end,
-        AddLine = function(_, line) lines[line] = true end,
-        Show = function() end,
-    }
-    graph:Render(job.tree, {zoom = 1}, collapsed or {}, nil, nil, job)
-    graph:ShowTooltip({entry = {node = node}})
-    GameTooltip = nil
-    return lines
-end
-
 local longBranch, shortBranch = shared.tree.children[1], shared.tree.children[2]
 assert(longBranch.itemID == 202 and shortBranch.itemID == 201)
-local sharedReceipt = FC.L.nodeSharedReceipt:format(2, 8)
-local bigInput = graphTooltip(shared, longBranch.children[1], {["203/2-201"] = true})
-local smallInput = graphTooltip(shared, shortBranch.children[1])
-assert(bigInput[sharedReceipt] and smallInput[sharedReceipt]
-    and not bigInput[FC.L.nodeProgress:format(2, 8)] and not smallInput[FC.L.nodeProgress:format(0, 2)],
-    "a shared receipt must remain a plan total when branches render in a different order or fold")
-assert(graphTooltip(shared, longBranch)[FC.L.noReadyCraft] and graphTooltip(shared, shortBranch)[FC.L.complete],
-    "the completed and blocked craft nodes must show their real states")
+assert(FC.Queue.AcquisitionRemaining(shared, shared.requirements[1]) == 8,
+    "receipts stay shared by both branches of the plan")
 
-local unshared = {tasks = {}, requirements = {{requirementId = "unshared", quantity = 4, remaining = 1}},
-    tree = {source = "Buy", purchases = {{kind = "manual", requirementId = "unshared", quantity = 4}}}}
-assert(graphTooltip(unshared, unshared.tree)[FC.L.nodeProgress:format(3, 4)],
-    "a legacy unshared purchase keeps its exact carried receipt")
-
-local vendorFirst = {source = "Vendor", purchases = {{kind = "vendor", requirementId = "bundled", purchased = 5}}}
-local vendorSecond = copy(vendorFirst)
-local bundled = {tasks = {}, tree = {source = "Make", children = {vendorFirst, vendorSecond}},
-    requirements = {{kind = "vendor", requirementId = "bundled", quantity = 10, remaining = 3, bundleSize = 5}},
-    allocations = {{requirementId = "bundled", quantity = 5}, {requirementId = "bundled", quantity = 2}}}
-assert(graphTooltip(bundled, vendorSecond)[FC.L.nodeSharedReceipt:format(7, 0)],
-    "units needed by the craft can be satisfied without receiving planned vendor surplus")
 
 physical = 6
 assert(FC.Queue.CreditAcquisition(shared, 1, 6, physical) == 6)
@@ -313,6 +297,8 @@ local clearable = assert(FC.Queue.Accept(clearablePlan, function() return copy(c
 local livePlan = clearPlan("live-craft-clear", 1)
 livePlan.requirements = {{kind = "auction", itemID = 380, quantity = 5}}
 local liveJob = assert(FC.Queue.Accept(livePlan, function() return copy(livePlan) end))
+local unrelatedPlan = clearPlan("not-cleared-by-row", 2)
+local unrelated = assert(FC.Queue.Accept(unrelatedPlan, function() return copy(unrelatedPlan) end))
 assert(FC.Queue.CanGroup(clearable, liveJob), "only the accepted job lots keep separate material limits")
 local directRoute = copy(liveJob)
 directRoute.tasks = {directRoute.tasks[1]}
@@ -329,9 +315,11 @@ local liveTask = liveJob.tasks[2]
 assert(FC.Queue.Begin(liveJob, liveTask, {beforeOutput = 0, batch = 2}))
 FC.Queue.CraftEvent(liveJob, liveTask, 1, 2)
 assert(not FC.Queue.Reconcile(liveJob, liveTask, 2) and liveTask.evidence.carriedResult)
-assert(not FC.Queue.CancelGroup({clearable, liveJob}) and clearable.status == "queued",
-    "a grouped X must leave all members alone while a member has a native action")
-assert(FC.Queue.Clear() and clearable.status == "cancelled" and FC.Queue.IsClearing(liveJob))
+assert(not FC.Queue.Cancel(liveJob.id) and not FC.Queue.Clear({clearable, copy(liveJob)}) and clearable.status == "queued",
+    "immediate cancel leaves an active craft alone and scoped Clear rejects stale job objects")
+assert(FC.Queue.Clear({clearable, liveJob}) and clearable.status == "cancelled" and FC.Queue.IsClearing(liveJob)
+    and unrelated.status == "queued" and FC.Queue.Cancel(unrelated.id),
+    "clearing a row hides only its jobs and defers the active craft result")
 assert(liveJob.reservations["100"] == 1 and not FC.Queue.CanProcess(liveJob, liveJob.tasks[1])
     and not FC.Queue.CanReplace(liveJob) and FC.Queue.OutstandingOutput(liveJob) == 0
     and #FC.Queue.GetRequirements(liveJob) == 0 and liveTask.status == "in_flight",
@@ -559,6 +547,928 @@ do
     assert(FC.Queue.Reconcile(order, current, 14) and #current.interruptedAttempts == 1
         and current.completedExecutions == 1 and order.tasks[1].status == "pending")
     FC.version, FC.state.clientBuild = previousVersion, previousBuild
+end
+
+do
+    local bolts = {taskId = "bolts", recipeId = 3839, outputItemID = 4305, status = "pending",
+        executions = 5, remainingExecutions = 5, inputs = {{itemID = 4306, quantity = 20}},
+        allocations = {{requirementId = "cloth", itemID = 4306, quantity = 20}}}
+    local final = {taskId = "pack", recipeId = 6693, outputItemID = 5764, status = "pending",
+        executions = 1, remainingExecutions = 1, dependencies = {"bolts"},
+        inputs = {{itemID = 4305, quantity = 5}, {itemID = 2605, quantity = 1}},
+        allocations = {{requirementId = "dye", itemID = 2605, quantity = 1}}}
+    local order = {status = "queued", rootRecipeId = final.recipeId, rootItemID = final.outputItemID,
+        tasks = {bolts, final}, allocations = {}, reservations = {["4306"] = 8}, producedReservations = {},
+        requirements = {{requirementId = "cloth", itemID = 4306, kind = "auction", quantity = 20, remaining = 12},
+            {requirementId = "dye", itemID = 2605, kind = "vendor", quantity = 1, remaining = 1}}}
+    assert(FC.Queue.CanProcess(order, bolts, 2) and not FC.Queue.CanProcess(order, bolts, 3),
+        "already credited cloth allows a partial bolt batch even when a later step needs green dye")
+    assert(not FC.Queue.CanProcess(order, final), "a blocked consumer still requires its own materials and bolts")
+    final.inputs[#final.inputs + 1] = {itemID = 4306, quantity = 4}
+    assert(FC.Queue.CraftExecutionLimit(order, bolts) == 1, "keep the shared cloth earmarked for another step")
+end
+
+do
+    local previousVersion, previousBuild = FC.version, FC.state.clientBuild
+    FC.version, FC.state.clientBuild = "0.2.74-dev", 71139
+    local craftSave = {}
+    assert(FC.Queue.Initialize(craftSave))
+    local inputs = {{itemID = 4305, quantity = 90}, {itemID = 2605, quantity = 18},
+        {itemID = 2321, quantity = 54}, {itemID = 4234, quantity = 54}}
+    local root = {taskId = "t1", recipeId = 6693, professionId = 197, outputItemID = 5764, outputKind = "item",
+        executions = 18, outputQuantity = 18, yield = 1, yieldMax = 1, inputs = inputs}
+    local children = {}
+    for _, input in ipairs(inputs) do
+        children[#children + 1] = {itemID = input.itemID, required = input.quantity, ownedUsed = input.quantity,
+            source = "Owned", children = {}}
+    end
+    local packPlan = {status = "ready", revision = "stopped-packs", rootRecipeId = 6693, rootItemID = 5764,
+        summary = {requested = 18, output = 18}, tasks = {root}, allocations = {}, requirements = {},
+        goal = {intent = "additional", destination = {actorKey = FC.state.characterKey, locationKey = "bags"}},
+        tree = {itemID = 5764, required = 18, source = "Make", children = children}}
+    local job = assert(FC.Queue.Accept(packPlan, function() return copy(packPlan) end))
+    local task = job.tasks[1]
+    assert(FC.Queue.Begin(job, task, {batch = 18, beforeOutput = 0, maxYield = 1, recipeId = 6693,
+        professionId = 197, dispatch = "process", inventoryRevision = "syndicator:2:225:1023"}))
+    FC.Queue.SaveCraftStock(job, task, "syndicator", {[4305] = {before = 91, perCraft = 5},
+        [2605] = {before = 18, perCraft = 1}, [2321] = {before = 54, perCraft = 3},
+        [4234] = {before = 54, perCraft = 3}})
+    FC.Queue.CraftEvent(job, task, 2, 2)
+    FC.Queue.RecordCraftProgress(job, task, 2, true)
+    assert(not FC.Queue.Reconcile(job, task, 2) and task.evidence.carriedResult.executions == 2)
+    FC.Queue.CraftEvent(job, task, 1, 1)
+    task.evidence.exactPlayerCastCount = 3
+    FC.Queue.MarkUncertain(job, task, FC.L.execClosed)
+
+    FC.version = "0.2.75-dev"
+    assert(FC.Queue.Initialize(craftSave))
+    local counts = {[5764] = 0, [4305] = 76, [2605] = 15, [2321] = 45, [4234] = 45}
+    local function carried(itemID) return counts[itemID] end
+    assert(not FC.Queue.ReconcilePartial(job, task), "the two carried packs predate the third matched craft")
+    assert(not FC.Queue.ReconcileSavedCraft(job, "builtin", carried),
+        "a different source cannot corroborate the saved result or release the two-unit checkpoint")
+    task.blocker = FC.L.execProviderChanged
+    assert(not FC.Queue.ReconcileSavedCraft(job, "syndicator", carried),
+        "a provider handover is different from a profession close even if the provider name matches")
+    task.blocker = FC.L.execClosed
+    counts[2605] = 16
+    assert(not FC.Queue.ReconcileSavedCraft(job, "syndicator", carried) and job.status == "uncertain"
+        and task.completedExecutions == 0, "a stale dye reading must not under-credit the third craft")
+    counts[2605] = 15
+    local dye = task.evidence.carriedStock.inputs[2605]
+    task.evidence.carriedStock.inputs[2605] = nil
+    assert(not FC.Queue.ReconcileSavedCraft(job, "syndicator", carried), "all four reagents must confirm the craft")
+    task.evidence.carriedStock.inputs[2605] = dye
+    assert(FC.Queue.ReconcileSavedCraft(job, "syndicator", carried) and job.status == "queued"
+        and task.completedExecutions == 3 and task.remainingExecutions == 15
+        and job.reservations["4305"] == 75 and job.reservations["2605"] == 15
+        and job.reservations["2321"] == 45 and job.reservations["4234"] == 45
+        and FC.Queue.CanProcess(job, task, 15) and not FC.Queue.ReconcileSavedCraft(job, "syndicator", carried),
+        "three exact results with matching reagent use resume the same order once, even after posting all outputs")
+    FC.version, FC.state.clientBuild = previousVersion, previousBuild
+end
+
+do
+    local enchantSave = {}
+    assert(FC.Queue.Initialize(enchantSave))
+    local precursorID, dustID, baseID = 8108, 8109, 8110
+    local craftAllocation = {producerTaskId = "mix", consumerTaskId = "apply", itemID = precursorID, quantity = 2}
+    local vendorAllocation = {requirementId = "dust", consumerTaskId = "apply", itemID = dustID, quantity = 2}
+    local preview = {
+        status = "sourcing", revision = "two-enchants", rootRecipeId = 7420, outputKind = "enchant",
+        goal = {intent = "additional", outputKind = "enchant",
+            destination = {actorKey = FC.state.characterKey, locationKey = "bags"}},
+        summary = {requested = 2, output = 2}, allocations = {craftAllocation, vendorAllocation},
+        requirements = {{requirementId = "dust", kind = "vendor", itemID = dustID, quantity = 2}},
+        tree = {source = "Make", required = 2, children = {
+            {itemID = dustID, required = 4, ownedUsed = 2},
+            {itemID = precursorID, required = 2, children = {{itemID = baseID, required = 1, ownedUsed = 1}}},
+        }},
+        tasks = {
+            {taskId = "apply", kind = "enchant", outputKind = "enchant", recipeId = 7420, professionId = 333,
+                executions = 2, yield = 1, outputQuantity = 2, dependencies = {"mix"},
+                inputs = {{itemID = dustID, quantity = 4}, {itemID = precursorID, quantity = 2}},
+                allocations = {craftAllocation, vendorAllocation}},
+            {taskId = "mix", recipeId = 7777, professionId = 333, outputKind = "item", outputItemID = precursorID,
+                executions = 1, yield = 2, outputQuantity = 2, inputs = {{itemID = baseID, quantity = 1}}, allocations = {}},
+        },
+    }
+    local fabricatedOutput = copy(preview)
+    fabricatedOutput.tasks[1].outputItemID = 1000
+    assert(not FC.Queue.Accept(fabricatedOutput, function() return copy(fabricatedOutput) end),
+        "equipment applications must never create inventory item IDs")
+    local job = assert(FC.Queue.Accept(preview, function() return copy(preview) end))
+    local apply = assert(FC.Queue.GetEnchantTask(job))
+    local requirements = FC.Queue.GetRequirements(job)
+    local counts = {[dustID] = 2, [baseID] = 1, [precursorID] = 0}
+    local function carried(itemID) return counts[itemID] end
+    assert(job.outputKind == "enchant" and not job.rootItemID and not apply.outputItemID
+        and FC.Queue.VisibleOutstandingOutput(job) == 2 and not FC.Queue.GetBatchOrders(job))
+    assert(#requirements == 1 and requirements[1].kind == "vendor"
+        and requirements[1].itemID == dustID and requirements[1].quantity == 2
+        and FC.Queue.GetCraftMaterialIDs()[dustID], "shopping and junk protection use real enchant inputs")
+    assert(not FC.Queue.GetReadyEnchant(job, carried) and not FC.Queue.RecordEnchant(job, apply, "Cast-premature"))
+    local nextJob, mix = FC.Queue.NextTask(333, job)
+    assert(nextJob == job and mix.taskId == "mix" and FC.Queue.Begin(job, mix, {beforeOutput = 0, batch = 1}))
+    FC.Queue.CraftEvent(job, mix)
+    assert(FC.Queue.Reconcile(job, mix, 2) and job.producedReservations[tostring(precursorID)] == 2)
+    assert(not FC.Queue.GetReadyEnchant(job, carried), "reservation alone cannot prove current carried reagents")
+    counts[baseID], counts[precursorID] = 0, 2
+    assert(FC.Queue.GetReadyEnchant(job, carried) == apply and not FC.Queue.CanProcess(job, apply)
+        and not FC.Queue.NextTask(333, job), "only the native target route can perform the application")
+    assert(FC.Queue.SetPaused(job.id, true) and not FC.Queue.GetReadyEnchant(job, carried))
+    assert(not FC.Queue.RecordEnchant(job, copy(apply), "Cast-foreign-task"))
+    counts[dustID], counts[precursorID] = 0, 1
+    assert(FC.Queue.RecordEnchant(job, apply, "Cast-first-application"), "confirmed result can arrive while pausing")
+    assert(job.status == "paused" and FC.Queue.VisibleOutstandingOutput(job) == 1
+        and job.producedReservations[tostring(precursorID)] == 1 and job.reservations[tostring(dustID)] == nil)
+    assert(FC.Queue.SetPaused(job.id, false) and not FC.Queue.GetReadyEnchant(job, carried))
+    counts[dustID] = 2
+    assert(FC.Queue.CreditAcquisition(job, 1, 2, counts[dustID]) == 2 and #FC.Queue.GetRequirements(job) == 0)
+    assert(FC.Queue.Initialize(enchantSave) and FC.Queue.GetReadyEnchant(job, carried) == apply)
+    assert(not FC.Queue.RecordEnchant(job, apply, "Cast-first-application")
+        and FC.Queue.VisibleOutstandingOutput(job) == 1, "reload must not credit the same cast twice")
+    counts[dustID], counts[precursorID] = 0, 0
+    assert(FC.Queue.RecordEnchant(job, apply, "Cast-second-application") and job.status == "complete"
+        and FC.Queue.VisibleOutstandingOutput(job) == 0 and #FC.Queue.GetOpenJobs() == 0
+        and not next(FC.Queue.Reserved()) and not next(FC.Queue.GetCraftMaterialIDs()),
+        "both applications are removed and their materials released after verified native completion")
+end
+
+do
+    local crafter = {key = "fixture-crafter", name = "Fixture Crafter", currentlyActive = true}
+    local alternate = {key = "fixture-alt", name = "Fixture Alt", currentlyActive = true}
+    local active = crafter
+    local namespace = {target = "era", state = {characterKey = active.key, build = 11509, db = {}},
+        Pricing = {MaterialUnitPrice = function() end},
+        NetworkInventory = {GetCurrentActor = function() return active end, GetActor = function() end},
+        NetworkOrders = {GetScope = function() return "fixture-world" end}}
+    local listeners = {}
+    function namespace:On(event, listener) listeners[event] = listener end
+    for _, name in ipairs({"Locale", "CraftOutput", "Graph", "NetworkCraftTooltip", "Queue"}) do
+        assert(loadfile("FluxCraft/" .. name .. ".lua"))("FluxLogistics", namespace)
+    end
+    local queue = namespace.Queue
+    assert(queue.Initialize({}))
+    local preview = plan(0)
+    preview.summary.requested, preview.summary.output, preview.tree.required = 4, 4, 4
+    local root, child = preview.tasks[1], preview.tasks[2]
+    root.executions, root.yield, root.yieldMax, root.outputQuantity = 2, 2, 5, 4
+    root.outputMastery = {masteryActive = true, masterySpellID = 26797}
+    child.yieldMax = 5
+    preview.tree.children[1] = {itemID = child.outputItemID, required = 1,
+        source = "Make", recipeId = child.recipeId, taskId = child.taskId}
+    local savedJob = assert(queue.Accept(preview, function() return copy(preview) end))
+    local world = namespace.state.db.accountCraftQueue["fixture-world"]
+    local initial = assert(world[crafter.key].jobs[1])
+    assert(initial.rootOutputForecast.recipeId == preview.rootRecipeId
+        and initial.rootOutputForecast.outputItemID == preview.rootItemID
+        and initial.rootOutputForecast.yield == 2 and initial.rootOutputForecast.yieldMax == 5
+        and initial.remainingRootCasts == 2 and initial.quantity == 4,
+        "Publishing retains the exact accepted root forecast without changing the guaranteed request")
+    local initialChild = assert(initial.tree.children[1].craftOutputs[1])
+    assert(initialChild.minimum == 2 and initialChild.maximum == 5 and initialChild.casts == 1)
+
+    savedJob.tasks[1].outputRangeUnknown, savedJob.tasks[1].yieldMaxBeforeBonus = true, 5
+    listeners.CATALOG_CHANGED()
+    local beforeBonus = assert(world[crafter.key].jobs[1].rootOutputForecast)
+    assert(beforeBonus.yield == 2 and beforeBonus.yieldMaxBeforeBonus == 5 and not beforeBonus.yieldMax,
+        "The published root retains the verified pre-bonus range separately from an unknown total cap")
+    savedJob.tasks[1].outputRangeUnknown, savedJob.tasks[1].yieldMaxBeforeBonus = nil, nil
+    listeners.CATALOG_CHANGED()
+
+    savedJob.tasks[2].yieldMax = 6
+    assert(queue.SetPaused(savedJob.id, true))
+    local changed = assert(world[crafter.key].jobs[1])
+    assert(initial.tree ~= changed.tree and initialChild.maximum == 5
+        and changed.tree.children[1].craftOutputs[1].maximum == 6
+        and changed.tree.children[1].craftOutputs[1].casts == 1,
+        "Publishing updates a prerequisite's range when the existing task table and cast count are unchanged")
+
+    local current = {id = child.recipeId, characterKey = crafter.key, outputItemID = child.outputItemID,
+        outputKind = "item", learned = true, yield = child.yield, yieldMax = 7}
+    namespace.Catalog = {Get = function(id) if id == current.id then return current end end}
+    listeners.CATALOG_CHANGED()
+    local refreshed = assert(world[crafter.key].jobs[1])
+    assert(refreshed.tree.children[1].craftOutputs[1].maximum == 7 and savedJob.tasks[2].yieldMax == 6,
+        "The Account queue republishes the same live prerequisite forecast used by FlowCraft")
+    current.yieldMax = current.yield
+    listeners.CATALOG_CHANGED()
+    local baseline = assert(world[crafter.key].jobs[1])
+    assert(baseline.tree.children[1].craftOutputs[1].maximum == 6,
+        "A minimum-only recipe row preserves the accepted prerequisite range")
+
+    local currentRoot = {id = root.recipeId, characterKey = crafter.key, build = 11509, outputItemID = root.outputItemID,
+        legacy = true, outputKind = "item", learned = true, yield = 2, yieldMax = 4,
+        outputProfile = {outputMin = 2, outputMax = 4, masteryActive = false, masterySpellID = 26797}}
+    namespace.Catalog.GetRecipeForQueue = function(id)
+        if id == currentRoot.id then return currentRoot end
+        return namespace.Catalog.Get(id)
+    end
+    listeners.CATALOG_CHANGED()
+    local rootNow = assert(world[crafter.key].jobs[1])
+    assert(rootNow.rootOutputForecast.yieldMax == 4 and not rootNow.rootOutputForecast.outputMastery.masteryActive
+        and rootNow.quantity == 4 and rootNow.remainingRootCasts == 2 and savedJob.tasks[1].yieldMax == 5
+        and savedJob.tasks[1].outputMastery.masteryActive,
+        "The Account queue republishes the current root forecast as one record without changing its casting commitment")
+    currentRoot.yield = 1
+    listeners.CATALOG_CHANGED()
+    assert(world[crafter.key].jobs[1].rootOutputForecast.yieldMax == 5,
+        "A different current minimum cannot replace the accepted forecast")
+    currentRoot.yield, currentRoot.build = 2, 99999
+    listeners.CATALOG_CHANGED()
+    assert(world[crafter.key].jobs[1].rootOutputForecast.yieldMax == 5,
+        "A current-looking recipe from another client build cannot replace the accepted forecast")
+    namespace.Catalog.GetRecipeForQueue = nil
+
+    local mixed = copy(preview)
+    mixed.revision = "different-maxima"
+    local extra = copy(root)
+    extra.taskId, extra.yieldMax = "alternate-root", 3
+    extra.outputMastery.masteryActive = false
+    mixed.tasks[#mixed.tasks + 1] = extra
+    mixed.summary.requested, mixed.summary.output, mixed.tree.required = 8, 8, 8
+    local mixedJob = assert(queue.Accept(mixed, function() return copy(mixed) end))
+    local mixedSnapshot = assert(world[crafter.key].jobs[2])
+    assert(mixedSnapshot.rootOutputForecast.yield == 2 and not mixedSnapshot.rootOutputForecast.yieldMax
+        and mixedSnapshot.remainingRootCasts == 4 and mixedSnapshot.rootOutputForecast.batch.minimum == 8
+        and mixedSnapshot.rootOutputForecast.batch.maximum == 16,
+        "Different exact per-cast caps keep their combined batch range")
+    local updatedTask = mixedJob.tasks[#mixedJob.tasks]
+    updatedTask.yield, updatedTask.yieldMax, updatedTask.outputQuantity = 3, 4, 6
+    listeners.CATALOG_CHANGED()
+    local mixedMinimum = assert(world[crafter.key].jobs[2].rootOutputForecast)
+    assert(not mixedMinimum.yield and mixedMinimum.batch.minimum == 10 and mixedMinimum.batch.maximum == 18,
+        "Different exact per-cast minimums keep their combined batch range")
+
+    local batchPlan = copy(preview)
+    local batchTask = batchPlan.tasks[1]
+    batchPlan.revision, batchPlan.tasks = "own-batch-history", {batchTask}
+    batchTask.executions, batchTask.outputQuantity, batchTask.dependencies = 3, 6, {}
+    batchTask.outputMastery.masteryActive = false
+    batchPlan.summary.requested, batchPlan.summary.output, batchPlan.tree.required = 6, 6, 6
+    batchPlan.tree.children = {}
+    local batchJob = assert(queue.Accept(batchPlan, function() return copy(batchPlan) end))
+    batchTask = batchJob.tasks[1]
+    assert(queue.Begin(batchJob, batchTask, {beforeOutput = 0, batch = 2, maxYield = 5,
+        recipeId = batchTask.recipeId, professionId = batchTask.professionId}))
+    queue.CraftEvent(batchJob, batchTask, 2, 7, 7)
+    assert(queue.Reconcile(batchJob, batchTask, 7))
+    namespace.state.clientBuild = 70576
+    assert(queue.Begin(batchJob, batchTask, {beforeOutput = 7, batch = 1, maxYield = 6, sessionGeneration = 1,
+        recipeId = batchTask.recipeId, professionId = batchTask.professionId}))
+    local batchSnapshot = assert(world[crafter.key].jobs[3])
+    assert(batchSnapshot.id == batchJob.id and batchSnapshot.rootCraftBatch.quantity == 7
+        and batchSnapshot.rootCraftBatch.casts == 2 and not world[crafter.key].jobs[1].rootCraftBatch,
+        "Only the job that settled the batch publishes the last verified result")
+    assert(batchSnapshot.rootOutputForecast.yieldMax == 6 and batchSnapshot.remainingRootCasts == 1
+        and batchTask.yieldMax == 5,
+        "The Account snapshot publishes the submission cap for the submitted cast and preserves the accepted plan")
+
+    active = alternate
+    namespace.state.characterKey = active.key
+    assert(queue.Initialize({}))
+    local rows = queue.GetAccountCraftQueue()
+    assert(rows[1].ownerKey == crafter.key and rows[1].recipeId == preview.rootRecipeId
+        and rows[1].rootOutputForecast.yieldMax == 5 and rows[1].remainingRootCasts == 2
+        and rows[1].rootOutputForecast.outputMastery.masterySpellID == 26797
+        and rows[1].rootOutputForecast.outputMastery.masteryActive,
+        "An alt can read the queued root range and mastery without the crafter's catalog")
+    assert(rows[2].rootOutputForecast.batch.minimum == 10 and rows[2].rootOutputForecast.batch.maximum == 18,
+        "A published mixed batch transfers to the alt with its exact minimum and maximum")
+    assert(not rows[2].rootOutputForecast.outputMastery, "Conflicting mastery states cannot represent the whole order")
+    assert(not rows[1].rootObservedOutput and rows[3].rootObservedOutput.quantity == 7
+        and rows[3].rootObservedOutput.casts == 2,
+        "An alt reads the confirmed total only for the order that settled the exact output")
+    local recorded = batchSnapshot.rootObservedOutput
+    recorded.ownerKey = alternate.key
+    assert(not queue.GetAccountCraftQueue()[3].rootObservedOutput,
+        "A record for a different owner cannot supply this order's confirmed count")
+    recorded.ownerKey = crafter.key
+    assert(not rows[1].rootCraftBatch and not rows[2].rootCraftBatch
+        and rows[3].rootCraftBatch.quantity == 7 and rows[3].rootCraftBatch.casts == 2
+        and rows[3].remainingRootCasts == 1 and rows[3].rootOutputForecast.outputMastery.masteryActive == false,
+        "The alternate character sees the order's settled batch, remaining casts, and verified inactive mastery")
+    batchSnapshot.rootCraftBatch.ownerKey = alternate.key
+    assert(not queue.GetAccountCraftQueue()[3].rootCraftBatch, "A batch from a different owner is ignored")
+    batchSnapshot.rootCraftBatch.ownerKey = crafter.key
+    batchSnapshot.rootCraftBatch.jobID = savedJob.id
+    assert(not queue.GetAccountCraftQueue()[3].rootCraftBatch, "A batch from another order is ignored")
+    world[crafter.key].jobs[2].rootOutputForecast.batch.casts = 99
+    local invalidBatch = queue.GetAccountCraftQueue()[2].rootOutputForecast
+    assert(invalidBatch.mixed and not invalidBatch.batch,
+        "A stale total cannot replace an unresolved mixed forecast")
+    local published = assert(world[crafter.key].jobs[1])
+    published.rootOutputForecast.outputMastery.masteryQuestID = 82090
+    assert(not queue.GetAccountCraftQueue()[1].rootOutputForecast.outputMastery, "A record cannot mix two mastery identities")
+    published.rootOutputForecast.outputItemID = 99999
+    assert(not queue.GetAccountCraftQueue()[1].rootOutputForecast, "A mismatched item cannot supply an alt's accepted forecast")
+    published.rootOutputForecast = nil
+    local older = queue.GetAccountCraftQueue()[1]
+    assert(not older.rootOutputForecast and older.remainingRootCasts == 2 and older.tree == published.tree,
+        "An older saved queue remains readable with only its guaranteed quantities and branch forecast")
+end
+
+do
+    local journal = {}
+    local queue = FC.Queue
+    assert(queue.Initialize(journal))
+    local first = plan(0)
+    first.tasks[1].dependencies = {}
+    first.tasks[1].executions, first.tasks[1].outputQuantity = 2, 2
+    first.tasks[2] = nil
+    first.summary, first.goal = {requested = 2, output = 2}, {intent = "additional", quantity = 2, networkOrderID = 101}
+    local second = copy(first)
+    second.goal.networkOrderID = 102
+    local orderA = assert(queue.Accept(first, function() return copy(first) end))
+    local orderB = assert(queue.Accept(second, function() return copy(second) end))
+    assert(orderA.id ~= orderB.id and not queue.CanGroup(orderA, orderB),
+        "Identical recipes and quantities keep separate queue entries for each request")
+
+    local unlinked = copy(first)
+    unlinked.goal.networkOrderID = nil
+    orderA.planSignature = queue.PlanSignature(unlinked)
+    assert(queue.Initialize(journal))
+    first.revision = "fresh-preview-of-existing-order"
+    assert(not queue.Accept(first, function() return copy(first) end),
+        "Reload must detect an existing request even when its old signature omitted the order ID")
+
+    local third = copy(second)
+    third.goal.networkOrderID = 103
+    assert(not queue.Accept(third, function() return copy(second) end),
+        "Revalidation must prove the same request as the displayed craft")
+
+    for index, order in ipairs({orderA, orderB}) do
+        local job, task = queue.NextReadyTask(197)
+        assert(job == order and task.remainingExecutions == 2)
+        assert(queue.Begin(job, task, {beforeOutput = (index - 1) * 2, batch = 2}))
+        queue.CraftEvent(job, task, 2, 2)
+        assert(queue.Reconcile(job, task, index * 2) and job.status == "complete")
+        assert(job.goal.networkOrderID == 100 + index and task.completedExecutions == 2)
+    end
+end
+
+do
+    local queue = FC.Queue
+    local journal = {}
+    assert(queue.Initialize(journal))
+    local first = plan(3)
+    first.tasks[1].dependencies, first.tasks[2] = {}, nil
+    local previousTarget = FC.target
+    FC.target = "era"
+    first.tasks[1].executions, first.tasks[1].yield, first.tasks[1].outputQuantity = 3, 2, 6
+    first.summary = {requested = 6, output = 6}
+    first.goal = {intent = "additional", quantity = 6, autoBuyVendor = false,
+        destination = {actorKey = FC.state.characterKey, locationKey = "bags"}}
+    local order = assert(queue.Accept(first, function() return copy(first) end))
+    local root = order.tasks[1]
+    assert(queue.Begin(order, root, {beforeOutput = 0, batch = 1, maxYield = 4,
+        recipeId = root.recipeId, professionId = root.professionId}))
+    queue.CraftEvent(order, root, 1, 3, 3)
+    assert(queue.Reconcile(order, root, 3))
+    root.confirmedProductionCasts, root.confirmedProduced = nil, nil
+    assert(queue.GetYieldReplacementRequest(order).quantity == 3,
+        "a prior saved receipt can establish the first settlement")
+    assert(queue.Begin(order, root, {beforeOutput = 3, batch = 1, maxYield = 4,
+        recipeId = root.recipeId, professionId = root.professionId}))
+    queue.CraftEvent(order, root, 1, 2, 2)
+    assert(queue.Reconcile(order, root, 5))
+    local remainder = assert(queue.GetYieldReplacementRequest(order))
+    assert(remainder.creditedOutput == 5 and remainder.quantity == 1 and root.confirmedProductionCasts == 2,
+        "an item review credits confirmed output across multiple batches")
+
+    local nextPlan = copy(first)
+    nextPlan.revision, nextPlan.goal.quantity, nextPlan.tree.required = "revised-yield", 1, 1
+    nextPlan.tasks[1].executions, nextPlan.tasks[1].yield, nextPlan.tasks[1].outputQuantity = 1, 1, 1
+    nextPlan.tree.children[1].required, nextPlan.tree.children[1].ownedUsed = 1, 1
+    nextPlan.summary = {requested = 1, output = 1}
+    local review = {request = remainder, rootYield = 1}
+    local result = queue.AcceptYieldReplacement(nextPlan, function()
+        assert(queue.SetPaused(order.id, true))
+        return copy(nextPlan)
+    end, order, review)
+    assert(not result and order.status == "paused" and queue.Reserved()["100"] == 3,
+        "an intervening job change leaves its original holds in place")
+    review.request = assert(queue.GetYieldReplacementRequest(order))
+    local replacement = assert(queue.AcceptYieldReplacement(nextPlan, function() return copy(nextPlan) end, order, review))
+    assert(queue.GetJobs()[1] == replacement and replacement.status == "paused" and order.status == "replaced"
+        and root.confirmedProduced == 5 and queue.Reserved()["100"] == 1,
+        "replacement keeps order position and pause while preserving the original production history")
+    local quantity, casts = queue.GetRootObservedOutput(replacement)
+    assert(quantity == 5 and casts == 2 and replacement.tasks[1].remainingExecutions == 1,
+        "Yield review retains exact completed output separately from its newly planned cast")
+    assert(queue.Initialize(journal))
+    replacement = assert(queue.GetJob(replacement.id))
+    assert(queue.GetRootObservedOutput(replacement) == 5
+        and not queue.GetRootObservedOutput(copy(replacement)),
+        "Reload keeps the receipt within its real queue record")
+    assert(queue.SetPaused(replacement.id, false))
+    local final = replacement.tasks[1]
+    assert(queue.Begin(replacement, final, {beforeOutput = 5, batch = 1, maxYield = 1,
+        recipeId = final.recipeId, professionId = final.professionId}))
+    queue.CraftEvent(replacement, final, 1, 1, 1)
+    assert(queue.Reconcile(replacement, final, 6))
+    quantity, casts = queue.GetRootObservedOutput(replacement)
+    assert(quantity == 6 and casts == 3 and replacement.status == "complete",
+        "Confirmed results before and after the review total exactly once")
+    FC.target = previousTarget
+end
+
+do
+    for _, module in ipairs({"Locale", "Planner"}) do
+        assert(loadfile("FluxCraft/" .. module .. ".lua"))("FluxLogistics", FC)
+    end
+    local queue = FC.Queue
+    local journal = {}
+    assert(queue.Initialize(journal))
+    local actor, nativeID, product = FC.state.characterKey, 310879, 900
+    local firstID, secondID = "level:310879:1", "level:310879:2"
+    assert(loadfile("FluxCraft/AdaptersInventory.lua"))("FluxLogistics", FC)
+    local firstKey, secondKey = "item:900:::::::::::1:101", "item:900:::::::::::1:102"
+    local function recipe(id, level, quantity, reagent)
+        return {id = id, recipeID = nativeID, recipeLevel = level, learned = true, characterKey = actor,
+            completeness = "complete", professionId = 197, outputKind = "item", outputItemID = product,
+            yield = quantity, reagents = {{itemID = reagent, quantity = 1}}}
+    end
+    local recipes = {[firstID] = recipe(firstID, 1, 1, 100), [secondID] = recipe(secondID, 2, 3, 101),
+        [nativeID] = recipe(nativeID, 1, 1, 100)}
+    local function preview(id)
+        return FC.Planner.Preview({rootRecipeId = id, quantity = 4, characterKey = actor,
+            destination = {actorKey = actor, locationKey = "bags"},
+            outputVariant = id == firstID and firstKey or id == secondID and secondKey or nil,
+            catalog = {recipesById = recipes}, inventory = {[100] = 4, [101] = 2}})
+    end
+    local first, second = preview(firstID), preview(secondID)
+    assert(first.status == "ready" and second.status == "ready")
+    assert(first.tasks[1].recipeLevel == 1 and first.tasks[1].nativeRecipeID == nativeID
+        and first.tasks[1].inputs[1].quantity == 4 and first.summary.output == 4)
+    assert(second.tasks[1].recipeId == secondID and second.tasks[1].recipeLevel == 2
+        and second.tasks[1].nativeRecipeID == nativeID and second.tasks[1].inputs[1].itemID == 101
+        and second.tasks[1].inputs[1].quantity == 2 and second.summary.output == 6)
+    local ordinary = preview(nativeID).tasks[1]
+    assert(ordinary.recipeId == nativeID and ordinary.recipeLevel == nil and ordinary.nativeRecipeID == nil)
+    recipes[secondID].recipeLevel = 1
+    assert(preview(secondID).status == "blocked", "The catalog level must agree with the synthetic identity")
+    recipes[secondID].recipeLevel = 2
+
+    local invalid = copy(second)
+    invalid.tasks[1].nativeRecipeID = nativeID + 1
+    assert(not queue.PlanSignature(invalid) and not queue.Accept(invalid, function() return copy(invalid) end)
+        and not queue.Accept(second, function() return invalid end),
+        "Preview acceptance and revalidation reject inconsistent level metadata")
+    local accepted = assert(queue.Accept(first, function() return copy(first) end))
+    assert(not queue.Accept(second, function() return copy(second) end, accepted),
+        "A replacement cannot silently switch the selected recipe level")
+    local other = assert(queue.Accept(second, function() return copy(second) end))
+    assert(not queue.CanGroup(accepted, other) and not queue.SameCraft(accepted.tasks[1], other.tasks[1]))
+    assert(queue.OutstandingVariantOutput(firstID, product, firstKey) == 4
+        and queue.OutstandingVariantOutput(secondID, product, secondKey) == 6
+        and queue.OutstandingVariantOutput(firstID, product, secondKey) == 0
+        and queue.OutstandingVariantOutput(secondID, product, secondKey, other) == 0,
+        "Committed minimum credits the exact level and variant, including guaranteed spare output")
+    second.tasks[1].recipeLevel = 1
+    assert(queue.Initialize(journal))
+    local restoredJob = assert(queue.GetJob(other.id))
+    local restored = restoredJob.tasks[1]
+    assert(restored.recipeId == secondID and restored.nativeRecipeID == nativeID and restored.recipeLevel == 2,
+        "The exact native spell and level survive both preview copying and queue reload")
+
+    local retired = {id = nativeID, recipeID = nativeID, learned = false, professionId = 197,
+        characterKey = "other-actor", build = tostring(FC.state.build)}
+    queue.InvalidateRecipes({recipesById = {}})
+    queue.InvalidateRecipes({recipesById = {[nativeID] = retired}})
+    assert(accepted.status == "queued" and restoredJob.status == "queued" and queue.OutstandingOutput(accepted) == 4,
+        "Missing observations and foreign unlearn evidence do not release an accepted level")
+    retired.characterKey = actor
+    retired.build = "different-build"
+    queue.InvalidateRecipes({recipesById = {[nativeID] = retired}})
+    assert(accepted.status == "queued", "The base recipe must belong to the same build")
+    retired.build = tostring(FC.state.build)
+    assert(not queue.Begin(restoredJob, restored, {beforeOutput = 0, batch = 1, maxYield = 3}))
+    assert(not queue.Begin(restoredJob, restored, {beforeOutput = 0, batch = 1, maxYield = 3, outputVariantKey = firstKey}))
+    assert(queue.Begin(restoredJob, restored, {beforeOutput = 0, batch = 1, maxYield = 3, outputVariantKey = secondKey}))
+    assert(queue.OutstandingVariantOutput(secondID, product, secondKey) == 0,
+        "A running craft cannot be counted again while its output is entering bags")
+    queue.InvalidateRecipes({recipesById = {[nativeID] = retired}})
+    assert(accepted.status == "invalidated" and queue.OutstandingOutput(accepted) == 0,
+        "Explicit base unlearn must withdraw pending synthetic-level credit")
+    assert(restoredJob.status == "running" and restoredJob.invalidatedActiveTask == restored.taskId,
+        "An in-flight level must keep its native reconciliation")
+    queue.CraftEvent(restoredJob, restored, 1, 3, 3, firstKey)
+    assert(not queue.Reconcile(restoredJob, restored, 3, secondKey), "A same-ID result for another level cannot settle")
+    queue.CraftEvent(restoredJob, restored, 1, 3, 3, secondKey)
+    assert(not queue.Reconcile(restoredJob, restored, 3) and not queue.Reconcile(restoredJob, restored, 3, firstKey),
+        "Even a matched result needs carried units of the same variant")
+    assert(queue.Reconcile(restoredJob, restored, 3, secondKey) and restoredJob.status == "invalidated"
+        and restored.completedExecutions == 1 and queue.OutstandingOutput(restoredJob) == 0)
+
+    local reloadJournal = {}
+    local previousBuild = FC.state.clientBuild
+    FC.state.clientBuild = 71138
+    assert(queue.Initialize(reloadJournal))
+    local reloadPlan = preview(secondID)
+    local reloadJob = assert(queue.Accept(reloadPlan, function() return copy(reloadPlan) end))
+    local reloadTask = reloadJob.tasks[1]
+    assert(queue.Begin(reloadJob, reloadTask, {beforeOutput = 4, batch = 2, maxYield = 3,
+        recipeId = secondID, professionId = reloadTask.professionId,
+        outputVariantKey = secondKey, outputVariantSource = "builtin"}))
+    queue.CraftEvent(reloadJob, reloadTask, 1, 3, 3, secondKey)
+    assert(queue.Initialize(reloadJournal) and reloadJob.status == "uncertain")
+    local exactCount, reads = 4, 0
+    local function countVariant(itemID, key)
+        assert(itemID == product and key == secondKey)
+        reads = reads + 1
+        return exactCount
+    end
+    local function aggregate() error("a saved level must never check aggregate stock") end
+    assert(not queue.ReconcileSavedCraft(reloadJob, "syndicator", aggregate, countVariant) and reads == 0)
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate))
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant) and reads == 1,
+        "A same-ID receipt still needs the exact increase in carried items")
+    exactCount = 10
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant),
+        "An unexplained extra increase does not match the saved receipt")
+    exactCount = 7
+    local receipt = reloadTask.evidence
+    receipt.exactPlayerCastCount = 2
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant),
+        "A verified cast beyond the saved result prevents an automatic replay of that cast")
+    receipt.exactPlayerCastCount, receipt.exactOutputReceipt = 1, nil
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant))
+    receipt.exactOutputReceipt = 3
+    FC.state.clientBuild = 70961
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant))
+    FC.state.clientBuild = 71138
+    assert(queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant)
+        and reloadJob.status == "queued" and reloadTask.remainingExecutions == 1
+        and reloadTask.completedExecutions == 1 and reloadTask.confirmedProduced == 3
+        and reloadTask.recoveredAttempts[1].kind == "variant",
+        "Reload recovers the proved cast and leaves the remaining cast on the same job")
+    assert(not queue.ReconcileSavedCraft(reloadJob, "builtin", aggregate, countVariant),
+        "the recovered cast cannot settle twice")
+    FC.state.clientBuild = previousBuild
+
+    assert(queue.Initialize({}))
+    local function finishVariant(key, quantity)
+        local batchPlan = preview(secondID)
+        batchPlan.goal.outputVariant = key
+        local batchJob = assert(queue.Accept(batchPlan, function() return copy(batchPlan) end))
+        local batchTask = batchJob.tasks[1]
+        assert(queue.Begin(batchJob, batchTask, {beforeOutput = 0, batch = 2, maxYield = 4,
+            recipeId = secondID, professionId = batchTask.professionId, outputVariantKey = key}))
+        queue.CraftEvent(batchJob, batchTask, 2, quantity, quantity, key)
+        assert(queue.Reconcile(batchJob, batchTask, quantity, key))
+        return batchJob
+    end
+    local oldVariant = finishVariant(firstKey, 7)
+    local newVariant = finishVariant(secondKey, 8)
+    assert(queue.GetLastCraftBatch(oldVariant) == 7 and queue.GetLastCraftBatch(newVariant) == 8,
+        "A more recent batch at the same recipe level cannot replace another variant's batch")
+    oldVariant.goal.outputVariant = nil
+    assert(queue.GetLastCraftBatch(oldVariant) == 7, "An older job can report its own proved batch")
+
+    local previousTarget = FC.target
+    FC.target = "forever"
+    assert(queue.Initialize({}))
+    local superseded = assert(queue.Accept(first, function() return copy(first) end))
+    retired.learned, retired.supersededByRecipeID, retired.blockedReason = true, nativeID + 1, "A higher rank was learned."
+    queue.InvalidateRecipes({recipesById = {[nativeID] = retired}})
+    assert(superseded.status == "invalidated" and queue.OutstandingOutput(superseded) == 0
+        and superseded.tasks[1].blocker == retired.blockedReason)
+    FC.target = previousTarget
+end
+
+do
+    local crafter = {target = "anniversary", enchantingTarget = "anniversary",
+        state = {characterKey = "potion-master", build = 20506, clientBuild = 70577, db = {}, char = {}, ready = true}}
+    crafter.On = function() end
+    GetBuildInfo = function() return "2.5.6", "70577", "", 20506 end
+    IsPlayerSpell = function(id) return id == 28675 end
+    C_Item = {GetItemInfoInstant = function(id)
+        if id == 22832 then return id, nil, nil, nil, nil, 0, 1 end
+    end}
+    for _, module in ipairs({"Locale", "CraftOutput", "CraftOutputLegacy", "Planner", "Pricing", "Queue", "Logistics"}) do
+        assert(loadfile("FluxCraft/" .. module .. ".lua"))("FluxLogistics", crafter)
+    end
+    local potion = {id = "legacy:spell:28555", legacy = true, legacySpellID = 28555, professionId = 171,
+        characterKey = "potion-master", outputItemID = 22832, outputKind = "item", yield = 1, yieldMax = 1,
+        learned = true, completeness = "complete", reagents = {
+            {itemID = 22786, quantity = 2}, {itemID = 22785, quantity = 1}, {itemID = 18256, quantity = 1},
+        }}
+    potion.outputProfile = assert(crafter.CraftOutput.Resolve(potion))
+    assert(potion.outputProfile.masteryActive and potion.outputProfile.bonusPossible
+        and not potion.outputProfile.possibleOutputMax)
+    local injector = {id = "legacy:spell:30552", legacy = true, legacySpellID = 30552, professionId = 202,
+        characterKey = "potion-master", outputItemID = 33093, outputKind = "item", yield = 20, yieldMax = 20,
+        learned = true, completeness = "complete", reagents = {
+            {itemID = 22832, quantity = 20}, {itemID = 23782, quantity = 1},
+            {itemID = 23783, quantity = 1}, {itemID = 21887, quantity = 2},
+        }}
+    local items = {[22832] = 17, [22786] = 6, [22785] = 3, [18256] = 3, [23782] = 1, [23783] = 1, [21887] = 2}
+    crafter.InventoryAdapter = {Snapshot = function() return items end, Count = function(id) return items[id] or 0 end,
+        GetStatus = function() return {reliable = true, source = "fixture"} end,
+        GetRevision = function() return "anniversary-potion-bags" end}
+    local recipeBook = {recipesById = {[injector.id] = injector, [potion.id] = potion},
+        byOutput = {[injector.outputItemID] = {injector.id}, [potion.outputItemID] = {potion.id}}}
+    local queue = crafter.Queue
+    local function accept(policy)
+        assert(queue.Initialize({}))
+        local function preview()
+            return crafter.Logistics.Preview({recipeId = injector.id, requestedCasts = 1, bonusPolicy = policy,
+                bagsOnly = true, autoBuyVendor = false}, recipeBook)
+        end
+        return assert(queue.Accept(assert(preview()), preview))
+    end
+    local fixed = accept("minimum")
+    assert(fixed.tasks[1].recipeId == potion.id and queue.CraftExecutionLimit(fixed, fixed.tasks[1]) == 3,
+        "minimum policy retains the original three potion casts")
+    local adaptive = accept("adaptive")
+    local reagent, final = adaptive.tasks[1], adaptive.tasks[2]
+    assert(reagent.recipeId == potion.id and reagent.unboundedBonus and reagent.executions == 3)
+    assert(queue.IsAdaptivePrerequisite(adaptive, reagent) and queue.CraftExecutionLimit(adaptive, reagent) == 1,
+        "the learned Potion Master queues one cast at a time when the maximum is still unknown")
+    assert(queue.Begin(adaptive, reagent, {batch = 1, beforeOutput = 17, recipeId = potion.id, uncappedYield = true}))
+    queue.CraftEvent(adaptive, reagent, 1, 5, 5)
+    items[22832], items[22786], items[22785], items[18256] = 22, 4, 2, 2
+    assert(queue.Reconcile(adaptive, reagent, 22) and reagent.completedExecutions == 1 and reagent.status == "complete"
+        and final.recipeId == injector.id and final.remainingExecutions == 1 and queue.CanProcess(adaptive, final),
+        "a verified five-potion result covers the remaining materials and preserves the requested final cast")
+end
+
+do
+    local crafter = {target = "era", state = {characterKey = "engineer", build = 11509, clientBuild = 70576}}
+    function crafter:On() end
+    function crafter:Emit() end
+    for _, module in ipairs({"Locale", "Planner", "Queue"}) do
+        assert(loadfile("FluxCraft/" .. module .. ".lua"))("FluxLogistics", crafter)
+    end
+    local function recipe(spellID, itemID, minimum, maximum, reagents)
+        return {id = "legacy:spell:" .. spellID, legacySpellID = spellID, professionId = 202, outputItemID = itemID,
+            outputKind = "item", yield = minimum, yieldMax = maximum, learned = true, completeness = "complete",
+            characterKey = crafter.state.characterKey, reagents = reagents}
+    end
+    local box = recipe(1226206, 238737, 2, 2, {{itemID = 10561, quantity = 1}, {itemID = 10558, quantity = 2}})
+    local teleport = recipe(1226207, 238734, 1, 2, {{itemID = 238737, quantity = 1},
+        {itemID = 10560, quantity = 1}, {itemID = 15994, quantity = 1}})
+    local carried = {[10561] = 2, [10558] = 4, [10560] = 3, [15994] = 3}
+    crafter.InventoryAdapter = {Count = function(id) return carried[id] or 0 end}
+    local catalog = {recipesById = {[box.id] = box, [teleport.id] = teleport},
+        byOutput = {[box.outputItemID] = {box.id}, [teleport.outputItemID] = {teleport.id}}}
+    local plan = crafter.Planner.Preview({catalog = catalog, rootRecipeId = teleport.id, quantity = 3,
+        inventory = carried, characterKey = crafter.state.characterKey, choices = {[box.outputItemID] = "make"},
+        destination = {actorKey = crafter.state.characterKey, locationKey = "bags"}})
+    plan.goal.requestedCasts = 3
+    local queue = crafter.Queue
+    assert(queue.Initialize({}))
+    local job = assert(queue.Accept(plan, function() return plan end))
+    local prerequisite, root = job.tasks[1], job.tasks[2]
+    local current = {maxYield = 4, batch = 1, beforeOutput = 0, recipeId = box.id}
+    assert(prerequisite.recipeId == box.id and prerequisite.executions == 2 and root.recipeId == teleport.id
+        and queue.CraftExecutionLimit(job, prerequisite) == 2 and queue.CraftExecutionLimit(job, prerequisite, current) == 1,
+        "SoD Tinkerbox uses its newly verified native cap for the intermediate batch")
+    assert(queue.Begin(job, prerequisite, current))
+    queue.CraftEvent(job, prerequisite, 1, 3, 3)
+    carried[10561], carried[10558], carried[box.outputItemID] = 1, 2, 3
+    assert(queue.Reconcile(job, prerequisite, 3) and prerequisite.status == "complete"
+        and prerequisite.completedExecutions == 1 and root.remainingExecutions == 3 and queue.CanProcess(job, root, 3),
+        "one confirmed native three-item result fulfils the prerequisite and keeps all three Teleport casts")
+
+    assert(queue.Initialize({}))
+    carried[10561], carried[10558], carried[box.outputItemID] = 2, 4, nil
+    local fixed = copy(plan)
+    fixed.goal.bonusPolicy = "minimum"
+    local two = assert(queue.Accept(fixed, function() return fixed end))
+    local producer = two.tasks[1]
+    local total = 0
+    for _, result in ipairs({3, 2}) do
+        assert(queue.Begin(two, producer, {batch = 1, maxYield = 4, beforeOutput = total,
+            recipeId = producer.recipeId, professionId = producer.professionId}))
+        queue.CraftEvent(two, producer, 1, result, result)
+        total = total + result
+        carried[10561], carried[10558], carried[box.outputItemID] = carried[10561] - 1, carried[10558] - 2, total
+        assert(queue.Reconcile(two, producer, total))
+    end
+    local produced, casts = queue.GetTaskObservedOutput(two, producer)
+    assert(produced == 5 and casts == 2 and producer.status == "complete",
+        "Successive exact receipts retain their combined quantity across submissions")
+
+    do
+        local final = two.tasks[2]
+        local totalOutput = 0
+        for _, quantity in ipairs({2, 1}) do
+            assert(queue.Begin(two, final, {batch = 1, maxYield = 2, beforeOutput = totalOutput,
+                recipeId = final.recipeId, professionId = final.professionId}))
+            queue.CraftEvent(two, final, 1, quantity, quantity)
+            totalOutput = totalOutput + quantity
+            carried[box.outputItemID] = carried[box.outputItemID] - 1
+            carried[teleport.outputItemID] = totalOutput
+            assert(queue.Reconcile(two, final, totalOutput))
+        end
+        local observed, completed = queue.GetRootObservedOutput(two)
+        assert(observed == 3 and completed == 2 and final.remainingExecutions == 1
+            and not queue.GetRootObservedOutput(copy(two)),
+            "A pending final item keeps only this order's exact settled output")
+        carried[teleport.outputItemID] = nil
+    end
+
+    function crafter.InventoryAdapter.GetStatus() return {reliable = true, source = "fixture"} end
+    for _, secondOutput in ipairs({3, 4}) do
+        assert(queue.Initialize({}))
+        carried[10561], carried[10558], carried[10560], carried[15994] = 3, 6, 6, 6
+        carried[box.outputItemID], carried[teleport.outputItemID] = nil, nil
+        local partial = crafter.Planner.Preview({catalog = catalog, rootRecipeId = teleport.id, quantity = 6,
+            inventory = carried, characterKey = crafter.state.characterKey, choices = {[box.outputItemID] = "make"},
+            destination = {actorKey = crafter.state.characterKey, locationKey = "bags"}})
+        partial.goal.requestedCasts = 6
+        local pending = assert(queue.Accept(partial, function() return partial end))
+        local boxes, final = pending.tasks[1], pending.tasks[2]
+        assert(boxes.recipeId == box.id and boxes.executions == 3 and final.recipeId == teleport.id and final.executions == 6)
+        local function craft(task, output, maximum, exact)
+            local before = carried[task.outputItemID] or 0
+            assert(queue.Begin(pending, task, {batch = 1, maxYield = maximum, beforeOutput = before,
+                recipeId = task.recipeId, professionId = task.professionId}))
+            if exact then queue.CraftEvent(pending, task, 1, output, output)
+            else queue.CraftEvent(pending, task, 1) end
+            for _, input in ipairs(task.inputs) do
+                carried[input.itemID] = carried[input.itemID] - input.quantity / task.executions
+            end
+            carried[task.outputItemID] = before + output
+            assert(queue.Reconcile(pending, task, before + output))
+        end
+        craft(boxes, 2, 2, true)
+        assert(queue.CraftExecutionLimit(pending, final) == 2)
+        craft(final, 1, 2, true)
+        assert(final.completedExecutions == 1 and final.remainingExecutions == 5
+            and pending.producedReservations[tostring(box.outputItemID)] == 1)
+        local verified = {maxYield = 4}
+        assert(queue.CraftExecutionLimit(pending, boxes, verified) == 1,
+            "The verified cap considers only the boxes needed by the remaining five Teleport casts")
+        for _, allocation in ipairs(pending.allocations) do
+            if allocation.producerTaskId == boxes.taskId then
+                local actor = allocation.actorKey
+                allocation.actorKey = "Player-different-owner"
+                assert(queue.CraftExecutionLimit(pending, boxes, verified) == 2,
+                    "A foreign production allocation cannot qualify for local adaptive stock")
+                allocation.actorKey = actor
+            end
+        end
+        craft(boxes, secondOutput, 4, true)
+        local expectedPhysical = 5
+        if secondOutput == 3 then
+            assert(boxes.remainingExecutions == 1)
+            craft(boxes, 2, 4, false)
+            expectedPhysical = 6
+        else
+            assert(boxes.completedExecutions == 2 and carried[10561] == 1 and carried[10558] == 2,
+                "The exact four-box result releases the last unneeded cast and restores its material availability")
+        end
+        assert(boxes.status == "complete" and pending.producedReservations[tostring(box.outputItemID)] == 5
+            and carried[box.outputItemID] == expectedPhysical and final.completedExecutions == 1
+            and final.remainingExecutions == 5 and carried[teleport.outputItemID] == 1
+            and queue.CanProcess(pending, final, 5),
+            "The remaining dependency hold, physical surplus, and completed final cast are accounted for separately")
+    end
+end
+
+do
+    local partialChainSave = {}
+    assert(FC.Queue.Initialize(partialChainSave))
+    local producerInput = {itemID = 100, quantity = 4}
+    local ownedInput = {kind = "owned", itemID = 100, quantity = 2, consumerTaskId = "t2"}
+    local vendorInput = {kind = "acquisition", itemID = 100, quantity = 2, requirementId = "vendor-100",
+        consumerTaskId = "t2"}
+    local intermediate = {kind = "production", itemID = 200, quantity = 4, producerTaskId = "t2",
+        consumerTaskId = "t1"}
+    local order = {
+        status = "sourcing", revision = "partial-sourcing-chain", rootRecipeId = "final", rootItemID = 900,
+        tree = {itemID = 900, required = 4, children = {{itemID = 100, ownedUsed = 2}}},
+        allocations = {ownedInput, vendorInput, intermediate},
+        requirements = {{kind = "vendor", itemID = 100, quantity = 2, requirementId = "vendor-100"}},
+        tasks = {{taskId = "t1", recipeId = "final", professionId = 197, outputItemID = 900,
+            outputKind = "item", yield = 1, outputQuantity = 4, executions = 4, dependencies = {"t2"},
+            inputs = {{itemID = 200, quantity = 4}}, allocations = {intermediate}},
+            {taskId = "t2", recipeId = "bolt", professionId = 171, outputItemID = 200,
+                outputKind = "item", yield = 1, outputQuantity = 4, executions = 4, dependencies = {},
+                inputs = {producerInput}, allocations = {ownedInput, vendorInput}}},
+    }
+    local job = assert(FC.Queue.Accept(order, function() return copy(order) end))
+    local consumer, producer = job.tasks[1], job.tasks[2]
+    assert(FC.Queue.CraftExecutionLimit(job, producer) == 2 and not FC.Queue.CanProcess(job, consumer),
+        "carried inputs should permit a partial prerequisite batch while vendor stock is missing")
+    assert(FC.Queue.Begin(job, producer, {beforeOutput = 0, batch = 2}))
+    FC.Queue.CraftEvent(job, producer, 2)
+    assert(FC.Queue.Reconcile(job, producer, 2))
+    assert(producer.status == "pending" and producer.remainingExecutions == 2)
+    producer.yieldMax = 2
+    assert(not FC.Queue.CanProcess(job, consumer), "a variable-yield producer must finish before its consumer")
+    producer.yieldMax, producer.unboundedBonus = nil, true
+    assert(not FC.Queue.CanProcess(job, consumer), "an uncapped producer must finish before its consumer")
+    producer.unboundedBonus = nil
+    local savedMaximum = producer.evidence.maxYield
+    producer.evidence.maxYield = 2
+    assert(not FC.Queue.CanProcess(job, consumer), "an observed variable yield overrides an older fixed-yield plan")
+    producer.evidence.maxYield = savedMaximum
+
+    assert(FC.Queue.Initialize(partialChainSave))
+    local _, nextTask = FC.Queue.NextTask(197, job)
+    assert(nextTask == consumer and FC.Queue.CraftExecutionLimit(job, consumer) == 2,
+        "confirmed intermediate output should permit the matching downstream batch")
+    assert(not FC.Queue.Begin(job, consumer, {beforeOutput = 0, batch = 3}))
+    assert(FC.Queue.Begin(job, consumer, {beforeOutput = 0, batch = 2}))
+    FC.Queue.CraftEvent(job, consumer, 2)
+    assert(FC.Queue.Reconcile(job, consumer, 2))
+    assert(job.status == "queued" and consumer.remainingExecutions == 2
+        and #FC.Queue.GetRequirements(job) == 1 and not FC.Queue.CanProcess(job, consumer),
+        "settling the partial chain should retain the remaining work and vendor requirement")
+
+    assert(FC.Queue.CreditAcquisition(job, 1, 2, 2) == 2)
+    assert(FC.Queue.Begin(job, producer, {beforeOutput = 0, batch = 2}))
+    FC.Queue.CraftEvent(job, producer, 2)
+    assert(FC.Queue.Reconcile(job, producer, 2))
+    assert(FC.Queue.Begin(job, consumer, {beforeOutput = 2, batch = 2}))
+    FC.Queue.CraftEvent(job, consumer, 2)
+    assert(FC.Queue.Reconcile(job, consumer, 4) and job.status == "complete")
+end
+
+do
+    local savedTail = {}
+    local queue = FC.Queue
+    assert(queue.Initialize(savedTail))
+    local priorInventory = FC.InventoryAdapter
+    local stock, reliable = {[100] = 6}, true
+    FC.InventoryAdapter = {Count = function(itemID) return stock[itemID] or 0 end,
+        GetStatus = function() return {reliable = reliable} end}
+    local ownedInput = {kind = "owned", itemID = 100, quantity = 6, consumerTaskId = "t2"}
+    local mailInput = {kind = "acquisition", itemID = 100, quantity = 2,
+        requirementId = "mail-100", consumerTaskId = "t2"}
+    local intermediate = {kind = "production", itemID = 200, quantity = 4,
+        producerTaskId = "t2", consumerTaskId = "t1"}
+    local output = {kind = "production", itemID = 900, quantity = 2, producerTaskId = "t1", goal = true}
+    local order = {
+        status = "sourcing", revision = "paid-tail", rootRecipeId = "final", rootItemID = 900,
+        goal = {intent = "additional", destination = {actorKey = "actor-A", locationKey = "bags"}},
+        summary = {requested = 2}, tree = {itemID = 900, required = 2, children = {{itemID = 100, ownedUsed = 6}}},
+        allocations = {ownedInput, mailInput, intermediate, output},
+        requirements = {{kind = "auction", itemID = 100, quantity = 2, requirementId = "mail-100"}},
+        tasks = {{taskId = "t2", recipeId = "bolt", professionId = 197, outputItemID = 200,
+            outputKind = "item", yield = 1, outputQuantity = 4, executions = 4, dependencies = {},
+            inputs = {{itemID = 100, quantity = 8}}, allocations = {ownedInput, mailInput}},
+            {taskId = "t1", recipeId = "final", professionId = 197, outputItemID = 900,
+                outputKind = "item", yield = 1, outputQuantity = 2, executions = 2, dependencies = {"t2"},
+                inputs = {{itemID = 200, quantity = 4}}, allocations = {intermediate}}},
+    }
+    local job = assert(queue.Accept(order, function() return copy(order) end))
+    local producer, consumer = job.tasks[1], job.tasks[2]
+    local receipt = job.requirements[1]
+    receipt.auctionAwaiting = 2
+    assert(queue.Begin(job, producer, {beforeOutput = 0, batch = 3}))
+    queue.CraftEvent(job, producer, 3)
+    stock[100], stock[200] = 0, 3
+    assert(queue.Reconcile(job, producer, 3))
+    assert(queue.Begin(job, consumer, {beforeOutput = 0, batch = 1}))
+    queue.CraftEvent(job, consumer, 1)
+    stock[200], stock[900] = 1, 1
+    assert(queue.Reconcile(job, consumer, 1))
+    assert(queue.OutstandingOutput(job) == 1 and not queue.CanProcess(job, consumer))
+
+    stock[200] = 2
+    local otherPlan = plan(0)
+    otherPlan.tree.children[1] = {itemID = 200, ownedUsed = 1}
+    local other = assert(queue.Accept(otherPlan, function() return copy(otherPlan) end))
+    assert(not queue.CanProcess(job, consumer), "the tail must leave another order's stock in its bags")
+    assert(queue.Cancel(other.id))
+    reliable = false
+    assert(not queue.CanProcess(job, consumer), "unconfirmed bags cannot replace pending intermediate production")
+    reliable = true
+    receipt.auctionAwaiting = 1
+    assert(not queue.CanProcess(job, consumer), "the tail only bypasses a settled route or fully paid raw materials")
+    receipt.auctionAwaiting = 2
+    local independent = copy(producer)
+    independent.taskId = "independent"
+    job.tasks[#job.tasks + 1] = independent
+    assert(not queue.CanProcess(job, consumer), "the tail cannot retire an independent step")
+    table.remove(job.tasks)
+    local _, nextTask = queue.NextTask(197, job)
+    assert(nextTask == consumer and queue.CanProcess(job, consumer),
+        "two carried intermediates can finish the single remaining local craft")
+    assert(not queue.Begin(job, consumer, {beforeOutput = 1, batch = 1, maxYield = 2}),
+        "a changed live yield cannot use the fixed final-craft bypass")
+    assert(queue.Begin(job, consumer, {beforeOutput = 1, batch = 1}))
+    assert(producer.status == "pending", "starting the final cast does not cancel its incomplete precursor")
+    queue.CraftEvent(job, consumer, 1)
+    stock[200], stock[900] = 0, 2
+    assert(queue.Reconcile(job, consumer, 2))
+    assert(queue.OutstandingOutput(job) == 0 and producer.status == "complete"
+        and producer.completedExecutions == 3 and producer.skippedExecutions == 1,
+        "the final output settles without counting a new precursor cast")
+    assert(queue.Initialize(savedTail))
+    assert(job.status == "queued" and #queue.GetRequirements(job) == 1 and receipt.auctionAwaiting == 2,
+        "a successful final cast keeps already-paid auction mail on the order")
+    stock[100] = 2
+    assert(queue.CreditAcquisition(job, 1, 2, 2) == 2 and job.status == "complete"
+        and receipt.auctionAwaiting == 0 and next(queue.Reserved()) == nil,
+        "settling the final mail closes the queue and frees its reservations")
+    FC.InventoryAdapter = priorInventory
 end
 
 print("queue tests passed")

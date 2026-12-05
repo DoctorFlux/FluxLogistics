@@ -5,12 +5,15 @@ local BookMixin = {}
 FC.BookMixin = BookMixin
 
 function BookMixin.BuildEntries(professions, catalog)
-    local counts, missing, entries = {}, {}, {}
-    for _, recipe in pairs(catalog and catalog.recipesById or {}) do
-        if recipe.learned == true and recipe.characterKey == catalog.characterKey
-            and recipe.professionId then
-            local key = tostring(recipe.professionId)
-            counts[key] = (counts[key] or 0) + 1
+    local missing, entries = {}, {}
+    local counts = catalog and catalog.learnedRecipeCounts
+    if not counts then
+        counts = {}
+        for _, recipe in pairs(catalog and catalog.recipesById or {}) do
+            if recipe.learned == true and recipe.characterKey == catalog.characterKey and recipe.professionId then
+                local key = tostring(recipe.professionId)
+                counts[key] = (counts[key] or 0) + 1
+            end
         end
     end
     for _, profession in ipairs(catalog and catalog.unobservedProfessions or {}) do
@@ -41,11 +44,13 @@ function BookMixin:Initialize(parent, onSelect, rightInset)
         background:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Background")
     end
     self.frame:Hide()
+    local cooldowns = FC.NetworkCooldownView
+    if cooldowns then cooldowns.AttachOverview(self.frame) end
     self.cards = {}
     for i = 1, 8 do
         local card = CreateFrame("Button", nil, self.frame, "UIPanelButtonTemplate")
         card:SetHeight(65)
-        local y = -11 - math.floor((i - 1) / 2) * 71
+        local y = (cooldowns and -34 or -11) - math.floor((i - 1) / 2) * 71
         if i % 2 == 1 then
             card:SetPoint("TOPLEFT", self.frame, "TOPLEFT", 12, y)
             card:SetPoint("TOPRIGHT", self.frame, "TOP", -4, y)

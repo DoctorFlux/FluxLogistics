@@ -1,27 +1,84 @@
-## Interface: 16001, 50504, 20506, 11509
+## Interface: 120105, 120107, 16001, 50504, 30405, 30403, 20506, 11509
 ## Title: FluxLogistics
-## Notes: Plan, source and queue crafting from the profession window.
-## Version: 0.2.71-dev
+## Notes: Crafting, inventory logistics and auction shopping with FluxUI.
+## Version: 0.2.248-dev
 ## Dependencies: _FluxUI
-## OptionalDeps: Syndicator, Auctionator, TradeSkillMaster
+## OptionalDeps: Auctionator, TradeSkillMaster, Baganator
 ## SavedVariables: FluxLogisticsDB, FluxCraftDB
 ## SavedVariablesPerCharacter: FluxLogisticsCharDB, FluxCraftCharDB, FluxLogisticsAuctionSalesDB
 
 FluxCraft\Target.lua
 FluxCraft\Locale.lua
 FluxCraft\AuctionSales.lua
+FluxCraft\Essences.lua
 FluxCraft\Init.lua
+FluxCraft\MailStorageTransfer.lua
+FluxCraft\MailStorageRecipients.lua
+FluxCraft\MailStoragePacking.lua
+FluxCraft\MailStorageRelayChoice.lua
+FluxCraft\MailStorageEnvelope.lua
+FluxCraft\MailStorageWire.lua
+FluxCraft\MailStorage.lua
+FluxCraft\MailStorageInbox.lua
 FluxCraft\AdaptersInventory.lua
 FluxCraft\AdaptersAuctionator.lua
+FluxCraft\CraftOutput.lua
+FluxCraft\CraftOutputCooking.lua
+FluxCraft\CraftOutputLegacy.lua
+FluxCraft\CraftOutputGems.lua
+FluxCraft\CraftOutputInscription.lua
+FluxCraft\CraftOutputRanks.lua
+FluxCraft\CraftOutputDisenchant.lua
+FluxCraft\CraftOutputLegacySalvage.lua
+FluxCraft\CraftOutputModernPerks.lua
+FluxCraft\CraftOutputSalvage.lua
+FluxCraft\CraftOutputEngineering.lua
+FluxCraft\CraftOutputExperimentation.lua
+FluxCraft\CraftOutputThaumaturgy.lua
+FluxCraft\CraftOutputModern.lua
+FluxCraft\ClassicToolRequirements.lua
+FluxCraft\ClassicStationRequirements.lua
 FluxCraft\Catalog.lua
+FluxCraft\NetworkInventory.lua
+FluxCraft\NetworkRecipes.lua
+FluxCraft\NetworkOrders.lua
+FluxCraft\NetworkRestock.lua
+FluxCraft\NetworkRestockView.lua
+FluxCraft\NetworkFollowup.lua
+FluxCraft\Network.lua
+FluxCraft\NetworkCrafting.lua
+FluxCraft\NetworkCooldownView.lua
+FluxCraft\NetworkCraftTooltip.lua
+FluxCraft\NetworkGrid.lua
+FluxCraft\MailStorageUI.lua
+FluxCraft\NetworkQuantity.lua
+FluxCraft\NetworkBaganator.lua
+FluxCraft\NetworkUI.lua
+FluxCraft\MailStorageBrowse.lua
 FluxCraft\Planner.lua
 FluxCraft\Pricing.lua
 FluxCraft\Comparison.lua
 FluxCraft\Clients.lua
+FluxCraft\CraftOutputNative.lua
+FluxCraft\ClassicProfessionTabs.lua
+FluxCraft\ClassicRecipeView.lua
+FluxCraft\ClassicRecipeTracking.lua
+FluxCraft\ClassicRecipeDetails.lua
+FluxCraft\ClassicLinkedRecipes.lua
+FluxCraft\ClassicNativeLayout.lua
+FluxCraft\ClassicWorkbenchSkin.lua
+FluxCraft\ClassicWindowMove.lua
+FluxCraft\ClassicProfessions.lua
+FluxCraft\CraftBatch.lua
+FluxCraft\CraftBatchNative.lua
+FluxCraft\NetworkCraftControls.lua
 FluxCraft\Book.lua
 FluxCraft\Queue.lua
 FluxCraft\Execution.lua
+FluxCraft\CraftOutputReceipts.lua
+FluxCraft\Procurement.lua
 FluxCraft\Logistics.lua
+FluxCraft\ProcurementVendor.lua
 FluxCraft\Diagnostics.lua
 FluxCraft\RecipeList.lua
 FluxCraft\RecipeDensity.lua
@@ -29,3 +86,4 @@ FluxCraft\RecipeProfit.lua
 FluxCraft\Graph.lua
 FluxCraft\SkillRanges.lua
 FluxCraft\UI.lua
+FluxCraft\Enchanting.lua

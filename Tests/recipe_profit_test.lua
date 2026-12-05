@@ -76,7 +76,7 @@ local hooks = 0
 ScrollUtil = {
     AddInitializedFrameCallback = function(box, callback, owner)
         assert(box == scrollBox); hooks = hooks + 1
-        box.initialized = function(frame) callback(owner, frame, element(frame)) end
+        box.initialized = function(frame, node) callback(owner, frame, node or element(frame)) end
     end,
     AddReleasedFrameCallback = function(box, callback, owner)
         assert(box == scrollBox); hooks = hooks + 1
@@ -89,7 +89,7 @@ Professions = {GetHighestLearnedRecipe = function(recipe)
 end}
 local known = {
     [12] = {id = 12, learned = true, completeness = "complete", yield = 3},
-    [21] = {id = 21, learned = true, completeness = "complete", yield = 1},
+    [21] = {id = 21, outputItemID = 321, learned = true, completeness = "complete", yield = 1},
     [42] = {id = 42, learned = true, completeness = "complete", yield = 2},
 }
 local profitable = true
@@ -276,4 +276,56 @@ drain()
 assert(#previews == before + 1 and previews[#previews] == 21
     and missing.profit.text == ns.Pricing.FormatProfit(4500) .. " (|cff55ff70+90%|r)",
     "an exact output price must be retried after that item's data loads")
+
+do
+    local event, favoriteWrites
+    local function noop() end
+    CreateFrame = function(kind, _, parent)
+        if kind == "Frame" then
+            return {RegisterEvent = function(_, name) assert(name == "TRADE_SKILL_FAVORITES_CHANGED") end,
+                SetScript = function(_, _, callback) event = callback end}
+        end
+        local button = font(15)
+        button.SetSize = function(self, width) self.width = width end
+        button.IsVisible = button.IsShown
+        button.CreateTexture = function() return {SetAllPoints = noop, SetTexture = noop, SetVertexColor = noop} end
+        button.RegisterForClicks, button.SetHighlightTexture = noop, noop
+        button.scripts = {}
+        button.SetScript = function(self, name, callback) self.scripts[name] = callback end
+        parent.starButton = button
+        return button
+    end
+    assert(loadfile("FluxCraft/RecipeList.lua"))("FluxLogistics", ns)
+    local listWithFavorites = {ScrollBox = scrollBox, handlers = {}, IsVisible = list.IsVisible, HookScript = list.HookScript}
+    local nativeFavorites = {}
+    local original, copy, category = row(11, true), row(11, true), row(31, false)
+    for _, frame in ipairs({original, copy, category}) do
+        frame.GetElementData = function(self) return element(not self.category and self or nil) end
+    end
+    rows = {original, copy, category}
+    local source = {allowed = function() return true end,
+        read = function(id) return nativeFavorites[id] end,
+        toggle = function(id) nativeFavorites[id], favoriteWrites = not nativeFavorites[id], (favoriteWrites or 0) + 1 end}
+    ns.RecipeProfit.Attach(listWithFavorites, function() return active end, source)
+    drain()
+    local star = assert(original.starButton)
+    assert(star:IsShown() and copy.starButton:IsShown() and not category.starButton)
+    assert(original.Label.width > 56 and original.profit.point[2] < star.point[2], "favorite and profit reserve separate room")
+    star.scripts.OnClick(star)
+    assert(favoriteWrites == 1 and nativeFavorites[11] and not nativeFavorites[12]
+        and star.favorite and copy.starButton.favorite, "the star acts on the unmodified native row and both favorite copies")
+    nativeFavorites[11] = false
+    event(nil, "TRADE_SKILL_FAVORITES_CHANGED", 11)
+    assert(not star.favorite and not copy.starButton.favorite, "native context-menu changes repaint the stars")
+    original.category = true
+    local header = element()
+    local initialized = scrollBox.initialized
+    original.learned, original.Label = false, nil
+    initialized(original, header)
+    assert(not star:IsShown())
+    star.scripts.OnClick(star)
+    assert(favoriteWrites == 1, "a recycled row cannot keep a stale favorite action")
+    ns.RecipeProfit.Hide()
+    assert(not copy.starButton:IsShown() and copy.Label.width == 223)
+end
 print("Forever recipe profit estimates, ranks, pooling and native controls passed")

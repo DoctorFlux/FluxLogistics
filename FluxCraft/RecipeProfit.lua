@@ -12,11 +12,12 @@ local function positiveWidth(value)
 end
 
 local function clear(row, entry, reinitialized)
-    if entry.label:IsShown() then entry.label:Hide() end
-    if not reinitialized and entry.appliedWidth and row.Label:GetWidth() == entry.appliedWidth then
+    if entry.label and entry.label:IsShown() then entry.label:Hide() end
+    if entry.favorite then entry.favorite:Hide() end
+    if not reinitialized and row.Label and entry.appliedWidth and row.Label:GetWidth() == entry.appliedWidth then
         row.Label:SetWidth(entry.nativeWidth)
     end
-    entry.nativeWidth, entry.appliedWidth = nil, nil
+    entry.nativeWidth, entry.appliedWidth, entry.favoriteID = nil, nil, nil
 end
 
 local function showProfitHelp(row, entry)
@@ -33,6 +34,7 @@ local function showProfitHelp(row, entry)
     else
         if value.cost then GameTooltip:AddLine(L.recipeProfitMaterials:format(FC.Pricing.FormatCopper(value.cost))) end
         if value.cut then GameTooltip:AddLine(L.recipeProfitFee:format(value.cut * 100), 0.92, 0.86, 0.7, true) end
+        if value.expected then GameTooltip:AddLine(value.expected, 0.9, 0.85, 0.72, true) end
     end
     GameTooltip:Show()
 end
@@ -46,7 +48,13 @@ local function fitTitle(row, entry, profitWidth)
         or (row.SkillUps and row.SkillUps:GetWidth() or 26) + 4
     local count = row.Count and row.Count:IsShown() and row.Count:GetStringWidth() or 0
     local lock = row.LockedIcon and row.LockedIcon:IsShown() and row.LockedIcon:GetWidth() or 0
-    local available = width - left - count - lock - 12
+    local favorite = entry and entry.favorite and entry.favorite:IsShown() and entry.favorite
+    local reserve = favorite and favorite:GetWidth() + 2 or 0
+    if favorite and entry.favoriteLockWidth ~= lock then
+        favorite:SetPoint("RIGHT", row, "RIGHT", -lock - 4, 0)
+        entry.favoriteLockWidth = lock
+    end
+    local available = width - left - count - lock - reserve - 12
     if available < 1 then return end
     local measured = row.Label.GetUnboundedStringWidth and row.Label:GetUnboundedStringWidth()
     if not positiveWidth(measured) then measured = nil end
@@ -67,10 +75,32 @@ local function fitTitle(row, entry, profitWidth)
             entry.nativeWidth, entry.appliedWidth = nil, nil
         end
     end
-    return showProfit, lock
+    return showProfit, lock + reserve
 end
 
-local function fittedProfit(state, row, id, value, initialized)
+local function recipeID(element)
+    local data = type(element) == "table" and element.GetData and element:GetData()
+    local recipe = data and data.recipeInfo
+    if not recipe then return end
+    local exact = recipe.learned and type(recipe.recipeID) == "number" and recipe.recipeID or nil
+    if issecretvalue and issecretvalue(exact) then exact = nil end
+    if Professions and Professions.GetHighestLearnedRecipe then
+        recipe = Professions.GetHighestLearnedRecipe(recipe) or recipe
+    end
+    if recipe.learned and type(recipe.recipeID) == "number" then return recipe.recipeID, true, exact end
+    return nil, true, exact
+end
+
+local function refreshFavorites(state, id)
+    if not state.favorite or not state.isActive() then return end
+    for _, entry in pairs(state.rows) do
+        if entry.favoriteID == id and entry.favorite and entry.favorite:IsShown() then
+            FC.RecipeList.PaintFavorite(entry.favorite, state.favorite.read(id) == true)
+        end
+    end
+end
+
+local function fittedProfit(state, row, id, value, initialized, favoriteID)
     local entry = state.rows[row]
     if entry and entry.id ~= id then
         clear(row, entry, initialized)
@@ -79,15 +109,39 @@ local function fittedProfit(state, row, id, value, initialized)
         -- Blizzard remeasures the title even when a pooled row keeps the same recipe.
         entry.nativeWidth, entry.appliedWidth = nil, nil
     end
+    local enabled = favoriteID and state.favorite and state.favorite.allowed()
+    if enabled then
+        if not entry then entry = {id = id}; state.rows[row] = entry end
+        if not entry.favorite then
+            entry.favorite = FC.RecipeList.CreateFavoriteButton(row, function()
+                local id = entry.favoriteID
+                if not id or not state.isActive() or not state.favorite.allowed() then return end
+                if row.GetElementData then
+                    local _, _, currentID = recipeID(row:GetElementData())
+                    if currentID ~= id then return end
+                end
+                state.favorite.toggle(id)
+                refreshFavorites(state, id)
+            end)
+        end
+        entry.favoriteID = favoriteID
+        FC.RecipeList.PaintFavorite(entry.favorite, state.favorite.read(favoriteID) == true)
+        entry.favorite:Show()
+    elseif entry and entry.favorite then
+        entry.favoriteID = nil
+        entry.favorite:Hide()
+    end
     if not value then
-        if not positiveWidth(row.Label:GetWidth()) then fitTitle(row) end
+        if enabled or not positiveWidth(row.Label:GetWidth()) then fitTitle(row, entry) end
         return
     end
     if not entry then
-        local label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        label:SetJustifyH("RIGHT")
-        entry = {label = label}
+        entry = {}
         state.rows[row] = entry
+    end
+    if not entry.label then
+        entry.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        entry.label:SetJustifyH("RIGHT")
         if row.HookScript then row:HookScript("OnEnter", function() showProfitHelp(row, entry) end) end
     end
     local label = entry.label
@@ -111,17 +165,6 @@ local function fittedProfit(state, row, id, value, initialized)
     if not label:IsShown() then label:Show() end
 end
 
-local function recipeID(element)
-    local data = type(element) == "table" and element.GetData and element:GetData()
-    local recipe = data and data.recipeInfo
-    if not recipe then return end
-    if Professions and Professions.GetHighestLearnedRecipe then
-        recipe = Professions.GetHighestLearnedRecipe(recipe) or recipe
-    end
-    if recipe.learned and type(recipe.recipeID) == "number" then return recipe.recipeID, true end
-    return nil, true
-end
-
 function RecipeProfit.Quote(recipe, catalog)
     if not recipe or recipe.learned ~= true or recipe.completeness ~= "complete"
         or type(recipe.yield) ~= "number" or recipe.yield < 1 then return unknown end
@@ -133,14 +176,16 @@ function RecipeProfit.Quote(recipe, catalog)
     local projection = type(context) == "table" and context.projection
     if not projection then return unknown end
     local value = projection.estimatedProfit
-    if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge then return unknown end
+    local cost = projection.manufacturingEstimate
+    if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge then return unknown, cost end
     local coins = FC.Pricing.FormatProfit(value)
     local percent = FC.Pricing.FormatProfitPercent(projection.profitOnCostPercent)
     return {
         text = percent and L.recipeProfitWithPercent:format(coins, percent) or coins,
         cut = projection.saleAssumptions and projection.saleAssumptions.cutRate,
-        cost = projection.manufacturingEstimate,
-    }
+        cost = cost,
+        expected = FC.Pricing.ExpectedOutputText(projection),
+    }, cost
 end
 
 local function visible(state)
@@ -165,6 +210,7 @@ function RecipeProfit.Revision(catalog, status)
         catalog.revision or 0, catalog.characterKey or false, catalog.build or false,
         read(inventory, "GetRevision"), status and status.reliable == true or false,
         read(FC.Queue, "GetRevision"), read(market, "GetRevision"), read(FC.Logistics, "GetAuctionDepthRevision"),
+        read(FC.Essences, "GetRevision"),
         auctionator and type(auctionator.GetAuctionPriceByItemID) == "function" or false,
         TSM_API and type(TSM_API.GetCustomPriceValue) == "function" or false,
         read(policy, "GetRevision"), read(bank, "GetGeneration"), read(bank, "IsLive"),
@@ -180,7 +226,7 @@ local function rebuildViewport(state)
     local ids, rows, indices = {}, {}, {}
     state.viewportDirty = false
     state.scrollBox:ForEachFrame(function(row, element)
-        local id, isRecipe = recipeID(element)
+        local id, isRecipe, favoriteID = recipeID(element)
         if not isRecipe or not row.Label then return end
         if id then
             local group = rows[id]
@@ -192,7 +238,7 @@ local function rebuildViewport(state)
             group[#group + 1] = row
         end
         local cached = id and state.cached[id]
-        fittedProfit(state, row, id, cached and cached.value)
+        fittedProfit(state, row, id, cached and cached.value, nil, favoriteID)
     end)
     state.viewportIds, state.viewportRows, state.viewportIndices = ids, rows, indices
     state.cursor = 1
@@ -212,21 +258,29 @@ local function cacheProfit(state, id, catalog)
     if not state.cached[id] then
         if state.cacheSize >= 80 then
             -- Drop older scroll results without resolving native row identities again.
-            local visibleCache, count = {}, 0
+            local visibleCache, outputs, count = {}, {}, 0
             for _, current in ipairs(state.viewportIds) do
-                if state.cached[current] then
-                    visibleCache[current] = state.cached[current]
+                local cached = state.cached[current]
+                if cached then
+                    visibleCache[current] = cached
+                    if cached.itemID then outputs[cached.itemID] = true end
                     count = count + 1
                 end
             end
-            state.cached, state.cacheSize = visibleCache, count
+            state.cached, state.outputs, state.cacheSize = visibleCache, outputs, count
         end
         state.cacheSize = state.cacheSize + 1
     end
-    local value = RecipeProfit.Quote(catalog.recipesById[id], catalog)
-    state.cached[id] = {value = value, epoch = state.epoch}
+    local recipe = catalog.recipesById[id]
+    local itemID = recipe and recipe.outputItemID
+    local value = RecipeProfit.Quote(recipe, catalog)
+    if itemID then state.outputs[itemID] = true end
+    state.cached[id] = {value = value, epoch = state.epoch, itemID = itemID}
     if not state.viewportDirty then
-        for _, row in ipairs(state.viewportRows[id]) do fittedProfit(state, row, id, value) end
+        for _, row in ipairs(state.viewportRows[id]) do
+            local entry = state.rows[row]
+            fittedProfit(state, row, id, value, nil, entry and entry.favoriteID)
+        end
     end
 end
 
@@ -277,6 +331,7 @@ end
 
 function RecipeProfit.ItemDataLoaded(itemID)
     if not active or type(itemID) ~= "number" or (issecretvalue and issecretvalue(itemID)) then return end
+    if not active.outputs[itemID] then return end
     local catalog = FC.Catalog.Snapshot()
     local affected = false
     local ids = catalog.byOutput and catalog.byOutput[itemID]
@@ -292,7 +347,7 @@ function RecipeProfit.ItemDataLoaded(itemID)
     return affected
 end
 
-function RecipeProfit.Attach(recipeList, isActive)
+function RecipeProfit.Attach(recipeList, isActive, favorite)
     local scrollBox = recipeList and recipeList.ScrollBox
     if not scrollBox or not scrollBox.ForEachFrame or not C_Timer or not C_Timer.After
         or not ScrollUtil or not ScrollUtil.AddInitializedFrameCallback
@@ -301,17 +356,24 @@ function RecipeProfit.Attach(recipeList, isActive)
     RecipeProfit.Hide()
     local state = {
         recipeList = recipeList, scrollBox = scrollBox, isActive = isActive,
-        rows = {}, cached = {}, cacheSize = 0, epoch = 0,
-        viewportDirty = true, viewportIndices = {},
+        rows = {}, cached = {}, outputs = {}, cacheSize = 0, epoch = 0,
+        viewportDirty = true, viewportIndices = {}, favorite = favorite,
     }
     active = state
     ScrollUtil.AddInitializedFrameCallback(scrollBox, function(_, row, element)
-        if not visible(state) or not row.Label then return end
-        local id, isRecipe = recipeID(element)
-        if not isRecipe and row.GetElementData then id, isRecipe = recipeID(row:GetElementData()) end
-        if not isRecipe then return end
+        if not visible(state) then return end
+        local id, isRecipe, favoriteID = recipeID(element)
+        if not isRecipe and row.GetElementData then id, isRecipe, favoriteID = recipeID(row:GetElementData()) end
+        if not isRecipe or not row.Label then
+            local entry = state.rows[row]
+            if entry then
+                clear(row, entry, true)
+                refreshViewport(state)
+            end
+            return
+        end
         local cached = id and state.cached[id]
-        fittedProfit(state, row, id, cached and cached.value, true)
+        fittedProfit(state, row, id, cached and cached.value, true, favoriteID)
         refreshViewport(state)
     end, state)
     ScrollUtil.AddReleasedFrameCallback(scrollBox, function(_, row)
@@ -325,6 +387,12 @@ function RecipeProfit.Attach(recipeList, isActive)
     recipeList:HookScript("OnShow", function() refreshViewport(state) end)
     recipeList:HookScript("OnSizeChanged", function() refreshViewport(state) end)
     if scrollBox.HookScript then scrollBox:HookScript("OnSizeChanged", function() refreshViewport(state) end) end
+    if favorite then
+        local events = CreateFrame("Frame")
+        if pcall(events.RegisterEvent, events, "TRADE_SKILL_FAVORITES_CHANGED") then
+            events:SetScript("OnEvent", function(_, _, id) if visible(state) then refreshFavorites(state, id) end end)
+        end
+    end
     local vendor = FluxVendorAuto
     if vendor and vendor.RegisterMerchantIndexListener then
         vendor.RegisterMerchantIndexListener(function()

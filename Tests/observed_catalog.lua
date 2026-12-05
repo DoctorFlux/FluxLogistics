@@ -80,12 +80,8 @@ for actor, character in pairs(characters) do
                 {[tostring(sample.id)] = {group = "Test group", note = "Example note", favorite = true}},
                 function(recipe) return recipe.name end)
             assert(#rows == 1 and rows[1].recipe.id == sample.id)
-            for _, mode in ipairs({"fromBags", "best", "sell"}) do
-                local row = {recipe = sample}
-                ns.RecipeList.Evaluate(row, mode, "name", snapshot)
-                assert(type(row.score) == "number", "shortlist mode could not evaluate a normalized learned recipe: " .. mode)
-                if mode == "fromBags" then assert(row.score == 0 and row.badge == ns.L.now) end
-            end
+            ns.RecipeList.EvaluateCost(rows[1], snapshot)
+            assert(type(rows[1].score) == "number", "cost sort could not evaluate a normalized learned recipe")
             totals.testedLists = totals.testedLists + 1
         end
 
@@ -134,5 +130,5 @@ print(("Direct planner with seeded carried materials: %d exact one-craft plans, 
     :format(totals.acceptedDirect, totals.constrained, totals.directFailures))
 print(("Dependency enumeration: %d candidate cross-profession links, %d verified cross-profession and %d same-profession plans (capped at 10 each)")
     :format(totals.professionEdges, totals.crossPlans, totals.withinPlans))
-print(("Recipe organization and planner shortlist modes checked against %d observed catalogues"):format(totals.testedLists))
+print(("Recipe organization and cost sorting checked against %d observed catalogues"):format(totals.testedLists))
 assert(totals.normalized > 0 and totals.acceptedDirect > 0, "no usable game observations")

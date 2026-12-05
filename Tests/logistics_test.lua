@@ -64,6 +64,10 @@ FC.MarketAdapter = {QuoteItems = function()
     return {[501] = 10000, [502] = 4000, [508] = 100, [509] = 100, [510] = 100, [511] = 100, [512] = 100}, {}
 end}
 FC.Execution = {IsBusy = function() return false end}
+function FC.Execution.GetActiveRestockCraft()
+    local craft = FC.testActiveCraft
+    if craft then return craft.itemID, craft.quantity end
+end
 FC.Execution.ProcessClick = function(...) return FC.Execution.ProcessNext(...) end
 do
     function FC.Execution.GetRestockProfession() return {professionID = 197} end
@@ -76,10 +80,12 @@ Flux.RestockPolicy.RegisterPlanner = function(provider)
     plannerProvider = provider
     return registerPlanner(provider)
 end
-for _, name in ipairs({"Locale", "AdaptersInventory", "Planner", "Pricing", "Queue", "Logistics"}) do
+for _, name in ipairs({"Locale", "AdaptersInventory", "Planner", "Pricing", "Queue", "Clients", "Logistics"}) do
     local path = name == "Logistics" and arg[2] or ("FluxCraft/" .. name .. ".lua")
     assert(loadfile(path))("FluxLogistics", FC)
 end
+FC.Clients.GetGenericFreeSlots = function() return 10000 end
+FC.Clients.GetCraftBagCapacity = function(_, _, quantity) return quantity end
 assert(FC.Queue.Initialize(FC.state.char))
 FC:Emit("READY")
 local policy = Flux.RestockPolicy
@@ -108,6 +114,20 @@ do
     local opener = FC.testRestockCraft.GetProfession()
     assert(opener.queueSwitch and opener.professionID == 197 and FC.testRestockCraft.OpenProfession(opener),
         "Forever should dispatch the accepted profession action through the queue when its public opener exists")
+    local oldOpen, craftJob = FC.Execution.OpenRestockProfession, {id = 1}
+    function FC.Execution.OpenRestockProfession(selection, processOnOpen)
+        assert(selection == opener and processOnOpen == true)
+        return true, "prepared", craftJob, "native_click"
+    end
+    FC.UI.ShowNativeCraft = function(message, job)
+        assert(message == "prepared" and job == craftJob)
+        return "native ready"
+    end
+    opener.processOnOpen = true
+    local ok, message, job, phase = FC.testRestockCraft.OpenProfession(opener)
+    assert(ok and message == "native ready" and job == craftJob and phase == "native_click",
+        "the same pending click may prepare the exact native Create control")
+    FC.Execution.OpenRestockProfession = oldOpen
     FC.target = "classic"
     assert(not FC.testRestockCraft.GetProfession().queueSwitch, "the legacy owner keeps its existing profession route")
     FC.target, C_TradeSkillUI = "forever", nativeTradeSkill
@@ -124,6 +144,8 @@ assert(FC.receiptRefreshes == 1 and FC.followupRefreshes == 1, "craft-only notif
 assert(policy.IsPlannerRegistered())
 assert(policy.GetMode() == "normal" and not policy.AllowsPassive())
 assert(policy.GetDemand("item:501").uncovered == 20)
+assert(not plannerProvider.CanDisenchantDemand and not policy.Request("item:501", "disenchant"),
+    "Restock does not expose the retired purchase workflow")
 local uncovered, coverage, ready = policy.Resolve({id = "item:501", target = 40, units = "item"}, 12, 10, {
     {id = "accepted-incoming", quantity = 8}, {id = "bank-delivery", quantity = 10, kind = "bank"},
     {id = "bank-delivery", quantity = 10, kind = "bank"},
@@ -250,6 +272,12 @@ do
     drain()
 end
 FC.Logistics.GetSettings().objective = "cash"
+do
+    local bankRestock = assert(FC.Logistics.Preview({itemID = 501, quantity = 20, intent = "delivery",
+        destination = {actorKey = FC.state.characterKey, locationKey = "bank"}}))
+    assert(#bankRestock.requirements == 1 and bankRestock.requirements[1].kind == "auction"
+        and bankRestock.requirements[1].quantity == 8, "the destination bank was offered as its own restock source")
+end
 assert(policy.Request("item:501", "restock", {manual = true, source = "bank"}))
 local job = FC.Queue.GetJobs()[1]
 assert(job and #job.tasks == 0 and FC.Queue.OutstandingOutput(job) == 20)
@@ -817,6 +845,9 @@ for _, nativeClose in ipairs({false, true}) do
     end
     showMerchant(5, 400, 40)
     assert(declined == 1 and not retryJob.acquisition and #vendorCalls == attempts)
+    publishBags(503, 0)
+    assert(declined == 1 and not retryJob.acquisition and #vendorCalls == attempts,
+        "an unspecified owner refusal stays declined for the current merchant visit")
 
     local previousReceipt = bundles.lastAcquisition
     merchantVisible = false
@@ -835,6 +866,51 @@ for _, nativeClose in ipairs({false, true}) do
 end
 closeMerchant()
 publishBags(503, 0)
+
+do
+    local buy = FluxVendorAuto.BuyForLogistics
+    for _, result in ipairs({"confirmed", "busy", "disabled"}) do
+        local job = acceptVendor(503, 5)
+        local calls, issuedBefore = 0, #vendorCalls
+        FluxVendorAuto.BuyForLogistics = function(offer, quantity, validate)
+            calls = calls + 1
+            if calls == 1 or result == "busy" then return false, policy.Text.busy end
+            assert(result == "confirmed", "a disabled automatic purchase must never reach the owner")
+            return buy(offer, quantity, validate)
+        end
+        showMerchant(5, 400, 40)
+        assert(calls == 1 and not job.acquisition and #vendorCalls == issuedBefore,
+            "an explicit native busy refusal must leave no issued receipt")
+
+        inventoryListener({regions = {bags = true}})
+        policy.NotifyChanged("merchant")
+        drain()
+        assert(calls == 1 and #vendorCalls == issuedBefore,
+            "duplicate inventory and merchant notifications must not retry the same bag generation")
+
+        if result == "disabled" then
+            FluxVendorAuto.AllowsLogisticsAutomaticPurchase = function() return false end
+        end
+        publishBags(503, 0)
+        if result == "confirmed" then
+            assert(calls == 2 and #vendorCalls == issuedBefore + 1 and job.acquisition
+                and job.acquisition.status == "issued",
+                "a newer reliable generation from the same provider retries the approved purchase once")
+            publishBags(503, 5)
+            assert(calls == 2 and job.status == "complete", "the retried receipt must settle normally")
+        else
+            publishBags(503, 0)
+            assert(calls == (result == "busy" and 2 or 1) and not job.acquisition and #vendorCalls == issuedBefore,
+                "another refusal exhausts the retry and disabled automatic purchases remain blocked")
+            assert(FC.Queue.Cancel(job.id))
+        end
+
+        closeMerchant()
+        FluxVendorAuto.BuyForLogistics = buy
+        FluxVendorAuto.AllowsLogisticsAutomaticPurchase = nil
+        publishBags(503, 0)
+    end
+end
 
 local delayedReceipt = acceptVendor(503, 6)
 local delayedBefore = #vendorCalls
@@ -1194,6 +1270,84 @@ local craftEntry = assert(FC.Queue.GetRequirements(craftJob)[1])
 assert(craftJob.rootRecipeId == recipeID and craftEntry.itemID == ingredient and craftEntry.quantity == 5)
 assert(not FC.testRestockCraft.GetReady(), "a queue job with missing materials is not a ready follow-up")
 do
+    local followup, clients = FC.testRestockCraft, FC.Clients
+    local savedUI, savedSnapshot, savedPrint = FC.UI, clients.GetCraftAcquisitionSnapshot, Flux.Print
+    local savedSearch = FluxAuctionRestock.PrepareLogisticsSearch
+    local messages, searches, auctionOpen = {}, {}, false
+    local purchaseCalls = calls
+    FC.UI = {OpenAuctionShopping = function() error("the native search should handle this reminder") end}
+    clients.GetCraftAcquisitionSnapshot = function(refs)
+        local items = {}
+        for itemID in pairs(refs) do
+            items[itemID] = {stackSize = 20, carried = 0, stacks = {}, specialty = {}, verified = true}
+        end
+        return {freeSlots = 12, specialtySlots = {}, items = items}, true
+    end
+    Flux.Print = function(message) messages[#messages + 1] = message end
+    FluxAuctionRestock.PrepareLogisticsSearch = function(itemID)
+        searches[#searches + 1] = itemID
+        if not auctionOpen then return false, policy.Text.auctionUnavailable end
+        return true, "Fixture material"
+    end
+    local material = assert(followup.GetReview(), "missing reagents should surface a shopping reminder")
+    assert(material.jobId == craftJob.id and material.itemID == ingredient and material.quantity == 5)
+    local revision = material.planRevision
+    material.planRevision = "stale"
+    assert(not followup.OpenReview(material) and #searches == 0, "a stale reminder cannot search")
+    material.planRevision = revision
+    assert(not followup.OpenReview(material) and messages[1] == policy.Text.auctionUnavailable,
+        "the closed Auction House tells the player where to find the reagent")
+    auctionOpen = true
+    assert(followup.OpenReview(material) and #searches == 2 and searches[1] == ingredient
+        and searches[2] == ingredient and #messages == 1 and calls == purchaseCalls
+        and not craftJob.acquisition and craftEntry.requirement.remaining == 5,
+        "native search looks up the selected material without submitting a purchase or changing its requirement")
+    FC.UI, clients.GetCraftAcquisitionSnapshot, Flux.Print = savedUI, savedSnapshot, savedPrint
+    FluxAuctionRestock.PrepareLogisticsSearch = savedSearch
+end
+do
+    local followup = FC.testRestockCraft
+    local savedHouse, savedUI, savedSnapshot, savedReady =
+        AuctionHouseFrame, FC.UI, FC.Clients.GetCraftAcquisitionSnapshot, FC.Execution.GetReadyRestockCraft
+    local secondRequest = {recipeId = depletionRecipeID, quantity = 3, intent = "additional"}
+    local function previewSecond() return FC.Logistics.Preview(secondRequest) end
+    local second = assert(FC.Queue.Accept(previewSecond(), previewSecond))
+    craftEntry.requirement.auctionAwaiting = 5
+    AuctionHouseFrame = {IsVisible = function() return true end}
+    local opened
+    FC.UI = {OpenAuctionShopping = function(anchor, selection)
+        assert(anchor == AuctionHouseFrame)
+        opened = selection
+        return true
+    end}
+    FC.Clients.GetCraftAcquisitionSnapshot = function() return nil, false end
+    FC.Execution.GetReadyRestockCraft = function()
+        return craftJob.tasks[1], 2, craftJob
+    end
+
+    local paidReview = assert(followup.GetReview())
+    assert(paidReview.jobId == second.id and paidReview.itemID == depletionIngredient and paidReview.quantity == 3,
+        "without a bag snapshot, an open auction house can still offer unpaid mail-bound stock for another job")
+    assert(not followup.GetReady() and followup.GetReady(true),
+        "Pending prefers actionable shopping at the auction house while explicit bag clearing remains available")
+    local purchaseCalls = calls
+    assert(followup.OpenReview(paidReview) and opened.jobId == second.id and opened.itemID == depletionIngredient
+        and calls == purchaseCalls, "the reminder opens the full Shopping List without submitting a purchase")
+
+    local savedMail = Flux.Mail
+    Flux.Mail = {GetLogisticsObservedMail = function() return {[depletionIngredient] = 3}, 1 end}
+    local delivered = assert(FC.Queue.GetRequirements(second)[1])
+    local deliveredNeed = FC.Logistics.GetAuctionNeeds({delivered})[delivered]
+    assert(deliveredNeed and deliveredNeed.toBuy == 0 and deliveredNeed.pendingMail == 3 and not followup.GetReview(),
+        "verified native mail suppresses another purchase in both Shopping and Pending")
+    Flux.Mail = savedMail
+
+    craftEntry.requirement.auctionAwaiting = nil
+    assert(FC.Queue.Cancel(second.id))
+    AuctionHouseFrame, FC.UI, FC.Clients.GetCraftAcquisitionSnapshot, FC.Execution.GetReadyRestockCraft =
+        savedHouse, savedUI, savedSnapshot, savedReady
+end
+do
     local followup = FC.testRestockCraft
     FC.Execution.GetReadyRestockCraft = function()
         return craftJob.tasks[1], 2, craftJob
@@ -1240,6 +1394,14 @@ do
     craftJob.status, task.status = originalJob, originalTask
     FC.Execution.GetReadyRestockCraft, FC.Execution.GetCarriedOutputRecovery, FC.Execution.ResumeWithCarriedOutput = nil, nil, nil
     FC.Execution.ProcessClick = originalProcessClick
+end
+do
+    local followup, task = FC.testRestockCraft, craftJob.tasks[1]
+    local originalJob, originalTask, originalEvidence = craftJob.status, task.status, task.evidence
+    craftJob.status, task.status, task.evidence = "uncertain", "uncertain", {}
+    assert(not followup.GetReview() and not followup.GetReady(),
+        "an unconfirmed craft alone provides neither a HUD review nor an executable craft")
+    craftJob.status, task.status, task.evidence = originalJob, originalTask, originalEvidence
 end
 assert(FC.Logistics.BuyAuction(craftEntry, 3))
 searchReady()
@@ -1291,8 +1453,9 @@ do
         "the HUD passes its exact accepted job to the shared Flowcraft presentation")
     local processClick = FC.Execution.ProcessClick
     local directClicks = 0
-    FC.Execution.ProcessClick = function(candidate, task)
-        assert(candidate == craftJob and task == craftJob.tasks[1])
+    FC.Execution.ProcessClick = function(candidate, task, forRestock, makeSpace, expectedBatch)
+        assert(candidate == craftJob and task == craftJob.tasks[1] and forRestock and not makeSpace
+            and expectedBatch == restockCraftBatch)
         directClicks = directClicks + 1
         return true, "Started from the HUD", craftJob
     end
@@ -1421,8 +1584,8 @@ local cancelled = acceptSupply(cancelledItem)
 local cancelledEntry = assert(FC.Queue.GetRequirements(cancelled)[1])
 acknowledgeThree(cancelledEntry)
 assert(FC.Queue.Cancel(cancelled.id) and #FC.Queue.GetRequirements(cancelled) == 0)
-assert(FC.testRestockCraft.GetIncoming()[cancelledItem] == 3,
-    "a paid receipt remains visible after the associated plan is cancelled")
+assert(FC.testRestockCraft.GetIncoming()[cancelledItem] == nil,
+    "cancelling the associated plan clears its mail follow-up")
 local nextJob, laterJob = acceptSupply(cancelledItem), acceptSupply(cancelledItem)
 local nextEntry = assert(FC.Queue.GetRequirements(nextJob)[1])
 local laterEntry = assert(FC.Queue.GetRequirements(laterJob)[1])
@@ -1433,7 +1596,7 @@ assert(FC.Logistics.GetAuctionNeed(laterEntry).toBuy == 5, "the released purchas
 
 assert(FC.Queue.Initialize(FC.state.char))
 assert(FC.Logistics.GetAuctionNeed(nextEntry).toBuy == 2, "confirmed units must survive a reload")
-assert(FC.testRestockCraft.GetIncoming()[cancelledItem] == 3, "the detached HUD receipt survives a reload")
+assert(FC.testRestockCraft.GetIncoming()[cancelledItem] == nil, "reload does not restore a cancelled mail follow-up")
 mail[cancelledItem], ownerPending[cancelledItem], mailGeneration = 2, 2, mailGeneration + 1
 FC:Emit("INVENTORY_CHANGED", nil, {regions = {mail = true}})
 nextNeed = FC.Logistics.GetAuctionNeed(nextEntry)
@@ -1444,7 +1607,7 @@ stock[cancelledItem], mail[cancelledItem], ownerPending[cancelledItem], reports 
 FC:Emit("INVENTORY_CHANGED", nil, {regions = {bags = true, mail = true}})
 nextNeed = FC.Logistics.GetAuctionNeed(nextEntry)
 assert(nextNeed.remaining == 3 and nextNeed.pendingIncoming == 1 and nextNeed.toBuy == 2)
-assert(FC.testRestockCraft.GetIncoming()[cancelledItem] == 1, "a partial collection leaves the remaining paid units")
+assert(FC.testRestockCraft.GetIncoming()[cancelledItem] == nil, "a partial pickup keeps the cancelled follow-up hidden")
 assert(FC.Logistics.GetAuctionNeed(laterEntry).toBuy == 5)
 stock[cancelledItem], reports = 3, reports + 1
 FC:Emit("INVENTORY_CHANGED", nil, {regions = {bags = true}})
@@ -1473,6 +1636,8 @@ assert(FC.Logistics.BuyAuction(mixedActiveEntry, 2))
 searchReady()
 assert(FC.Logistics.BuyAuction(mixedActiveEntry, 2))
 terminal("confirmed")
+assert(FC.testRestockCraft.GetIncoming()[mixedReceiptsItem] == 2,
+    "the mail follow-up counts only the active job's paid units when jobs share an item")
 stock[mixedReceiptsItem], reports = 2, reports + 1
 FC:Emit("INVENTORY_CHANGED", nil, {regions = {bags = true}})
 assert(mixedActiveEntry.requirement.auctionAwaiting == 0 and mixedCancelledEntry.requirement.auctionAwaiting == 3,
@@ -1492,7 +1657,9 @@ local restockID = "item:" .. cancelledRestockItem
 assert(policy.Request(restockID, "restock", {manual = true, source = "auction"}))
 local restock = FC.Queue.GetJobs()[#FC.Queue.GetJobs()]
 acknowledgeThree(assert(FC.Queue.GetRequirements(restock)[1]))
+assert(FC.testRestockCraft.GetIncoming()[cancelledRestockItem] == 3, "an active restock order still displays its receipt")
 assert(FC.Queue.Cancel(restock.id))
+assert(FC.testRestockCraft.GetIncoming()[cancelledRestockItem] == nil, "cancelled restock clears its mail follow-up")
 assert(policy.GetDemand(restockID).uncovered == 2)
 mail[cancelledRestockItem], ownerPending[cancelledRestockItem], mailGeneration = 3, 3, mailGeneration + 1
 FC:Emit("INVENTORY_CHANGED", nil, {regions = {mail = true}})
@@ -1671,6 +1838,23 @@ local outstanding, fromClosedBank = FC.Queue.OutstandingOutput(alternateBank)
 assert(outstanding == 10 and fromClosedBank == 0 and originalAuction.remaining == 10 and originalAuction.kind == "auction"
     and not alternateBank.acquisition and alternateBank.lastAcquisition.credited == 10,
     "confirmed bank receipts preserve the original requirement and do not retain temporary bank coverage")
+do
+    assert(FC.Queue.Initialize({}))
+    local previousStock, previousBank, previousQuotes = stock[501], petBank, FC.MarketAdapter.QuoteItems
+    stock[501], petBank = 0, 10
+    FC.MarketAdapter.QuoteItems = function() return {[501] = 100}, {} end
+    local function preview()
+        local plan = FC.Logistics.Preview({itemID = 501, quantity = 1, intent = "delivery",
+            destination = {actorKey = FC.state.characterKey, locationKey = "bank"}})
+        return plan
+    end
+    local bankGoal = assert(FC.Queue.Accept(preview(), preview))
+    assert(bankGoal.requirements[1].kind == "auction")
+    assert(#policy.GetAcquisitionRequirements("bank") == 0,
+        "a bank delivery cannot fulfill its acquisition by withdrawing the output from its destination bank")
+    stock[501], petBank, FC.MarketAdapter.QuoteItems = previousStock, previousBank, previousQuotes
+    assert(FC.Queue.Initialize({}))
+end
 print("Accepted bank requirements and live alternate stock handoff passed")
 
 local function testMerchantSubstitution()
@@ -1718,7 +1902,10 @@ local function testMerchantSubstitution()
     local function accept(itemID, quantity, source, replaces)
         local args = {itemID = itemID, quantity = quantity, intent = "supply", replaces = replaces,
             choices = source and {[itemID] = {source = source}}}
-        local function preview() return FC.Logistics.Preview(args) end
+        local function preview()
+            local plan = FC.Logistics.Preview(args)
+            return plan
+        end
         return assert(FC.Queue.Accept(preview(), preview, replaces))
     end
 
@@ -1857,11 +2044,52 @@ local function testMerchantSubstitution()
     local issued = #amounts
     showMerchant(10, 1000, 162)
     assert(#amounts == issued and not deferred.acquisition, "a merchant above the known bundle price cannot issue the fallback")
+    deferredRequirement.maxUnitPrice = 79
+    showMerchant(10, 1000, 160)
+    assert(#amounts == issued and not deferred.acquisition,
+        "an exact merchant offer cannot replace an auction plan above the approved unit ceiling")
+    deferredRequirement.maxUnitPrice = 100
     showMerchant(10, 1000, 160)
     assert(#amounts == issued + 1 and amounts[#amounts].quantity == 2 and amounts[#amounts].total == 160,
         "the next merchant can satisfy an exact shortage with a qualified whole bundle")
     carry(eligible, 2)
     assert(deferred.status == "complete" and deferredRequirement.vendorIssuedCopper == 160)
+    closeMerchant()
+
+    assert(FC.Queue.Initialize({}))
+    stock[eligible] = nil
+    local merchantJob = accept(eligible, 2, "Vendor")
+    local merchantEntry = assert(FC.Queue.GetRequirements(merchantJob)[1])
+    assert(merchantEntry.kind == "vendor")
+    local previousAuctionPrice = FC.Logistics.GetProcurementAuctionPrice
+    FC.Logistics.GetProcurementAuctionPrice = function(itemID, quantity)
+        if itemID == eligible and quantity == 2 then return {totalCopper = 100, quantity = 2}, true end
+    end
+    issued = #amounts
+    showMerchant(10, 1000, 160)
+    assert(#amounts == issued and not merchantJob.acquisition, "a cheaper auction quote vetoes automatic vendor restock")
+    local ok, reason = FC.Logistics.Acquire(merchantEntry)
+    assert(not ok and reason == FC.L.vendorAuctionCheaper and #amounts == issued,
+        "Process also refuses the vendor when the accepted job has a cheaper auction basket")
+    local choice = assert(FC.Logistics.GetAuctionNeed(merchantEntry))
+    assert(choice.auctionCheaper and choice.maxTotalPrice == 159, "the cheaper auction remains a valid shopping route")
+    local vendor = assert(policy.GetAcquisitions(eligible, FC.state.characterKey)[1])
+    local previousNativeCost = FluxAuctionRestock.GetVendorAuctionCost
+    FC.Logistics.GetProcurementAuctionPrice = function() end
+    FluxAuctionRestock.GetVendorAuctionCost = function(itemID, quantity)
+        if itemID == eligible and quantity == 2 then return 100, true end
+    end
+    assert(FC.Logistics.IsAuctionCheaperForVendor(vendor, 2), "FluxUI's native scan also protects the companion vendor route")
+    local previousMarketQuote = FC.MarketAdapter.GetQuote
+    FC.MarketAdapter.GetQuote = function() return {itemID = eligible, unit = "item", unitPrice = 10, age = 0} end
+    FluxAuctionRestock.GetVendorAuctionCost = function() return nil, true end
+    assert(FC.Logistics.IsAuctionCheaperForVendor(vendor, 2) == false,
+        "a native shortage takes precedence over a cached cheap price")
+    FluxAuctionRestock.GetVendorAuctionCost = function() end
+    assert(FC.Logistics.IsAuctionCheaperForVendor(vendor, 2), "a valid estimate can veto a vendor purchase without a live scan")
+    FC.MarketAdapter.GetQuote = previousMarketQuote
+    FluxAuctionRestock.GetVendorAuctionCost = previousNativeCost
+    FC.Logistics.GetProcurementAuctionPrice = previousAuctionPrice
     closeMerchant()
 end
 testMerchantSubstitution()
@@ -2272,6 +2500,7 @@ local function testLiveAuctionReview()
         and remaining.pendingIncoming == 20, "an approved live stack updates receipts and leaves the accepted plan intact")
     FC.Logistics.ClearAuctionPrices()
     assert(not FC.Logistics.GetAuctionNeed(entry).livePrice, "closing the Auction House forgets live review")
+
 end
 testLiveAuctionReview()
 
@@ -2632,9 +2861,9 @@ do (function()
         -- Leave the wallet stale until the mock receives observations.
         return true, nil, amount
     end
-    local function enqueue(id, automatic)
+    local function enqueue(id, automatic, quantity)
         local function preview()
-            return FC.Logistics.Preview({recipeId = id, quantity = 1, autoBuyVendor = automatic})
+            return FC.Logistics.Preview({recipeId = id, quantity = quantity or 1, autoBuyVendor = automatic})
         end
         return assert(FC.Queue.Accept(preview(), preview))
     end
@@ -2786,6 +3015,127 @@ do (function()
         stackLimit, stackFailure, GetMerchantItemMaxStack = nil, nil, merchantMaxStack
     end
 
+    do
+        local clients, savedItem = FC.Clients, C_Item
+        local savedFree, savedCapacity = clients.GetGenericFreeSlots, clients.GetCraftBagCapacity
+        local inputs = recipes[62207].reagents
+        local fullThread, fullDye = inputs[1].quantity, inputs[2].quantity
+        local free, laterPurchaseReserve, outputRoom = 5, nil, false
+        local merchantMaxStack = GetMerchantItemMaxStack
+        inputs[1].quantity, inputs[2].quantity = 2, 1
+        C_Item = {GetItemMaxStackSizeByID = function() return 20 end}
+        clients.GetGenericFreeSlots = function() return free end
+        clients.GetCraftBagCapacity = function(task, _, wanted, estimate, reserve)
+            local itemID = task.outputItemID
+            if not estimate then
+                assert(itemID == recipes[62207].outputItemID and wanted == 1 and reserve == free)
+                return outputRoom and 1 or nil
+            end
+            assert((itemID == thread or itemID == dye) and reserve >= 1)
+            if itemID == dye and #calls == 1 then laterPurchaseReserve = reserve end
+            local used = (stock[itemID] or 0) % 20
+            local partial = used > 0 and 20 - used or 0
+            return math.min(wanted, partial + 20 * (free - reserve))
+        end
+        for _, automatic in ipairs({true, false}) do
+            merchant(10000)
+            free, laterPurchaseReserve = 5, nil
+            local job = enqueue(62207, automatic, 150)
+            assert(FC.Logistics.GetCraftRestockBagReserve() == 2, "the two queued reagents need two reserved slots")
+            merchantVisible, indexReady, autoAllowed = true, true, automatic
+            free = nil
+            assert(not FC.testRestockCraft.GetVendorStage().canBuy, "unknown bag space defers a vendor phase")
+            free = 5
+            if automatic then
+                nativeEvents.MERCHANT_SHOW()
+                drain()
+            else
+                local phase = assert(FC.testRestockCraft.GetVendorStage())
+                assert(phase.canBuy and FC.testRestockCraft.BuyVendorStage(phase.key))
+            end
+            assert(#calls == 2 and calls[1].itemID == thread and calls[1].quantity == 20
+                and calls[2].itemID == dye and calls[2].quantity == 20,
+                "five slots buy one carried stack of each reagent instead of filling the bags with the first SKU")
+            assert(laterPurchaseReserve == 4 and receipt(job, thread).quantity == 20 and receipt(job, dye).quantity == 20,
+                "the second reagent leaves room for both crafted items and the first unsettled receipt")
+            local confirmations = #vendorReceipts
+            free = 4
+            carried(dye, 20)
+            assert(#vendorReceipts == confirmations + 1 and vendorReceipts[confirmations + 1].itemID == dye,
+                "observing the receipt publishes one confirmation for both merchant modes")
+            free = 3
+            carried(thread, 20)
+            assert(#vendorReceipts == confirmations + 2 and #calls == 2 and not job.acquisition and outstanding(job) == 2
+                and FC.Logistics.GetCraftRestockBagReserve() == 1 and not FC.testRestockCraft.GetVendorStage().canBuy,
+                "receipts preserve the remaining order without buying another round into the same bags")
+        end
+        inputs[1].quantity, inputs[2].quantity = fullThread, fullDye
+        merchant(10000)
+        free, outputRoom = 5, true
+        enqueue(62207, false, 10)
+        merchantVisible, indexReady, autoAllowed = true, true, false
+        assert(plannerProvider.BuyVendorRequirements(false) and #calls == 2 and calls[1].quantity == 40
+            and calls[2].quantity == 20,
+            "a craft that needs more than one stack can stage enough of both reagents for its first cast")
+
+        inputs[1].quantity, inputs[2].quantity = 2, 1
+        GetMerchantItemMaxStack = function() return 20 end
+        stackLimit = 20
+        for _, automatic in ipairs({true, false}) do
+            merchant(10000)
+            free, outputRoom = 6, true
+            local carriedDye = automatic and 0 or 20
+            stock[dye] = carriedDye
+            local job = enqueue(62207, automatic, 150)
+            merchantVisible, indexReady, autoAllowed = true, true, automatic
+            if automatic then
+                nativeEvents.MERCHANT_SHOW()
+                drain()
+            else
+                local phase = assert(FC.testRestockCraft.GetVendorStage())
+                assert(phase.canBuy and FC.testRestockCraft.BuyVendorStage(phase.key))
+            end
+            assert(#calls == 4 and ordersOf(thread) == 3 and ordersOf(dye) == 1
+                and receipt(job, thread).quantity == 60 and receipt(job, dye).quantity == 20,
+                "six slots stage the larger 2:1 order across native chunks and retain two free slots")
+            free = 2
+            carried(thread, 60)
+            carried(dye, carriedDye + 20)
+            assert(#calls == 4 and not job.acquisition and outstanding(job) == 2,
+                "settling simultaneous restock receipts retains the remaining crafting order")
+        end
+
+        merchant(10000)
+        free, outputRoom = 6, true
+        stock[thread], stock[dye] = 10, 150
+        local job = enqueue(62207, false, 150)
+        local entry = assert(FC.Queue.GetRequirements(job)[1])
+        assert(entry.itemID == thread and #FC.Queue.GetRequirements(job) == 1)
+        merchantVisible, indexReady, autoAllowed = true, true, false
+        assert(FC.Logistics.Acquire(entry, false) and #calls == 6 and ordersOf(thread) == 6
+            and calls[6].quantity == 10 and receipt(job, thread).quantity == 110,
+            "one direct purchase uses five full slots and the existing partial reagent stack")
+
+        merchant(10000)
+        stock[thread], stock[dye] = 10, 150
+        job = enqueue(62207, false, 150)
+        entry = assert(FC.Queue.GetRequirements(job)[1])
+        merchantVisible, indexReady, autoAllowed = true, true, false
+        local savedPlan = FC.Logistics.PlanCraftAcquisition
+        FC.Logistics.PlanCraftAcquisition = function(entries, _, options)
+            assert(entries[1].job == job and options.surface == "vendor"
+                and options.vendorByItem[thread].demand >= 40 and options.reserveSlots >= 1)
+            return {quantities = {[thread] = 40}}, true
+        end
+        assert(FC.Logistics.Acquire(entry, false) and #calls == 2 and ordersOf(thread) == 2
+            and receipt(job, thread).quantity == 40,
+            "the merchant dispatches only the units required for the planned craft wave")
+        FC.Logistics.PlanCraftAcquisition = savedPlan
+        inputs[1].quantity, inputs[2].quantity = fullThread, fullDye
+        stackLimit, GetMerchantItemMaxStack = nil, merchantMaxStack
+        clients.GetGenericFreeSlots, clients.GetCraftBagCapacity, C_Item = savedFree, savedCapacity, savedItem
+    end
+
     merchant(20)
     first, second = enqueue(62201, true), enqueue(62202, true)
     merchantVisible, indexReady, autoAllowed = true, true, true
@@ -2889,10 +3239,432 @@ do (function()
     carried(shared, 4)
     assert(#calls == 1 and outstanding(first) == 0 and outstanding(second) == 0)
 
+    first, second = mixedOrders(false, false)
+    assert(FC.Logistics.GetCraftRestockBagReserve() == 0, "unbought shopping rows do not reserve a mail slot")
+    first.requirements[1].auctionAwaiting = 2
+    assert(FC.Logistics.GetCraftRestockBagReserve() >= 1, "paid shopping arrivals reserve mailbox space")
+    carried(shared, 2)
+    assert(FC.Logistics.GetCraftRestockBagReserve() == 0, "collecting the paid arrival releases its bag reserve")
+
     first, second = mixedOrders(true, false)
     first.requirements[1].auctionAwaiting = 2
     assert(plannerProvider.BuyVendorRequirements(false) and #calls == 1 and calls[1].quantity == 2
         and not first.acquisition and second.acquisition,
         "a paid auction receipt excludes just its overlapping order from the shared merchant offer")
+
+    local running
+    local originalBusy = FC.Execution.IsBusy
+    FC.Execution.IsBusy = function() return running end
+    FC.Execution.BlocksPurchase = function(itemID) return running and itemID == shared end
+    for _, automatic in ipairs({false, true}) do
+        merchant(100)
+        first = enqueue(62201, automatic)
+        running, first.status = true, "running"
+        merchantVisible, indexReady, autoAllowed = true, true, automatic
+        if automatic then
+            FC:Emit("EXECUTION_CHANGED")
+            drain()
+        else
+            stage = assert(FC.testRestockCraft.GetVendorStage())
+            local ordinaryRestocks = merchantPresses
+            assert(stage.canBuy and FC.testRestockCraft.BuyVendorStage(stage.key) and merchantPresses == ordinaryRestocks)
+        end
+        assert(#calls == 1 and calls[1].itemID == thread, "the running order can buy its unrelated material")
+        carried(thread, 2)
+        assert(#calls == 1 and outstanding(first) == 1 and first.status == "running",
+            "observing the merchant receipt must leave the craft and its conflicting reagent alone")
+        local waiting = assert(FC.testRestockCraft.GetVendorStage())
+        assert(waiting.waitingForCraft and not waiting.canBuy and waiting.items[shared] == 2,
+            "Pending identifies a live merchant offer held by an active craft")
+        assert(not FC.testRestockCraft.BuyVendorStage(waiting.key) and #calls == 1,
+            "a status for a reagent being consumed must not submit a native purchase")
+        running, first.status = false, "queued"
+        FC:Emit("EXECUTION_CHANGED")
+        drain()
+        assert(#calls == 2 and ordersOf(shared) == 1 and receipt(first, shared),
+            "the approved deferred material runs on the execution event without another click")
+        carried(shared, 2)
+        assert(outstanding(first) == 0 and #calls == 2)
+    end
+    do
+        merchant(10000)
+        local clients, savedTarget = FC.Clients, FC.target
+        local savedSnapshot, savedMax = clients.GetCraftAcquisitionSnapshot, GetMerchantItemMaxStack
+        local savedCapability = clients.HasCraftAcquisitionSnapshot
+        FC.target = "forever"
+        clients.HasCraftAcquisitionSnapshot = function() return true end
+        clients.GetCraftAcquisitionSnapshot = function(refs)
+            local items = {}
+            for itemID in pairs(refs) do
+                local count = stock[itemID] or 0
+                items[itemID] = {stackSize = itemID == shared and 20 or 5, carried = count,
+                    stacks = count > 0 and {count} or {}, specialty = {}, verified = true}
+            end
+            return {freeSlots = 12, specialtySlots = {}, items = items}, true
+        end
+        GetMerchantItemMaxStack = function() return 20 end
+        stackLimit = 20
+        local job = enqueue(62205, true, 20)
+        running, job.status = true, "running"
+        merchantVisible, indexReady, autoAllowed = true, true, true
+        FC:Emit("EXECUTION_CHANGED")
+        drain()
+        local waiting = assert(FC.testRestockCraft.GetVendorStage())
+        assert(waiting.waitingForCraft and not waiting.canBuy and waiting.items[shared] == 40 and #calls == 0,
+            "a live 40-unit restock waits while the current batch consumes that reagent")
+        local pending = FC.testRestockCraft
+        local finishedItem = job.tasks[1].outputItemID
+        FC.testActiveCraft = {itemID = finishedItem, quantity = 15}
+        local activeItem, activeQuantity = pending.GetActiveCraft()
+        assert(activeItem == finishedItem and activeQuantity == 15 and not pending.GetVendorStage(),
+            "the companion follows the submitted output batch while a deferred reagent purchase is waiting")
+        drain()
+        local ownerFollowup = FluxAuctionRestock.Followup
+        local savedProgress = ownerFollowup.RefreshCraftProgress
+        local progressRefreshes, fullRefreshes = 0, FC.followupRefreshes + FC.receiptRefreshes
+        ownerFollowup.RefreshCraftProgress = function()
+            local itemID, remaining = pending.GetActiveCraft()
+            assert(itemID == finishedItem and remaining == 14)
+            progressRefreshes = progressRefreshes + 1
+        end
+        FC.testActiveCraft.quantity = 14
+        FC:Emit("CRAFT_PROGRESS")
+        FC:Emit("CRAFT_PROGRESS")
+        drain()
+        assert(progressRefreshes == 1 and FC.followupRefreshes + FC.receiptRefreshes == fullRefreshes,
+            "duplicate progress signals only refresh the active craft display")
+        ownerFollowup.RefreshCraftProgress = savedProgress
+        local policyStage = assert(plannerProvider.GetVendorStage())
+        assert(policyStage.waitingForCraft and policyStage.items[shared] == 40 and #calls == 0,
+            "hiding the reagent in Pending preserves the shared merchant plan and purchase lock")
+        running, job.status = false, "queued"
+        FC.testActiveCraft = nil
+        local resumed = assert(pending.GetVendorStage())
+        assert(not pending.GetActiveCraft() and resumed.canBuy and resumed.items[shared] == 40,
+            "settling the craft restores the next actionable vendor batch")
+        FC:Emit("EXECUTION_CHANGED")
+        drain()
+        assert(#calls == 2 and ordersOf(shared) == 2 and receipt(job, shared).quantity == 40,
+            "the execution event purchases the staged 40 units in two native stacks")
+        FC:Emit("EXECUTION_CHANGED")
+        drain()
+        assert(#calls == 2, "repeated refreshes do not reissue the waiting merchant batch")
+        GetMerchantItemMaxStack, clients.GetCraftAcquisitionSnapshot, FC.target = savedMax, savedSnapshot, savedTarget
+        clients.HasCraftAcquisitionSnapshot = savedCapability
+        stackLimit = nil
+    end
+    FC.Execution.IsBusy, FC.Execution.BlocksPurchase = originalBusy, nil
+    do
+        merchant(10000)
+        local job = enqueue(62205, false, 20)
+        local task = job.tasks[1]
+        local originalPlan, originalReady = FC.Logistics.PlanCraftAcquisition, FC.Execution.GetReadyRestockCraft
+        local pending = FC.testRestockCraft
+        FC.Execution.GetReadyRestockCraft = function() return task, 5, job end
+        FC.Logistics.PlanCraftAcquisition = function(entries, available, options)
+            if options.surface == "vendor" and options.job == job and options.vendorByItem[shared] then
+                -- A compatible reagent slot can take extra stock without
+                -- taking away room for the five potions already ready.
+                return {task = task, stageExecutions = 5, quantities = {[shared] = 20}, reserveSlots = 1}, true
+            end
+            return originalPlan(entries, available, options)
+        end
+        merchantVisible, indexReady, autoAllowed = true, true, false
+        local nextPurchase = assert(pending.GetVendorStage())
+        assert(nextPurchase.canBuy and nextPurchase.items[shared] == 20 and not pending.GetReady(),
+            "a live restock that preserves the five-cast batch takes priority over starting it")
+        merchantVisible = false
+        local ready = assert(pending.GetReady())
+        assert(ready.taskId == task.taskId and ready.quantity == 5,
+            "a closed merchant does not prevent crafting the five carried units")
+        FC.Logistics.PlanCraftAcquisition, FC.Execution.GetReadyRestockCraft = originalPlan, originalReady
+    end
+    do
+        local clients, savedTarget = FC.Clients, FC.target
+        local savedSnapshot, savedCapability = clients.GetCraftAcquisitionSnapshot, clients.HasCraftAcquisitionSnapshot
+        local savedOffer = FluxVendorAuto.GetLogisticsOffer
+        local freeSlots, hidden
+        FC.target = "forever"
+        clients.HasCraftAcquisitionSnapshot = function() return true end
+        clients.GetCraftAcquisitionSnapshot = function(refs)
+            local items = {}
+            for itemID in pairs(refs) do
+                local count = stock[itemID] or 0
+                items[itemID] = {stackSize = itemID >= 62200 and 1 or 20, carried = count,
+                    stacks = count > 0 and {{quantity = count, generic = true, merge = true}} or {},
+                    specialty = {}, verified = true}
+            end
+            return {freeSlots = freeSlots, specialtySlots = {}, items = items}, true
+        end
+        FluxVendorAuto.GetLogisticsOffer = function(itemID)
+            if itemID ~= hidden then return savedOffer(itemID) end
+        end
+
+        local function queueAtMerchant(slots, unavailable)
+            merchant(10000)
+            freeSlots, hidden = slots, unavailable
+            local one, two = enqueue(62203, false), enqueue(62204, false)
+            merchantVisible, indexReady, autoAllowed = true, true, false
+            return assert(plannerProvider.GetVendorStage()), one, two
+        end
+
+        local pool, one, two = queueAtMerchant(12)
+        assert(pool.canBuy and pool.items[extra] == 2 and pool.items[laterItem] == 2,
+            "a roomy merchant lists approved reagents across both queued crafts")
+        assert(FC.testRestockCraft.BuyVendorStage(pool.key) and #calls == 2 and ordersOf(extra) == 1
+            and ordersOf(laterItem) == 1 and receipt(one, extra).quantity == 2
+            and receipt(two, laterItem).quantity == 2,
+            "one Pending press issues both exact vendor orders with their own receipts")
+        assert(not FC.testRestockCraft.BuyVendorStage(pool.key) and #calls == 2,
+            "the spent multi-order purchase stage cannot issue twice")
+
+        merchant(10000)
+        freeSlots, hidden = 12, nil
+        one, two = enqueue(62205, false), enqueue(62206, false)
+        merchantVisible, indexReady, autoAllowed = true, true, false
+        pool = assert(plannerProvider.GetVendorStage())
+        assert(pool.canBuy and pool.items[shared] == 4 and FC.testRestockCraft.BuyVendorStage(pool.key)
+            and #calls == 1 and calls[1].quantity == 2 and receipt(one, shared) and not receipt(two, shared),
+            "a pooled shared reagent shows the total while the first receipt remains pending")
+        carried(shared, 2)
+        assert(#calls == 2 and calls[2].quantity == 2 and not receipt(one, shared) and receipt(two, shared),
+            "the same Pending action continues after the first carried observation")
+        carried(shared, 4)
+        assert(#calls == 2 and outstanding(one) == 0 and outstanding(two) == 0,
+            "shared reagents settle against the two independent craft orders only once")
+
+        pool = queueAtMerchant(4)
+        assert(pool.canBuy and pool.items[extra] == 2 and pool.items[laterItem] == 2,
+            "both orders can share a purchase when the remaining two slots fit their outputs")
+
+        pool, one, two = queueAtMerchant(3)
+        assert(pool.canBuy and pool.items[extra] == 2 and not pool.items[laterItem]
+            and FC.testRestockCraft.BuyVendorStage(pool.key) and #calls == 1 and receipt(one, extra)
+            and not receipt(two, laterItem),
+            "tight bags preserve the first feasible merchant wave and its output space")
+
+        merchant(10000)
+        freeSlots, hidden = 3, nil
+        one, two = enqueue(62203, true), enqueue(62204, true)
+        merchantVisible, indexReady, autoAllowed = true, true, true
+        nativeEvents.MERCHANT_SHOW()
+        drain()
+        assert(#calls == 1 and receipt(one, extra) and not receipt(two, laterItem),
+            "the first automatic pass only approves the order that fits in the initial bags")
+        freeSlots, stock[extra], reports = 12, 2, reports + 1
+        inventoryListener({regions = {bags = true}})
+        drain()
+        assert(#calls == 2 and not receipt(one, extra) and receipt(two, laterItem),
+            "settling an exhausted automatic pass must use the newly published space for the next order")
+        inventoryListener({regions = {bags = true}})
+        drain()
+        assert(#calls == 2, "the fresh pass must not issue its waiting receipt again")
+
+        pool, one, two = queueAtMerchant(12, extra)
+        assert(pool.canBuy and not pool.items[extra] and pool.items[laterItem] == 2
+            and FC.testRestockCraft.BuyVendorStage(pool.key) and #calls == 1 and not receipt(one, extra)
+            and receipt(two, laterItem),
+            "a missing offer for an earlier order cannot hide a valid later purchase")
+
+        merchant(10000)
+        FluxVendorAuto.GetLogisticsOffer = savedOffer
+        FC.target = savedTarget
+        clients.GetCraftAcquisitionSnapshot, clients.HasCraftAcquisitionSnapshot = savedSnapshot, savedCapability
+    end
+    do
+        merchant(100000)
+        local earlier, final, fish, kelp, oil, potions = 731101, 731102, 731111, 731112, 731113, 731114
+        local actor = FC.state.characterKey
+        local catalog = {characterKey = actor, revision = 1, byOutput = {[oil] = {earlier}}, recipesById = {
+            [earlier] = {id = earlier, professionId = 171, characterKey = actor, learned = true, completeness = "complete",
+                yield = 1, yieldMax = 1, outputKind = "item", outputItemID = oil,
+                reagents = {{itemID = fish, quantity = 2}, {itemID = thread, quantity = 1}}},
+            [final] = {id = final, professionId = 171, characterKey = actor, learned = true, completeness = "complete",
+                yield = 1, yieldMax = 1, outputKind = "item", outputItemID = potions,
+                reagents = {{itemID = oil, quantity = 2}, {itemID = kelp, quantity = 1}, {itemID = dye, quantity = 1}}},
+        }}
+        local function vendorEstimate(itemID)
+            return {itemID = itemID, unit = "item", source = "vendor", estimate = true,
+                bundleSize = 1, bundlePrice = 10, unitPrice = 10, provenance = "fixture"}
+        end
+        local function preview()
+            return FC.Planner.Preview({catalog = catalog, characterKey = actor, rootRecipeId = final, quantity = 200,
+                destination = {actorKey = actor, locationKey = "bags"}, quotes = {[fish] = 20, [kelp] = 40},
+                vendorEstimates = {[thread] = vendorEstimate(thread), [dye] = vendorEstimate(dye)},
+                choices = {[oil] = {source = "Make"}, [fish] = {source = "Buy"}, [kelp] = {source = "Buy"},
+                    [thread] = {source = "Vendor"}, [dye] = {source = "Vendor"}}})
+        end
+        local staged = assert(FC.Queue.Accept(preview(), preview))
+        local clients, savedTarget = FC.Clients, FC.target
+        local savedSnapshot, savedMax = clients.GetCraftAcquisitionSnapshot, GetMerchantItemMaxStack
+        local savedCapability = clients.HasCraftAcquisitionSnapshot
+        FC.target = "forever"
+        clients.HasCraftAcquisitionSnapshot = function() return true end
+        clients.GetCraftAcquisitionSnapshot = function(refs)
+            local items = {}
+            for itemID in pairs(refs) do
+                items[itemID] = {stackSize = itemID == potions and 5 or 20, carried = 0, stacks = {},
+                    specialty = {}, verified = true}
+            end
+            return {freeSlots = 59, specialtySlots = {}, items = items}, true
+        end
+        GetMerchantItemMaxStack = function() return 40 end
+        stackLimit, merchantVisible, indexReady, autoAllowed = 40, true, true, false
+        local phase = assert(plannerProvider.GetVendorStage())
+        assert(phase.canBuy and phase.items[thread] == 320 and not phase.items[dye],
+            "the live merchant stage budgets both future auction materials before buying the precursor vials")
+        assert(FC.testRestockCraft.BuyVendorStage(phase.key))
+        assert(#calls == 8 and ordersOf(thread) == 8 and ordersOf(dye) == 0
+            and staged.acquisition and staged.acquisition.quantity == 320 and staged.acquisition.credited == 0,
+            "the native pass may issue the 320-vial wave and must hold later vendor reagents")
+        plannerProvider.BuyVendorRequirements(false)
+        assert(#calls == 8, "rerunning a pass while its first receipt is pending must not issue later materials")
+
+        GetMerchantItemMaxStack, clients.GetCraftAcquisitionSnapshot, FC.target = savedMax, savedSnapshot, savedTarget
+        clients.HasCraftAcquisitionSnapshot = savedCapability
+        stackLimit = nil
+        merchant(10000)
+    end
+
     FluxVendorAuto.DoRestockManual, policy.BuyVendorRequirements = nativeVendorRestock, ownerVendorBuy
+
+    merchant(100)
+    autoAllowed, inboxObserved, sharedVendorKnown = false, true, false
+    local enchantID = 62301
+    recipes[enchantID] = {id = enchantID, professionId = 333, name = "Enchant Chest - Fixture", icon = 136245,
+        learned = true, completeness = "complete",
+        characterKey = FC.state.characterKey, outputKind = "enchant", yield = 1, yieldMax = 1,
+        reagents = {{itemID = shared, quantity = 2}, {itemID = thread, quantity = 1}}}
+    carried(shared, 1)
+
+    local priceItems, outputItemID = FC.Logistics.GetRecipePriceItems(enchantID)
+    assert(#priceItems == 2 and priceItems[1] == shared and priceItems[2] == thread and outputItemID == nil,
+        "enchant pricing scans its reagents without treating the spell or target as a sale item")
+    local preview = assert(FC.Logistics.PreviewEnchant(enchantID, 2))
+    local materialValue = 0
+    for _, reagent in ipairs(preview.tree.children) do materialValue = materialValue + reagent.fullValue end
+    assert(materialValue > 0 and preview.summary.fullValue == materialValue
+        and FC.Pricing.OutputUnitCost(preview.summary) == materialValue / 2,
+        "the enchant preview prices all applications and exposes their per-application material cost")
+    local enchant = assert(FC.Logistics.AcceptEnchant(enchantID, 2, nil, preview))
+    local another = assert(FC.Logistics.AcceptEnchant(enchantID, 1))
+    assert(enchant.rootItemID == nil and FC.Queue.OutstandingOutput(enchant) == 2
+        and FC.Queue.OutstandingOutput(another) == 1 and FC.Queue.CanGroup(enchant, another),
+        "the queue groups repeated applications while reserving each order independently")
+
+    local chosen, applied
+    FC.Enchanting = {MatchesTarget = function() return true end, TargetLabel = function(target) return target.name end}
+    FC.UI = {GetEnchantOrderTarget = function(job) assert(job == enchant); return chosen end,
+        ProcessEnchantOrder = function(job) assert(job == enchant); applied = (applied or 0) + 1; return true end}
+    assert(FC.testRestockCraft.GetEnchant() == nil, "missing enchant mats must not advertise a pending click")
+
+    local function auctionQuantity()
+        local amount = 0
+        for _, entry in ipairs(FC.Logistics.GetAuctionShoppingRequirements()) do
+            assert(entry.itemID == shared and (entry.job == enchant or entry.job == another))
+            amount = amount + entry.quantity
+        end
+        return amount
+    end
+    assert(auctionQuantity() == 5 and FC.Queue.Reserved()[tostring(shared)] == 1,
+        "auction shopping includes the combined enchant shortfall after carried stock is reserved")
+    carried(shared, 4)
+    assert(auctionQuantity() == 2 and FC.Queue.Reserved()[tostring(shared)] == 4,
+        "collecting reagents reduces the ordinary auction shopping list")
+    merchantVisible, indexReady = true, true
+    local enchantVendor = assert(plannerProvider.GetVendorStage())
+    assert(enchantVendor.canBuy and enchantVendor.items[thread] == 3
+        and FC.testRestockCraft.BuyVendorStage(enchantVendor.key) and #calls == 1
+        and calls[1].itemID == thread and calls[1].quantity == 3,
+        "queued enchant reagents use the same temporary vendor restock as item crafts")
+    carried(thread, 3)
+    assert(FC.Queue.Reserved()[tostring(thread)] == 3,
+        "merchant purchases are reserved for their queued enchant applications after bag confirmation")
+    for _, target in ipairs(policy.GetAcquisitionRequirements("vendor")) do
+        assert(target.itemID ~= thread, "confirmed vendor reagents leave the temporary Restock list")
+    end
+
+    local pending = assert(FC.testRestockCraft.GetEnchant())
+    assert(pending.jobId == enchant.id and pending.recipeId == tostring(enchantID) and pending.icon == 136245
+        and pending.quantity == 2 and pending.targetKey == nil and pending.itemID == nil,
+        "ready enchant uses its effect icon and opens the picker without a target item")
+    chosen = {key = "equipment:5:fixture", name = "Fixture Tunic", itemID = 62401}
+    assert(not FC.testRestockCraft.ProcessEnchant(pending) and applied == nil, "a changed target invalidates the old action")
+    pending = assert(FC.testRestockCraft.GetEnchant())
+    assert(pending.targetKey == chosen.key and pending.targetName == chosen.name and pending.targetItemID == chosen.itemID
+        and FC.testRestockCraft.ProcessEnchant(pending) and applied == 1)
+
+    local characterAction = {orderID = 1, actorKey = "next-actor", actorName = "Next Actor", revision = 3,
+        itemID = 62401, quantity = 2}
+    FC.NetworkUI = {GetCharacterAction = function() return characterAction end,
+        OpenCharacterAction = function(selection) return selection == characterAction end}
+    assert(FC.testRestockCraft.GetCharacter() == characterAction)
+    assert(not FC.testRestockCraft.OpenCharacter({orderID = 1, actorKey = "next-actor", revision = 2}))
+    assert(FC.testRestockCraft.OpenCharacter(characterAction))
+end)() end
+
+do (function()
+    local potion, vial, output = 62501, 3371, 62502
+    local exactQuantity, sent = false, 0
+    local previousEstimate, previousCapability = policy.GetVendorPriceEstimate, policy.SupportsExactVendorQuantities
+    local previousGate, previousIssue = FluxVendorAuto.AllowsLogisticsAutomaticPurchase, FluxVendorAuto.BuyForLogistics
+    local function preview()
+        return FC.Logistics.Preview({recipeId = potion, quantity = 1, autoBuyVendor = false})
+    end
+    merchantVisible, indexReady, stock[vial], money = false, false, 0, 100
+    nativeEvents.MERCHANT_CLOSED()
+    drain()
+    local savedCharacter = {}
+    assert(FC.Queue.Initialize(savedCharacter))
+    FC.Catalog.Snapshot = function()
+        return {recipesById = {[potion] = oneReagentRecipe(potion, vial, output)}, byOutput = {[output] = {potion}},
+            revision = 62501, characterKey = FC.state.characterKey}
+    end
+    FC.MarketAdapter.QuoteItems = function() return {[vial] = 7} end
+    FC.Logistics.GetSettings().objective = "value"
+    policy.SupportsExactVendorQuantities = function() return exactQuantity end
+    policy.GetVendorPriceEstimate = function(itemID)
+        if itemID ~= vial then return previousEstimate(itemID) end
+        return {itemID = vial, unit = "item", source = "vendor", estimate = true,
+            bundleSize = 5, bundlePrice = 18, unitPrice = 18 / 5,
+            provenance = "fixture-gold-catalogue", exactQuantity = exactQuantity or nil}
+    end
+    FluxVendorAuto.AllowsLogisticsAutomaticPurchase = function() return false end
+    FluxVendorAuto.GetLogisticsOffer = function(itemID)
+        if itemID ~= vial or not (merchantVisible and indexReady) then return end
+        return {offerId = "vendor:exact:" .. vial, kind = "vendor", itemID = vial, unit = "item",
+            qualified = true, bundleSize = 5, bundlePrice = 18, exactQuantity = exactQuantity,
+            marketContext = "vendor:exact", locationKey = "vendor:exact", availableUnits = 1}
+    end
+    FluxVendorAuto.BuyForLogistics = function(offer, units, validate)
+        assert(offer.exactQuantity and units == 1, "an older craft can buy its one allocated vial")
+        assert(not validate(offer, 5, 18) and not validate(offer, 1, 5),
+            "exact purchase declines unneeded units and altered rounded copper")
+        assert(validate(offer, 1, 4))
+        sent = sent + units
+        return true, nil, units
+    end
+
+    local oldPlan = assert(preview())
+    local job = assert(FC.Queue.Accept(oldPlan, preview))
+    local requirement = assert(job.requirements[1])
+    assert(requirement.kind == "vendor" and requirement.quantity == 5 and requirement.maxTotalPrice == 18)
+    assert(FC.Queue.GetRequirements(job)[1].quantity == 5, "old provider still needs whole bundles")
+    exactQuantity = true
+    assert(FC.Queue.Initialize(savedCharacter) and FC.Queue.GetJob(job.id) == job)
+    assert(FC.Queue.GetRequirements(job)[1].quantity == 1
+        and requirement.quantity == 5 and requirement.maxTotalPrice == 18,
+        "the pending craft reports only its unmet allocation without rewriting its accepted ledger")
+    merchantVisible, indexReady = true, true
+    local row = assert(policy.GetAcquisitionRequirements("vendor")[1])
+    assert(row.jobId == job.id and row.quantity == 1)
+    assert(policy.AcquireRequirement("vendor", row) and sent == 1 and requirement.vendorIssuedCopper == 4)
+    assert(requirement.remaining == 5, "issuing the exact purchase does not claim inventory before it arrives")
+    stock[vial], reports = 1, reports + 1
+    FC:Emit("INVENTORY_CHANGED", nil, {regions = {bags = true}})
+    drain()
+    assert(not job.acquisition and #FC.Queue.GetRequirements(job) == 0 and requirement.remaining == 4,
+        "one received vial satisfies the one-craft allocation without crediting its unused pack surplus")
+    policy.GetVendorPriceEstimate, policy.SupportsExactVendorQuantities = previousEstimate, previousCapability
+    FluxVendorAuto.AllowsLogisticsAutomaticPurchase, FluxVendorAuto.BuyForLogistics = previousGate, previousIssue
 end)() end

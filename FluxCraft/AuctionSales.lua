@@ -1,10 +1,13 @@
 local _, FC = ...
-if FC.disabled then return end
+if FC.disabled and FC.enchantingTarget ~= "retail" then return end
 
 local L = FC.L
+local Sales = {}
+FC.AuctionSales = Sales
 local isSecret = issecretvalue or function() return false end
 local pending, newLines, notifications = {}, {}, {}
 local auctionOpen, mailOpen, legacyRows, mailRows
+local inboxRevision = 0
 local receipts, resolvedAuctions = {}, {}
 local delayedInvoices = {}
 local scheduled, chat, pattern, modernAH, legacyAH, queryNeeded, queryScheduled
@@ -46,14 +49,15 @@ end
 
 local function groupText(group)
     local quantity, total, priced = 0, 0, 0
-    local allQuantities, estimated, differentPrices = true, false, false
+    local allQuantities, allIncoming, estimated, differentPrices = true, true, false, false
     local unitPrice
     for _, sale in ipairs(group.sales) do
         if sale.quantity then quantity = quantity + sale.quantity else allQuantities = false end
+        allIncoming = allIncoming and not sale.paid
         if sale.copper and not sale.ceiling then
             total = total + sale.copper
             priced = priced + 1
-            estimated = estimated or not sale.paid
+            estimated = estimated or not (sale.paid or sale.expectedInvoice)
             if sale.quantity then
                 local unit = sale.copper / sale.quantity
                 differentPrices = differentPrices or (unitPrice ~= nil and unitPrice ~= unit)
@@ -72,9 +76,10 @@ local function groupText(group)
     local amount = L.auctionSoldPending
     local first = group.sales[1]
     if #group.sales == 1 and first.ceiling then
-        amount = L.auctionSoldMaximum:format(money(first.copper))
+        amount = L.auctionSoldIncoming:format(L.auctionSoldMaximum:format(money(first.copper)))
     elseif priced > 0 then
         amount = (estimated and "~" or "") .. money(total)
+        if allIncoming and priced == #group.sales then amount = L.auctionSoldIncoming:format(amount) end
         if priced < #group.sales then
             amount = L.auctionSoldSubtotal:format(amount)
         elseif allQuantities and quantity > 1 then
@@ -103,10 +108,25 @@ local function updateSale(sale, quantity, copper, ceiling)
     if sale.group.message then changedGroups[sale.group] = true end
 end
 
-local function showPayout(sale, quantity, copper)
-    sale.paid = true
-    updateSale(sale, positive(quantity) and quantity or sale.quantity, copper)
+local function showPayout(sale, quantity, copper, invoice, grouped)
+    quantity = positive(quantity) and quantity or nil
+    if invoice.pending then
+        if sale.expectedInvoice and sale.copper == copper and (not quantity or sale.quantity == quantity) then return end
+        sale.expectedInvoice = true
+    else
+        sale.paid = true
+    end
+    updateSale(sale, quantity or sale.quantity, copper)
     if sale.auctionID then resolvedAuctions[sale.auctionID] = true end
+    -- A complete group can establish the total without establishing each auction ID's share.
+    if grouped or not sale.auctionID or not positive(quantity) or not FC.Emit then return end
+    if invoice.receivedAt then
+        FC:Emit("AUCTION_CONFIRMED_PAYOUT", {auctionID = sale.auctionID, quantity = quantity,
+            payoutCopper = copper, deposit = invoice.deposit, cut = invoice.cut, receivedAt = invoice.receivedAt})
+    elseif invoice.pending then
+        FC:Emit("AUCTION_EXPECTED_PAYOUT", {auctionID = sale.auctionID, quantity = quantity, name = sale.name,
+            payoutCopper = copper, expectedAt = sale.payoutAt})
+    end
 end
 
 local function showEstimate(sale, quantity, gross, ceiling)
@@ -157,6 +177,7 @@ local function cacheOwnedAuctions()
                 local lowerMinimum = positive(row.minBid) and row.minBid < gross
                 listings[#listings + 1] = {name = name, auctionID = row.auctionID, gross = gross,
                     quantity = row.quantity, partial = partial, ceiling = partial or buyout and (lowerBid or lowerMinimum),
+                    itemID = readable(row.itemKey, "table") and row.itemKey.itemID,
                     expires = now + remaining + recentSeconds}
             end
         end
@@ -165,22 +186,15 @@ local function cacheOwnedAuctions()
     return true
 end
 
-local function cacheLegacyAuctions()
-    local count, total = GetNumAuctionItems("owner")
-    if not nonnegative(count) or nonnegative(total) and count < total then return end
-    local listings, now = {}, serverTime()
-    for index = 1, count do
-        local name, _, quantity, _, _, _, _, minBid, _, buyout, bid, _, _, _, _, status = GetAuctionItemInfo("owner", index)
-        if readable(name, "string") and positive(quantity) and readable(status, "number") and status == 0 then
-            local gross = positive(buyout) and buyout or (positive(bid) and bid or minBid)
-            if positive(gross) then
-                local ceiling = positive(buyout) and (positive(bid) and bid < buyout or positive(minBid) and minBid < buyout)
-                listings[#listings + 1] = {name = name, gross = gross, quantity = quantity, ceiling = ceiling,
-                    expires = now + listingSeconds}
-            end
+function Sales.GetOwnedLot(auctionID)
+    if legacyAH then return end
+    local now = serverTime()
+    for _, listing in ipairs(ownListings() or {}) do
+        if listing.auctionID == auctionID and positive(listing.itemID) and positive(listing.quantity)
+            and not listing.partial and listing.expires >= now then
+            return {auctionID = listing.auctionID, itemID = listing.itemID, quantity = listing.quantity}
         end
     end
-    saveListings(listings)
 end
 
 local function estimateFromListing(sale)
@@ -271,7 +285,8 @@ local function collectInvoiceGroup(bundles, candidates, invoice)
     if not first then return end
     local group = first.group
     local bundle = bundles[group]
-    local eligible = #candidates > 1 and bundle ~= false and (not bundle or #bundle.sales == #candidates)
+    local eligible = #candidates > 1 and bundle ~= false
+        and (not bundle or (#bundle.sales == #candidates and bundle.pending == invoice.pending))
     for index, sale in ipairs(candidates) do
         if sale.group ~= group or sale.paid or (bundle and bundle.sales[index] ~= sale) then eligible = false end
     end
@@ -279,26 +294,41 @@ local function collectInvoiceGroup(bundles, candidates, invoice)
         for _, sale in ipairs(candidates) do bundles[sale.group] = false end
         return
     end
-    bundle = bundle or {sales = candidates, invoices = {}, allQuantities = true}
+    bundle = bundle or {sales = candidates, invoices = {}, allQuantities = true, pending = invoice.pending}
     bundle.invoices[#bundle.invoices + 1] = invoice
     bundle.allQuantities = bundle.allQuantities and invoice.quantity ~= nil
     bundles[group] = bundle
 end
 
 local function matchTimedInvoices(now)
+    if #delayedInvoices == 0 then return end
+    -- The inbox update can reach us a few frames before its chat notice.
+    if now - delayedInvoices[1].time > recentSeconds then
+        delayedInvoices = {}
+        return
+    end
+    local salesByName = {}
+    for _, sale in ipairs(pending) do
+        local sales = salesByName[sale.name]
+        if not sales then sales = {}; salesByName[sale.name] = sales end
+        sales[#sales + 1] = sale
+    end
     local matches, bundles = {}, {}
     for _, invoice in ipairs(delayedInvoices) do
-        local candidates = {}
-        for _, sale in ipairs(pending) do
-            if matchesInvoice(sale, invoice, now) then candidates[#candidates + 1] = sale end
+        local sales = salesByName[invoice.name]
+        if sales then
+            local candidates = {}
+            for _, sale in ipairs(sales) do
+                if matchesInvoice(sale, invoice, now) then candidates[#candidates + 1] = sale end
+            end
+            for _, sale in ipairs(candidates) do
+                if #candidates == 1 and matches[sale] == nil then matches[sale] = invoice else matches[sale] = false end
+            end
+            collectInvoiceGroup(bundles, candidates, invoice)
         end
-        for _, sale in ipairs(candidates) do
-            if #candidates == 1 and matches[sale] == nil then matches[sale] = invoice else matches[sale] = false end
-        end
-        collectInvoiceGroup(bundles, candidates, invoice)
     end
     for sale, invoice in pairs(matches) do
-        if invoice and not sale.paid then showPayout(sale, invoice.quantity, invoice.copper) end
+        if invoice and not sale.paid then showPayout(sale, invoice.quantity, invoice.copper, invoice) end
     end
     -- An invoice set can prove the batch totals even when its individual sales are interchangeable.
     for group, bundle in pairs(bundles) do
@@ -306,11 +336,10 @@ local function matchTimedInvoices(now)
             group.averageOnly = not bundle.allQuantities
             for index, sale in ipairs(bundle.sales) do
                 local invoice = bundle.invoices[index]
-                showPayout(sale, bundle.allQuantities and invoice.quantity or nil, invoice.copper)
+                showPayout(sale, bundle.allQuantities and invoice.quantity or nil, invoice.copper, invoice, true)
             end
         end
     end
-    delayedInvoices = {}
 end
 
 local function settle()
@@ -334,15 +363,16 @@ local function settle()
     end
     for name, receipt in pairs(receipts) do
         local sale = recent[name]
-        if receipt and sale and not sale.paid and math.abs(receipt.time - sale.time) <= recentSeconds then
-            if receipt.mail and not receipt.eta and not receipt.receivedAt then
-                showPayout(sale, receipt.quantity, receipt.copper)
-            elseif not receipt.mail and not sale.priced then
+        if now - receipt.time > recentSeconds or sale ~= nil then receipts[name] = nil end
+        if sale and not receipt.ambiguous and not sale.paid and now - receipt.time <= recentSeconds
+            and math.abs(receipt.time - sale.time) <= recentSeconds then
+            if receipt.pending then
+                showPayout(sale, receipt.quantity, receipt.copper, receipt)
+            elseif not sale.expectedInvoice and not sale.priced then
                 resolvedPrice(sale, receipt.quantity, receipt.copper)
             end
         end
     end
-    receipts = {}
 
     local kept = {}
     for _, sale in ipairs(pending) do
@@ -442,36 +472,62 @@ end
 
 local function observe(previous, count, readRow, mail)
     if not readable(count, "number") or count < 0 then return previous end
-    local rows = {}
+    local rows, paid = {}, {}
+    local now
     for index = 1, count do
-        local name, quantity, copper, eta, receivedAt, freshMail = readRow(index)
+        local name, quantity, copper, eta, receivedAt, isPending, deposit, cut = readRow(index)
         if readable(name, "string") and nonnegative(copper) and (mail or positive(quantity)) then
             quantity = positive(quantity) and quantity or nil
             local key = table.concat({name, quantity or 0, copper}, "\031")
             local seen = (rows[key] or 0) + 1
             rows[key] = seen
-            local receipt = {name = name, quantity = quantity, copper = copper, time = GetTime(), mail = mail,
-                eta = eta, receivedAt = receivedAt}
-            if eta or receivedAt then delayedInvoices[#delayedInvoices + 1] = receipt end
-            if previous and (not mail or freshMail) and seen > (previous[key] or 0) then
-                if receipts[name] ~= nil then
-                    receipts[name] = false
-                else
-                    receipts[name] = receipt
-                end
+            now = now or GetTime()
+            local receipt = {name = name, quantity = quantity, copper = copper, time = now, pending = isPending,
+                eta = eta, receivedAt = receivedAt, deposit = deposit, cut = cut}
+            if receivedAt and quantity then paid[#paid + 1] = receipt end
+            if eta or receivedAt then
+                delayedInvoices[#delayedInvoices + 1] = receipt
+            elseif previous and (not mail or isPending) and seen > (previous[key] or 0) then
+                local earlier = receipts[name]
+                receipts[name] = earlier and now - earlier.time <= recentSeconds
+                    and {time = now, ambiguous = true} or receipt
             end
         end
     end
     -- Keep previously observed multiplicities across refreshes, including empty or
     -- incomplete intermediate results that can temporarily hide existing receipts.
     for key, seen in pairs(previous or {}) do rows[key] = math.max(seen, rows[key] or 0) end
-    if previous or #delayedInvoices > 0 then schedule() end
+    if mail and #paid > 0 and FC.Emit then FC:Emit("AUCTION_SELLER_INVOICES", paid) end
+    if previous and #pending > 0 or next(receipts) or #delayedInvoices > 0 then schedule() end
     return rows
 end
 
-local function legacyRow(index)
-    local name, _, quantity, _, _, _, _, _, _, _, bid, _, _, _, _, status = GetAuctionItemInfo("owner", index)
-    if readable(status, "number") and status == 1 then return name, quantity, bid end
+local function observeLegacyAuctions()
+    local count, total = GetNumAuctionItems("owner")
+    local full = nonnegative(count) and (not nonnegative(total) or count >= total)
+    local listings = full and {}
+    local expires = full and serverTime() + listingSeconds
+    legacyRows = observe(legacyRows, count, function(index)
+        local name, _, quantity, _, _, _, _, minBid, _, buyout, bid, _, _, _, _, status = GetAuctionItemInfo("owner", index)
+        if not readable(status, "number") then return end
+        if status == 1 then return name, quantity, bid end
+        if listings and status == 0 and readable(name, "string") and positive(quantity) then
+            local gross = positive(buyout) and buyout or (positive(bid) and bid or minBid)
+            if positive(gross) then
+                local ceiling = positive(buyout) and (positive(bid) and bid < buyout or positive(minBid) and minBid < buyout)
+                listings[#listings + 1] = {name = name, gross = gross, quantity = quantity, ceiling = ceiling, expires = expires}
+            end
+        end
+    end)
+    if listings then saveListings(listings) end
+end
+
+local function invoiceArrival(daysLeft, ageLimit)
+    -- Seller mail has a 30-day expiry. The arrival time is only an observation window.
+    if readable(daysLeft, "number") and daysLeft > 0 and daysLeft <= 30 then
+        local age = (30 - daysLeft) * 86400
+        if not ageLimit or age <= ageLimit then return serverTime() - age end
+    end
 end
 
 local function mailRow(index)
@@ -487,14 +543,60 @@ local function mailRow(index)
         if type(GetInboxHeaderInfo) == "function" then
             local _, _, _, _, moneyAttached, _, daysLeft = GetInboxHeaderInfo(index)
             if positive(moneyAttached) then payout = moneyAttached end
-            -- Seller mail has a 30-day expiry. Match its arrival to the sale's payout time.
-            if readable(daysLeft, "number") and daysLeft > 29 and daysLeft <= 30 then
-                local age = (30 - daysLeft) * 86400
-                if age <= pendingSeconds then receivedAt = serverTime() - age end
-            end
+            receivedAt = invoiceArrival(daysLeft, pendingSeconds)
         end
-        return name, quantity, payout, nil, receivedAt
+        return name, quantity, payout, nil, receivedAt, nil,
+            nonnegative(deposit) and deposit or nil, nonnegative(cut) and cut or nil
     end
+end
+
+function Sales.SupportsLegacyInvoiceReview()
+    return legacyAH and type(GetInboxNumItems) == "function" and type(GetInboxInvoiceInfo) == "function"
+        and type(GetInboxHeaderInfo) == "function"
+end
+
+local function exactSellerInvoice(index)
+    local kind, name, _, bid, _, deposit, cut, _, _, _, quantity = GetInboxInvoiceInfo(index)
+    if not readable(kind, "string") or kind ~= "seller" or not readable(name, "string") or name == ""
+        or not positive(bid) or not nonnegative(deposit) or not nonnegative(cut) or cut > bid
+        or not positive(quantity) then return end
+    local _, _, _, _, attachedCopper, _, daysLeft = GetInboxHeaderInfo(index)
+    if not positive(attachedCopper) or attachedCopper ~= bid + deposit - cut then return end
+    local receivedAt = invoiceArrival(daysLeft)
+    if not receivedAt then return end
+    local signature = table.concat({#name .. ":" .. name, quantity, attachedCopper, deposit, cut}, "/")
+    return {name = name, quantity = quantity, payoutCopper = attachedCopper, deposit = deposit, cut = cut,
+        receivedAt = receivedAt, signature = signature, index = index, inboxRevision = inboxRevision}
+end
+
+function Sales.GetOpenLegacyInvoice()
+    if not Sales.SupportsLegacyInvoiceReview() or not mailOpen or not OpenMailFrame
+        or type(OpenMailFrame.IsVisible) ~= "function" or not OpenMailFrame:IsVisible() then return end
+    local index = InboxFrame and InboxFrame.openMailID
+    local count = GetInboxNumItems()
+    if not positive(index) or not positive(count) or index > count then return end
+    local invoice = exactSellerInvoice(index)
+    if not invoice then return end
+    for otherIndex = 1, count do
+        if otherIndex ~= index then
+            local other = exactSellerInvoice(otherIndex)
+            if other and Sales.SameLegacyInvoice(invoice, other) then return end
+        end
+    end
+    return invoice
+end
+
+function Sales.SameLegacyInvoice(left, right)
+    return readable(left.signature, "string") and left.signature == right.signature
+        and readable(left.receivedAt, "number") and readable(right.receivedAt, "number")
+        and math.abs(left.receivedAt - right.receivedAt) <= 60
+end
+
+function Sales.RecheckLegacyInvoice(reviewed)
+    local current = Sales.GetOpenLegacyInvoice()
+    if not current or not reviewed or current.inboxRevision ~= reviewed.inboxRevision or current.index ~= reviewed.index
+        or not Sales.SameLegacyInvoice(current, reviewed) then return end
+    return current
 end
 
 local function onEvent(_, event, notification, item, auctionID)
@@ -523,19 +625,23 @@ local function onEvent(_, event, notification, item, auctionID)
         requestOwnedAuctions()
     elseif event == "AUCTION_OWNED_LIST_UPDATE" and auctionOpen then
         queryNeeded = false
-        cacheLegacyAuctions()
-        legacyRows = observe(legacyRows, GetNumAuctionItems("owner"), legacyRow)
+        observeLegacyAuctions()
     elseif event == "MAIL_SHOW" then
         mailOpen, mailRows = true, nil
+        inboxRevision = inboxRevision + 1
     elseif event == "MAIL_CLOSED" then
         mailOpen, mailRows = false, nil
+        inboxRevision = inboxRevision + 1
     elseif event == "MAIL_INBOX_UPDATE" and mailOpen then
-        delayedInvoices = {}
-        mailRows = observe(mailRows, GetInboxNumItems(), mailRow, true)
+        inboxRevision = inboxRevision + 1
+        if pattern then
+            delayedInvoices = {}
+            mailRows = observe(mailRows, GetInboxNumItems(), mailRow, true)
+        end
     end
 end
 
-local function start()
+local function initializeChat()
     chat = DEFAULT_CHAT_FRAME
     local template = ERR_AUCTION_SOLD_S
     if not chat or type(chat.TransformMessages) ~= "function" or type(chat.RemoveMessagesByPredicate) ~= "function"
@@ -547,25 +653,31 @@ local function start()
     pattern = "^" .. escape(template:sub(1, first - 1)) .. "(.+)" .. escape(template:sub(last + 1)) .. "$"
 
     hooksecurefunc(chat, "AddMessage", addMessage)
-    local events = CreateFrame("Frame")
-    events:SetScript("OnEvent", onEvent)
-    -- Clients can share API declarations while emitting different Auction House events.
-    pcall(events.RegisterEvent, events, "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION")
+    return true
+end
+
+local function start()
     legacyAH = type(GetNumAuctionItems) == "function" and type(GetAuctionItemInfo) == "function"
         and (not C_AuctionHouse or type(C_AuctionHouse.GetOwnedAuctions) ~= "function"
             or type(IsUsingLegacyAuctionClient) == "function" and IsUsingLegacyAuctionClient())
     modernAH = not legacyAH and C_AuctionHouse and type(C_AuctionHouse.GetOwnedAuctions) == "function"
-    if modernAH or legacyAH then
+    local chatReady = initializeChat()
+    if not chatReady and not Sales.SupportsLegacyInvoiceReview() then return end
+    local events = CreateFrame("Frame")
+    events:SetScript("OnEvent", onEvent)
+    -- Clients can share API declarations while emitting different Auction House events.
+    if chatReady then pcall(events.RegisterEvent, events, "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION") end
+    if chatReady and (modernAH or legacyAH) then
         events:RegisterEvent("AUCTION_HOUSE_SHOW")
         events:RegisterEvent("AUCTION_HOUSE_CLOSED")
     end
-    if modernAH then
+    if chatReady and modernAH then
         pcall(events.RegisterEvent, events, "OWNED_AUCTIONS_UPDATED")
         pcall(events.RegisterEvent, events, "AUCTION_HOUSE_AUCTION_CREATED")
         pcall(events.RegisterEvent, events, "AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
         pcall(events.RegisterEvent, events, "AUCTION_CANCELED")
         pcall(events.RegisterEvent, events, "AUCTION_HOUSE_NEW_BID_RECEIVED")
-    elseif legacyAH then
+    elseif chatReady and legacyAH then
         pcall(events.RegisterEvent, events, "AUCTION_OWNED_LIST_UPDATE")
         pcall(events.RegisterEvent, events, "AUCTION_MULTISELL_UPDATE")
     end

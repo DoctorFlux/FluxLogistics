@@ -269,7 +269,11 @@ local unavailableVial = plan({inventory = {[418] = 1}, quotes = vialQuotes,
     vendorEstimates = {[418] = vialEstimate}, acquisitions = {[418] = {emptyLive}}}, 37, bottled)
 assert(unavailableVial.summary.fullValue == 5, "exhausted live stock suppresses that item's vendor replacement")
 local oneVial = plan({quotes = vialQuotes, vendorEstimates = {[418] = vialEstimate}}, 37, bottled)
-assert(oneVial.requirements[1].kind == "auction" and oneVial.summary.additionalCash == 5)
+assert(oneVial.requirements[1].kind == "vendor" and oneVial.summary.fullValue == 4
+    and oneVial.summary.additionalCash == 20, "recipe value charges for the one vial it uses")
+local oneVialCash = plan({objective = "cash", quotes = vialQuotes, vendorEstimates = {[418] = vialEstimate}}, 37, bottled)
+assert(oneVialCash.requirements[1].kind == "auction" and oneVialCash.summary.additionalCash == 5,
+    "cash objective can still save the upfront cost of a vendor pack")
 local fiveVials = plan({quantity = 5, quotes = vialQuotes, vendorEstimates = {[418] = vialEstimate}}, 37, bottled)
 assert(fiveVials.requirements[1].kind == "vendor" and fiveVials.summary.additionalCash == 20
     and Pricing.MaterialUnitPrice(fiveVials.tree.children[1]) == 4)
@@ -711,7 +715,8 @@ do
     end
     assert(fixture.Queue.Initialize({}))
     fixture.Logistics.GetSettings().market = {rate = 40, context = "Legacy settings"}
-    local draft, context = fixture.Logistics.Preview({recipeId = 100, quantity = 1}, catalog(table.unpack(recipes)))
+    local unpackRecipes = table.unpack or unpack
+    local draft, context = fixture.Logistics.Preview({recipeId = 100, quantity = 1}, catalog(unpackRecipes(recipes)))
     assert(draft.status == "ready" and draft.summary.fullValue == 50 and observed[4009])
     assert(context.projection.saleAssumptions.cutRate == 0.05 and context.projection.estimatedProfit == -40.5,
         "existing saved rates cannot override the standard Auction House cut")
@@ -724,7 +729,7 @@ do
         for slot = 1, 8 do inputs[slot] = reagent(3000 + index * 8 + slot, 1) end
         wideRecipes[#wideRecipes + 1] = recipe(100 + index, 2000, 1, inputs)
     end
-    local wideCatalog = catalog(table.unpack(wideRecipes))
+    local wideCatalog = catalog(unpackRecipes(wideRecipes))
     observed, expected, stocked = {}, 2, false
     local request = {recipeId = 100, quantity = 1}
     local oversized, reason = fixture.Logistics.Preview(request, wideCatalog)

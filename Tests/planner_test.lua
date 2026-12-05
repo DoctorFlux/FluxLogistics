@@ -68,6 +68,40 @@ equal(made.tree.children[1].craftCount, 10, "A tree bolt count")
 equal(findTask(made, 3).dependencies[1], findTask(made, 2).taskId, "A dependency feeds final")
 equal(made.tasks[1].recipeId, 2, "A prerequisite precedes final in task order")
 yes(made.revision ~= bought.revision, "A source choice changes plan revision")
+do
+    local request = {rootRecipeId = 3, quantity = 50, catalog = boltCatalog, inventory = {},
+        quotes = boltQuotes, choices = {[200] = {source = "Make"}}, limits = {states = 40, craftChoices = 2}}
+    local large = run(request)
+    equal(findTask(large, 2).executions, 500, "only producing recipe covers the full large demand")
+    equal(large.summary.optimality, "exact", "a single feasible amount does not consume a branching budget")
+    request.catalog = catalog({
+        recipe(2, "Tailoring", 200, 1, {{itemID = 100, quantity = 4}}),
+        boltCatalog.recipesById[3],
+    })
+    request.catalog.recipesById[2].constraints = {maxExecutions = 499}
+    local capped = Planner.Preview(request)
+    equal(capped.status, "blocked", "a capped final source cannot fulfill a partial demand")
+    equal(capped.diagnostics.bounded, false, "an impossible partial demand can be ruled out exactly")
+end
+do
+    local inputs, quotes = {}, {}
+    for id = 1001, 1012 do
+        inputs[#inputs + 1], quotes[id] = {itemID = id, quantity = 1}, quote(id, 1)
+    end
+    local request = {rootRecipeId = 999, quantity = 1, characterKey = "current",
+        catalog = catalog({recipe(999, "Tailoring", 1000, 1, inputs)}), quotes = quotes}
+    local baseline = Planner.Preview(request)
+    local originalClock, simulatedMS, pauses = debugprofilestop, 0, 0
+    debugprofilestop = function()
+        simulatedMS = simulatedMS + 3
+        return simulatedMS
+    end
+    local sliced = Planner.Preview(request, nil, function() pauses = pauses + 1 end)
+    debugprofilestop = originalClock
+    yes(pauses > 0 and baseline.diagnostics.visited < 96, "a slow search can pause before the state cap")
+    equal(sliced.diagnostics.visited, baseline.diagnostics.visited, "time slicing preserves the search budget")
+    equal(sliced.summary.fullValue, baseline.summary.fullValue, "time slicing preserves the chosen cost")
+end
 local quoteA = {itemID = 400, unitPrice = g(5), source = "synthetic",
     marketContext = {realm = "A", faction = "B"}}
 local quoteB = {itemID = 400, unitPrice = g(5), source = "synthetic",
@@ -201,7 +235,55 @@ local bundle = run({rootRecipeId = 61, quantity = 1, catalog = bundleCatalog,
         bundleSize = 5, bundlePrice = g(4), unit = "item", qualified = true}}}})
 equal(sourceQuantity(bundle, 961), 5, "bundle purchased once")
 equal(bundle.summary.additionalCash, g(4), "bundle cost paid once")
+equal(bundle.summary.fullValue, g(3.2), "value includes the four units consumed instead of the full five-pack")
 equal(bundle.tree.fullValue, bundle.summary.fullValue, "bundle tree agrees")
+equal(bundle.tree.children[1].fullValue, g(2.4), "the first sibling accounts for three consumed units")
+equal(bundle.tree.children[2].fullValue, g(0.8), "the second sibling accounts for one reused unit")
+
+do
+    local request = {rootRecipeId = 62, quantity = 1, inventory = {},
+        catalog = catalog({recipe(62, "Alchemy", 962, 1, {{itemID = 963, quantity = 2}})}),
+        quotes = {[963] = {itemID = 963, unitPrice = 7, unit = "item", estimate = true}},
+        vendorEstimates = {[963] = {itemID = 963, unit = "item", source = "vendor", estimate = true,
+            bundleSize = 5, bundlePrice = 18, unitPrice = 18 / 5, provenance = "synthetic catalog"}}}
+    local value = run(request)
+    equal(value.requirements[1].kind, "vendor", "vendor value beats 7 copper at auction")
+    equal(value.requirements[1].quantity, 5, "the vendor order still carries the full bundle")
+    equal(value.requirements[1].maxTotalPrice, 18, "vendor purchase ceiling uses real bundle cost")
+    equal(value.summary.fullValue, 2 * (18 / 5), "two units consume only their portion of the bundle")
+    equal(value.summary.additionalCash, 18, "the full vendor bundle still needs to be paid for")
+    equal(value.tree.children[1].fullValue, value.summary.fullValue, "nested material and recipe economics agree")
+    equal(Pricing.MaterialUnitPrice(value.tree.children[1]), 18 / 5, "vendor card uses consumed quantity")
+    request.objective = "cash"
+    local cash = run(request)
+    equal(cash.requirements[1].kind, "auction", "cash objective prefers 14 copper to the full 18-copper bundle")
+    equal(cash.summary.additionalCash, 14, "cash objective preserves the cheaper actual outlay")
+
+    local terms = request.vendorEstimates[963]
+    terms.exactQuantity = true
+    local exact = run(request)
+    equal(exact.requirements[1].kind, "vendor", "exact purchase wins on cash outlay too")
+    equal(exact.requirements[1].quantity, 2, "order exactly the two needed items")
+    equal(exact.requirements[1].maxTotalPrice, 8, "round the actual two-item purchase to eight copper")
+    equal(exact.summary.additionalCash, 8, "record the exact vendor cash cost")
+
+    request.catalog = catalog({recipe(62, "Alchemy", 962, 1, {{itemID = 963, quantity = 1}})})
+    exact = run(request)
+    equal(exact.requirements[1].quantity, 1, "one potion needs just one vial")
+    equal(exact.requirements[1].maxTotalPrice, 4, "round a single vial's price to four copper")
+    equal(exact.summary.additionalCash, 4, "a single vial costs four copper at checkout")
+
+    request.acquisitions = {[963] = {{itemID = 963, kind = "vendor", offerId = "vendor:exact:963",
+        locationKey = "vendor:exact", actorKey = "current", bundleSize = 5, bundlePrice = 18, unit = "item",
+        qualified = true, exactQuantity = true, availableUnits = 1}}}
+    request.quantity = 2
+    exact = run(request)
+    local byKind = {}
+    for _, requirement in ipairs(exact.requirements) do byKind[requirement.kind] = requirement end
+    equal(byKind.vendor.quantity, 1, "the only vial in finite stock is purchasable")
+    equal(byKind.auction.quantity, 1, "the other vial must come from the auction")
+    equal(exact.summary.additionalCash, 11, "nonvendor and exact vendor costs add in copper")
+end
 
 -- Adapter boundary: the real normalizer's complete cached snapshot can feed
 -- the planner without a second profession scan or hand-built recipe IDs.

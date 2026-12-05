@@ -3,9 +3,11 @@ local Logistics = {}
 FC.Logistics = Logistics
 local priceScan, lastPriceScan, liveAuctionReview
 local marketDepth, depthRevision, lastDepthSweep = {}, 0, 0
+local previousAuctionDepth, procurementAuctionSamples
 local DEPTH_LIFETIME = 120
 local draftCatalog, recentDrafts, draftOrder
 local DRAFT_LIMIT = 12
+local inputCatalog, inputRevision, inputActor, recentInputs, inputOrder
 
 local function policy()
     local owner = Flux and Flux.RestockPolicy
@@ -24,9 +26,22 @@ function Logistics.GetDemand(id)
 end
 
 local function inputsFor(catalog, recipe, output, actor, choices, rootReagentChoice)
+    local cacheable = recipe and recipe.outputItemID == output and not (choices or rootReagentChoice)
+    if cacheable then
+        if inputCatalog ~= catalog or inputRevision ~= catalog.revision or inputActor ~= actor then
+            inputCatalog, inputRevision, inputActor = catalog, catalog.revision, actor
+            recentInputs, inputOrder = {}, {}
+        end
+        local cached = recentInputs[recipe]
+        if cached and cached.reagents == recipe.reagents and cached.choices == recipe.reagentChoices
+            and cached.outputLink == recipe.outputLink then
+            return cached.items, cached.links, cached.timedRecipe
+        end
+    end
     local items, seenItems, scheduled, pending = {}, {}, {}, {}
     local links, expanded = {}, {}
     local timedRecipe
+    local essences = FC.Essences
     local function schedule(producer)
         if producer and not scheduled[producer.id] then
             scheduled[producer.id] = true
@@ -37,6 +52,8 @@ local function inputsFor(catalog, recipe, output, actor, choices, rootReagentCho
         if itemID and not seenItems[itemID] then
             seenItems[itemID] = true
             items[#items + 1] = itemID
+            -- A related item can reveal a new conversion after item data loads.
+            if cacheable and essences and essences.IsRelatedItem(itemID) then cacheable = false end
         end
     end
     local function input(itemID)
@@ -51,7 +68,7 @@ local function inputsFor(catalog, recipe, output, actor, choices, rootReagentCho
         end
     end
     if recipe then
-        links[output] = recipe.outputLink
+        if output then links[output] = recipe.outputLink end
         schedule(recipe)
         add(output)
     else
@@ -74,6 +91,14 @@ local function inputsFor(catalog, recipe, output, actor, choices, rootReagentCho
         if #items > 700 or index > 1600 then return nil end
         index = index + 1
     end
+    if cacheable then
+        if not recentInputs[recipe] then
+            if #inputOrder >= DRAFT_LIMIT then recentInputs[table.remove(inputOrder, 1)] = nil end
+            inputOrder[#inputOrder + 1] = recipe
+        end
+        recentInputs[recipe] = {items = items, links = links, timedRecipe = timedRecipe,
+            reagents = recipe.reagents, choices = recipe.reagentChoices, outputLink = recipe.outputLink}
+    end
     return items, links, timedRecipe
 end
 
@@ -84,6 +109,7 @@ end
 
 function Logistics.ClearAuctionPrices()
     priceScan, lastPriceScan, liveAuctionReview = nil, nil, nil
+    if next(marketDepth) then previousAuctionDepth = marketDepth end
     marketDepth, depthRevision, lastDepthSweep = {}, depthRevision + 1, 0
 end
 
@@ -99,7 +125,7 @@ local function depthIsFresh(entry, now)
     return entry and entry.at <= now and now - entry.at < DEPTH_LIFETIME
 end
 
-local function storeAuctionDepth(itemID, book)
+local function storeAuctionDepth(itemID, book, nativeCommodity)
     local now = marketTime()
     local at = type(book.at) == "number" and book.at or now
     if at > now or now - at >= DEPTH_LIFETIME then return false end
@@ -111,13 +137,16 @@ local function storeAuctionDepth(itemID, book)
     end
     local previous = marketDepth[itemID]
     if previous and previous.at > at then return false end
-    marketDepth[itemID] = {book = book, at = at}
+    marketDepth[itemID] = {book = book, at = at, nativeCommodity = nativeCommodity}
     depthRevision = depthRevision + 1
     return true
 end
 
 function Logistics.InvalidateAuctionDepth(itemID)
-    if type(itemID) ~= "number" or (issecretvalue and issecretvalue(itemID)) or not marketDepth[itemID] then return false end
+    if type(itemID) ~= "number" or (issecretvalue and issecretvalue(itemID)) then return false end
+    if procurementAuctionSamples then procurementAuctionSamples[itemID] = nil end
+    if previousAuctionDepth then previousAuctionDepth[itemID] = nil end
+    if not marketDepth[itemID] then return false end
     marketDepth[itemID] = nil
     depthRevision = depthRevision + 1
     return true
@@ -128,33 +157,77 @@ local function observedAuctionBook(itemID, now)
     if depthIsFresh(entry, now) then return entry.book end
 end
 
+function Logistics.GetObservedAuctionBook(itemID)
+    local now = marketTime()
+    local cached = previousAuctionDepth and previousAuctionDepth[itemID]
+    return observedAuctionBook(itemID, now) or depthIsFresh(cached, now) and cached.book or nil
+end
+
 function Logistics.GetObservedAuctionPrice(itemID, quantity)
-    local book = observedAuctionBook(itemID, marketTime())
-    if not book or quantity <= 0 then return end
-    local cost, units, evidence = FC.Planner.DirectCost({}, itemID, quantity, {[itemID] = book})
-    if cost and units > 0 then
-        return {totalCopper = cost, quantity = units, complete = evidence.complete, average = evidence.average}
+    local depth = marketDepth[itemID]
+    if not depthIsFresh(depth, marketTime()) or quantity <= 0 then return end
+    local previous = depth.displayQuote
+    local cost, units, complete, average
+    if previous and previous.requested == quantity then
+        cost, units, complete, average = previous.cost, previous.units, previous.complete, previous.average
+    else
+        local evidence
+        cost, units, evidence = FC.Planner.DirectCost({}, itemID, quantity, {[itemID] = depth.book})
+        if cost and units > 0 then
+            complete, average = evidence.complete, evidence.average
+        else
+            cost = nil
+        end
+        -- A native callback replaces this snapshot. Only its last uncapped display quote is reused.
+        if depth.nativeCommodity then
+            depth.displayQuote = {requested = quantity, cost = cost, units = units, complete = complete, average = average}
+        end
     end
+    if cost then return {totalCopper = cost, quantity = units, complete = complete, average = average}, true end
+    return nil, true
+end
+
+-- Retain a short-lived buyer-side price while the player walks to a merchant.
+-- A cached Auctionator unit estimate cannot stand in for current stock.
+function Logistics.GetProcurementAuctionPrice(itemID, quantity, maxUnitPrice)
+    local stamp = marketTime()
+    local sample = procurementAuctionSamples and procurementAuctionSamples[itemID]
+    local cached = previousAuctionDepth and previousAuctionDepth[itemID]
+    local depth = marketDepth[itemID]
+    if not depthIsFresh(depth, stamp) and depthIsFresh(cached, stamp) then depth = cached end
+    if depthIsFresh(depth, stamp) and (not depthIsFresh(sample, stamp) or depth.at >= sample.at) then
+        local cost, units = FC.Planner.DirectCost({}, itemID, quantity, {[itemID] = depth.book},
+            {maxUnitPrice = maxUnitPrice})
+        if cost and units == quantity then return {totalCopper = cost, quantity = units}, true end
+        return nil, true
+    end
+    if depthIsFresh(sample, stamp) and sample.quantity == quantity then return sample, true end
 end
 
 function Logistics.GetRecipePriceItems(recipeID, itemID)
     local catalog = FC.Catalog.Snapshot()
     local recipe = recipeID and catalog.recipesById[recipeID]
-    local output = itemID or recipe and recipe.outputItemID
-    if not output then return end
+    local enchanting = recipe and recipe.outputKind == "enchant"
+    local output = not enchanting and (itemID or recipe and recipe.outputItemID) or nil
+    if not output and not enchanting then return end
     local items = inputsFor(catalog, recipe, output, FC.state.characterKey)
     return items, output, recipe
 end
 
 function Logistics.ScanAuctionPrices(args, callback)
     local auction = _G.FluxAuctionRestock
-    if not Logistics.HasAuctionPriceScan() then return false, "unavailable" end
+    local scanBooks = auction and auction.ScanLogisticsBooks
+    if type(scanBooks) ~= "function" then return false, "unavailable" end
     if priceScan or Logistics.IsWorkflowBusy() then return false, "busy" end
-    local items, output, recipe = Logistics.GetRecipePriceItems(args.recipeId, args.itemID)
+    local items, output, recipe
+    if args.finishedOnly then items, output = {args.itemID}, args.itemID
+    else items, output, recipe = Logistics.GetRecipePriceItems(args.recipeId, args.itemID) end
     if not items then return false, FC.L.observationLimit end
     local scan = {recipeId = args.recipeId, output = output, items = {}, books = {}}
     for _, id in ipairs(items) do
-        if id ~= output or not recipe then scan.items[#scan.items + 1] = id end
+        if id ~= output or not recipe or FC.Pricing.CanAuctionOutput(id, recipe.outputLink) then
+            scan.items[#scan.items + 1] = id
+        end
     end
     if #scan.items == 0 then return false, FC.L.auctionNoMaterials end
     local function finish(failure)
@@ -167,7 +240,9 @@ function Logistics.ScanAuctionPrices(args, callback)
                 if book then storeAuctionDepth(id, book) end
                 if not book or not book.complete then incomplete = true end
             end
-            lastPriceScan = {recipeId = scan.recipeId, output = scan.output, at = marketTime()}
+            if not args.finishedOnly then
+                lastPriceScan = {recipeId = scan.recipeId, output = scan.output, at = marketTime()}
+            end
         end
         callback(found, incomplete, failure)
     end
@@ -175,7 +250,7 @@ function Logistics.ScanAuctionPrices(args, callback)
         if priceScan ~= scan then return end
         local batch, last = {}, math.min(first + 23, #scan.items)
         for index = first, last do batch[#batch + 1] = scan.items[index] end
-        return auction.ScanLogisticsBooks(batch, function(books, failure)
+        return scanBooks(batch, function(books, failure)
             if priceScan ~= scan then return end
             for _, id in ipairs(batch) do
                 if type(books) == "table" and books[id] then scan.books[id] = books[id] end
@@ -199,6 +274,15 @@ function Logistics.ScanAuctionPrices(args, callback)
     return ok, reason
 end
 
+function Logistics.ScanFinishedPurchasePrice(itemID, itemLink, callback)
+    local modern, legacy = _G.AuctionHouseFrame, _G.AuctionFrame
+    if not (modern and modern:IsShown() or legacy and legacy:IsShown())
+        or FC.Network.CanAuctionItem(itemID, itemLink) ~= true then return false end
+    local book = Logistics.GetObservedAuctionBook(itemID)
+    if book and book.complete then return false end
+    return Logistics.ScanAuctionPrices({itemID = itemID, finishedOnly = true}, callback)
+end
+
 local function auctionDepthFor(args, itemID, items)
     if args.bagsOnly or args.directMaximum then return end
     local now = marketTime()
@@ -213,7 +297,7 @@ local function auctionDepthFor(args, itemID, items)
     return next(depth) and depth or nil, incomplete
 end
 
-local function observationsFor(items, actor, demand, replaces)
+local function observationsFor(items, actor, demand, replaces, bankDestinationItem)
     local owner = policy()
     local acquisitions = {}
     if not owner or not owner.GetAcquisitions then return acquisitions end
@@ -229,8 +313,8 @@ local function observationsFor(items, actor, demand, replaces)
             if offer.availableUnits and reserved[offer.offerId] then
                 offer.availableUnits = math.max(0, offer.availableUnits - reserved[offer.offerId])
             end
-            if not demand or offer.kind ~= "bank" or itemID ~= demand.itemID
-                or not demand.countBank and demand.bankRestock then
+            if offer.kind ~= "bank" or itemID ~= bankDestinationItem and (not demand or itemID ~= demand.itemID
+                or not demand.countBank and demand.bankRestock) then
                 offers[#offers + 1] = offer
                 liveOffers = true
             end
@@ -291,14 +375,506 @@ local function maximumBagsPlan(request, recipe, maximum)
     return best
 end
 
+local function supplyLines(plan, choices, preferAccountStock, requiredStock)
+    local stock, result, allocated = {}, {}, {}
+    for _, allocation in ipairs(plan.allocations or {}) do
+        local id = allocation.requirementId
+        if id then allocated[id] = (allocated[id] or 0) + allocation.quantity end
+    end
+    for id, requirement in ipairs(plan.requirements or {}) do
+        local source, choice = FC.Planner.GetSourceChoice(choices, requirement.itemID)
+        local stockOnly = requirement.accountStock or requiredStock and requiredStock[id]
+        if (requirement.kind == "auction" or requirement.kind == "manual"
+            or (preferAccountStock or stockOnly) and requirement.kind == "vendor") and source == "auto"
+            and not choice.ignoreOwned and choice.useOwned ~= false then
+            local quantity = allocated[requirement.requirementId] or requirement.quantity
+            local lines = stockOnly and stock or result
+            lines[#lines + 1] = {id = id, itemID = requirement.itemID, quantity = quantity,
+                stockOnly = stockOnly}
+        end
+    end
+    for _, line in ipairs(result) do stock[#stock + 1] = line end
+    return stock
+end
+
+local function resolvePlanStock(plan, request, data, active, reservations, lines)
+    local network = FC.Network
+    local held = {}
+    for key, quantity in pairs(reservations) do held[key] = quantity end
+    for _, allocation in ipairs(plan.allocations or {}) do
+        if allocation.kind == "owned" then
+            local key = network.SupplyStockKey(active.key, "bags", allocation.itemID)
+            held[key] = (held[key] or 0) + allocation.quantity
+        end
+    end
+    return network.ResolveSupply(data, active.key, lines, request.now, held, nil, {localPickups = true})
+end
+
+local function verifyPreferredCrafts(plan, request, chosenRecipes, data, active, reservations)
+    local byID, craftTasks, requiredStock = {}, {}, {}
+    for _, task in ipairs(plan.tasks or {}) do byID[task.taskId] = task end
+    local function include(task)
+        if craftTasks[task.taskId] then return end
+        craftTasks[task.taskId] = true
+        for _, dependencyID in ipairs(task.dependencies or {}) do
+            local dependency = byID[dependencyID]
+            if dependency then include(dependency) end
+        end
+    end
+    local found = {}
+    for _, task in ipairs(plan.tasks or {}) do
+        local itemID = task.outputItemID and tostring(task.outputItemID)
+        if itemID and chosenRecipes[itemID] == task.recipeId then
+            found[itemID] = true
+            include(task)
+        end
+    end
+    for itemID in pairs(chosenRecipes) do if not found[itemID] then return end end
+    for id, requirement in ipairs(plan.requirements or {}) do
+        if requirement.kind ~= "bank" then
+            for consumerID in pairs(requirement.consumers or {}) do
+                if craftTasks[consumerID] then requiredStock[id] = true; break end
+            end
+        end
+    end
+    local lines = supplyLines(plan, request.choices, false, requiredStock)
+    local resolved = resolvePlanStock(plan, request, data, active, reservations, lines).requirements
+    for id in pairs(requiredStock) do
+        if not resolved[id] or resolved[id].remaining > 0 then return end
+    end
+    return requiredStock
+end
+
+local function preferSuppliedLocalCrafts(plan, request, data, active, reservations, preferAccountStock, pause)
+    local choices, chosenRecipes, requiredStock = {}, {}, nil
+    for key, choice in pairs(request.choices) do choices[key] = choice end
+    for _, line in ipairs(supplyLines(plan, request.choices, preferAccountStock)) do
+        local itemKey = tostring(line.itemID)
+        if not (FC.Essences and FC.Essences.IsRelatedItem(line.itemID))
+            and not plan.requirements[line.id].accountStock
+            and not (request.accountIntermediateStock and request.accountIntermediateStock[line.itemID])
+            and not chosenRecipes[itemKey] then
+            local _, choice = FC.Planner.GetSourceChoice(request.choices, line.itemID)
+            local recipes = FC.Planner.GetProducingRecipes(request.catalog, line.itemID, request.characterKey, choice.recipeId)
+            for _, recipe in ipairs(recipes) do
+                local quantity = recipe.yield and recipe.yield > 0 and math.ceil(line.quantity / recipe.yield)
+                local needs, valid = {}, quantity and type(recipe.reagents) == "table"
+                for _, reagent in ipairs(valid and recipe.reagents or {}) do
+                    if not reagent.itemID or not reagent.quantity or reagent.itemID == line.itemID then
+                        valid = false; break
+                    end
+                    needs[reagent.itemID] = (needs[reagent.itemID] or 0) + quantity * reagent.quantity
+                end
+                local inputs = {}
+                for itemID, count in pairs(needs) do
+                    local bags = request.inventory
+                    local missing = count - (bags[itemID] or bags[tostring(itemID)] or 0)
+                    if missing > 0 then
+                        inputs[#inputs + 1] = {id = itemID, itemID = itemID, quantity = missing, stockOnly = true}
+                    end
+                end
+                if valid and #inputs > 0 then
+                    table.sort(inputs, function(a, b) return a.itemID < b.itemID end)
+                    local supply = FC.Network.ResolveSupply(data, active.key, inputs, request.now, reservations, nil, {localPickups = true})
+                    for _, input in ipairs(inputs) do
+                        if not supply.requirements[input.id] or supply.requirements[input.id].remaining > 0 then
+                            valid = false; break
+                        end
+                    end
+                    if valid then
+                        local oldChoice, oldNumericChoice = choices[itemKey], choices[line.itemID]
+                        choices[line.itemID] = nil
+                        choices[itemKey], chosenRecipes[itemKey] = {source = "make", recipeId = recipe.id}, recipe.id
+                        local revisedRequest = {}
+                        for key, value in pairs(request) do revisedRequest[key] = value end
+                        revisedRequest.choices = choices
+                        local revised = FC.Planner.Preview(revisedRequest, nil, pause)
+                        local verified = revised and revised.status ~= "blocked"
+                            and verifyPreferredCrafts(revised, request, chosenRecipes, data, active, reservations)
+                        if verified then
+                            plan, requiredStock = revised, verified
+                            break
+                        end
+                        choices[itemKey], chosenRecipes[itemKey] = oldChoice, nil
+                        if line.itemID ~= itemKey then choices[line.itemID] = oldNumericChoice end
+                    end
+                end
+            end
+        end
+    end
+    return plan, requiredStock
+end
+
+local function networkSupplyContext(args, recipe)
+    local network, orders = FC.Network, FC.NetworkOrders
+    if not network or not network.ResolveSupply or not orders or not orders.GetSupplyReservations
+        or not recipe or args.bagsOnly or args.demand or args.disableNetworkSupply then return end
+    local data = network.Snapshot()
+    local active = data.activeCharacter
+    if active and active.scopeVerified then
+        return data, orders.GetSupplyReservations(args.refreshStock and args.replaces or nil)
+    end
+end
+
+local function observeAccountEssences(request, args, recipe, items)
+    local essences, network = FC.Essences, FC.Network
+    if not (essences and network and network.TransferSources) then return end
+    local data, reservations, availability
+    for _, itemID in ipairs(items) do
+        if essences.IsRelatedItem(itemID) then
+            if not data then
+                data, reservations = networkSupplyContext(args, recipe)
+                if not data then return end
+            end
+            local quantity = 0
+            for _, source in ipairs(network.TransferSources(data, itemID, data.activeCharacter.key,
+                request.now, reservations)) do
+                quantity = quantity + source.quantity
+            end
+            if quantity > 0 then
+                availability = availability or {}
+                availability[itemID] = quantity
+            end
+        end
+    end
+    request.accountEssences = availability
+    return data, reservations
+end
+
+local function accountIntermediateStock(plan, request, data, active, reservations)
+    local lines, quantities = {}, {}
+    local function add(itemID, quantity)
+        if itemID and itemID ~= plan.rootItemID and quantity > 0
+            and not (FC.Essences and FC.Essences.IsRelatedItem(itemID)) then
+            quantities[itemID] = (quantities[itemID] or 0) + quantity
+        end
+    end
+    for _, allocation in ipairs(plan.allocations or {}) do
+        if allocation.kind == "production" and allocation.consumerTaskId then
+            add(allocation.itemID, allocation.quantity)
+        end
+    end
+    for _, line in ipairs(supplyLines(plan, request.choices, true)) do
+        if not plan.requirements[line.id].accountStock
+            and #FC.Planner.GetProducingRecipes(request.catalog, line.itemID, request.characterKey) > 0 then
+            add(line.itemID, line.quantity)
+        end
+    end
+    for itemID, quantity in pairs(quantities) do
+        lines[#lines + 1] = {id = itemID, itemID = itemID, quantity = quantity, stockOnly = true}
+    end
+    if #lines == 0 then return end
+    table.sort(lines, function(left, right) return left.itemID < right.itemID end)
+    local found = resolvePlanStock(plan, request, data, active, reservations, lines).requirements
+    local availability = {}
+    for itemID, supply in pairs(found) do
+        if supply.covered > 0 then availability[itemID] = supply.covered end
+    end
+    if next(availability) then return availability end
+end
+
+local function planNetworkSupply(plan, request, args, recipe, data, reservations, retryWithoutAccountStock)
+    if plan.status ~= "sourcing" and plan.status ~= "ready" then return plan end
+    if not data then data, reservations = networkSupplyContext(args, recipe) end
+    if not data then return plan end
+    local active = data.activeCharacter
+    if not retryWithoutAccountStock then
+        request.accountIntermediateStock = accountIntermediateStock(plan, request, data, active, reservations)
+        if request.accountIntermediateStock then
+            local revised = FC.Planner.Preview(request, nil, args.pauseSearch)
+            if revised.status ~= "blocked" then plan = revised else request.accountIntermediateStock = nil end
+        end
+    end
+    if plan.status ~= "sourcing" then return plan end
+    local requiredStock
+    plan, requiredStock = preferSuppliedLocalCrafts(plan, request, data, active, reservations, args.preferAccountStock, args.pauseSearch)
+    local lines = supplyLines(plan, request.choices, true, requiredStock)
+    if #lines == 0 then return plan end
+    local resolved = resolvePlanStock(plan, request, data, active, reservations, lines)
+    local routes, resized = {}, {}
+    for _, line in ipairs(lines) do
+        local supply = resolved.requirements[line.id]
+        if plan.requirements[line.id].accountStock and (not supply or supply.covered < line.quantity) then
+            request.accountEssences, request.accountIntermediateStock = nil, nil
+            return planNetworkSupply(FC.Planner.Preview(request, nil, args.pauseSearch), request, args, recipe,
+                data, reservations, true)
+        end
+        if supply and supply.covered > 0 then
+            local requirement = plan.requirements[line.id]
+            supply.requirementId = requirement.requirementId
+            routes[line.id] = supply
+            -- A transfer can deliver the exact inputs even when the preview priced a full auction stack.
+            if requirement.kind ~= "vendor" and line.quantity < requirement.quantity then
+                local exact = {}
+                for key, value in pairs(requirement) do exact[key] = value end
+                exact.quantity = line.quantity
+                resized[line.id] = exact
+            end
+        end
+    end
+    if not next(routes) then return plan end
+    local routed = {networkSupply = routes}
+    for key, value in pairs(plan) do routed[key] = value end
+    if next(resized) then
+        routed.requirements = {}
+        for index, requirement in ipairs(plan.requirements) do
+            routed.requirements[index] = resized[index] or requirement
+        end
+    end
+    return routed
+end
+
+do
+    local refreshing, scheduled
+
+    local function untouchedVendorLines(queue, orders, procurement, job)
+        local lines = {}
+        for _, line in ipairs(supplyLines(job, job.goal.sourceChoices, true)) do
+            local id = line.id
+            local requirement = job.requirements[id]
+            if requirement.kind == "vendor" and not (job.networkSupply and job.networkSupply[id])
+                and not (job.networkSupplyCommitted and job.networkSupplyCommitted[id])
+                and not queue.GetAcquisition(job, id)
+                and (requirement.vendorIssuedUnits or 0) == 0 and (requirement.vendorIssuedCopper or 0) == 0
+                and (requirement.auctionAwaiting or 0) == 0 and (requirement.auctionSpent or 0) == 0
+                and line.quantity > 0 and queue.AcquisitionRemaining(job, requirement) == line.quantity
+                and not (procurement and procurement.HasReceipts and procurement.HasReceipts(job, id))
+                and #orders.GetLinkedSupply(job.id, id) == 0 then
+                lines[#lines + 1] = line
+            end
+        end
+        return lines
+    end
+
+    function Logistics.RefreshVendorStock()
+        local state, queue, network, orders = FC.state, FC.Queue, FC.Network, FC.NetworkOrders
+        if refreshing or not (state and state.ready and queue and queue.GetOpenJobs and queue.GetAcquisition
+            and network and network.Snapshot and network.ResolveSupply and orders and orders.CreateSupplyChain
+            and orders.GetLinkedSupply and orders.GetSupplyReservations) then return false end
+
+        local data, reservations, routed
+        local request = {now = GetServerTime and GetServerTime() or type(time) == "function" and time() or nil}
+        refreshing = true
+        for _, job in ipairs(queue.GetOpenJobs()) do
+            if job.status == "queued" and job.characterKey == state.characterKey and job.build == tostring(state.build)
+                and job.goal and not (job.goal.networkOrderID or job.goal.demandId or job.acquisition
+                    or job.invalidatedAfterAction or job.invalidatedActiveTask or queue.IsClearing(job)) then
+                local lines = untouchedVendorLines(queue, orders, FC.Procurement, job)
+                if #lines > 0 then
+                    data = data or network.Snapshot()
+                    local active = data and data.activeCharacter
+                    if not active or not active.scopeVerified then break end
+                    reservations = reservations or orders.GetSupplyReservations()
+                    local resolved = resolvePlanStock(job, request, data, active, reservations, lines)
+                    for _, line in ipairs(lines) do
+                        local id = line.id
+                        local proposal = resolved.requirements[id]
+                        if proposal and proposal.covered > 0 then
+                            proposal.requirementId = job.requirements[id].requirementId
+                            local previous = job.networkSupply
+                            job.networkSupply = previous or {}
+                            job.networkSupply[id] = proposal
+                            if orders.CreateSupplyChain(job.id, id, proposal.routes) then
+                                routed, reservations = true, nil
+                            else
+                                job.networkSupply[id] = nil
+                                job.networkSupply = previous
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        refreshing = nil
+        return routed == true
+    end
+
+    function Logistics.ScheduleVendorStockRefresh()
+        if scheduled or not (FC.NetworkOrders and FC.NetworkOrders.CreateSupplyChain) then return end
+        local function refresh()
+            scheduled = nil
+            Logistics.RefreshIntermediateStock()
+            Logistics.RefreshVendorStock()
+        end
+        if C_Timer and C_Timer.After then scheduled = true; C_Timer.After(0, refresh)
+        else refresh() end
+    end
+end
+
+local function pendingStockRecipe(task, job, catalog, actor)
+    local read = FC.Catalog.GetRecipeForQueue
+    local recipe = read and read(task.recipeId, catalog) or catalog.recipesById[task.recipeId]
+    if recipe and recipe.id == task.recipeId and recipe.learned == true and recipe.completeness == "complete"
+        and recipe.characterKey == actor and tostring(recipe.build) == job.build and recipe.outputKind == "item"
+        and recipe.professionId == task.professionId and recipe.outputItemID == task.outputItemID then
+        return recipe
+    end
+end
+
+local function untouchedStockTask(task, actor)
+    return task and task.status == "pending" and not task.kind and task.outputKind == "item"
+        and (not task.actorKey or task.actorKey == actor) and not task.inFlight
+        and type(task.remainingExecutions) == "number" and task.remainingExecutions > 0
+        and task.remainingExecutions == task.executions and (task.completedExecutions or 0) == 0
+        and type(task.yield) == "number" and task.yield > 0
+end
+
+local function pendingProductionClaims(job, actor)
+    local indexes, claims = {}, {}
+    for index, task in ipairs(job.tasks) do
+        if task.taskId then indexes[task.taskId] = index end
+    end
+    for _, allocation in ipairs(job.allocations) do
+        local producer, consumer = allocation.producerTaskId, allocation.consumerTaskId
+        if producer and claims[producer] ~= false then
+            local earlier, later = indexes[producer], indexes[consumer]
+            local source = earlier and job.tasks[earlier]
+            local quantity = allocation.quantity
+            if allocation.kind == "production" and not allocation.goal and later and earlier and earlier < later
+                and untouchedStockTask(job.tasks[later], actor) and source.outputItemID == allocation.itemID
+                and (not allocation.actorKey or allocation.actorKey == actor)
+                and type(quantity) == "number" and quantity > 0 and quantity % 1 == 0 then
+                local demand = claims[producer] or {total = 0, consumers = {}}
+                demand.total = demand.total + quantity
+                demand.consumers[consumer] = (demand.consumers[consumer] or 0) + quantity
+                claims[producer] = demand
+            else
+                claims[producer] = false
+            end
+        end
+    end
+    return claims
+end
+
+local function stockCastsAfterShortages(task, shortages)
+    local remaining = task.remainingExecutions
+    if not shortages then return remaining end
+    local items = {}
+    for _, input in ipairs(task.inputs or {}) do
+        if shortages[input.itemID] and type(input.quantity) == "number" then
+            items[input.itemID] = (items[input.itemID] or 0) + input.quantity
+        end
+    end
+    local casts = remaining
+    for itemID, quantity in pairs(items) do
+        local perCast = quantity / remaining
+        if perCast > 0 and perCast % 1 == 0 then
+            casts = math.min(casts, math.max(0, remaining - math.ceil(shortages[itemID] / perCast)))
+        end
+    end
+    return casts
+end
+
+local function pendingStockCasts(job, root, catalog, actor, output)
+    local claims, shortages = pendingProductionClaims(job, actor), {}
+    for _, task in ipairs(job.tasks) do
+        local remaining, yield = task.remainingExecutions, task.yield
+        local casts = remaining
+        if untouchedStockTask(task, actor) then
+            casts = stockCastsAfterShortages(task, shortages[task.taskId])
+            local demand = claims[task.taskId]
+            if demand and demand.total <= remaining * yield then
+                local recipe = pendingStockRecipe(task, job, catalog, actor)
+                if recipe then
+                    local mastery = output.GetGuaranteedMasteryOutput(recipe)
+                    local currentYield = mastery and math.min(yield, mastery.outputMin) or yield
+                    local missing = demand.total - casts * currentYield
+                    if missing > 0 then
+                        local itemID = task.outputItemID
+                        -- Each consumer's craft limit protects the other consumers' full remaining holds.
+                        for consumer, quantity in pairs(demand.consumers) do
+                            local inputs = shortages[consumer] or {}
+                            inputs[itemID] = (inputs[itemID] or 0) + math.min(quantity, missing)
+                            shortages[consumer] = inputs
+                        end
+                    end
+                end
+            end
+        end
+        if task == root then return casts end
+    end
+    return root.remainingExecutions
+end
+
+local function pendingStockCoverage(job, catalog, actor)
+    local queue = FC.Queue
+    local covered = queue.OutstandingOutput(job) + queue.PendingCarriedSurplus(job)
+    local output = FC.CraftOutput
+    local destination = job.goal.destination
+    if covered <= 0 or not (output and output.GetGuaranteedMasteryOutput)
+        or job.characterKey ~= actor or job.build ~= tostring(FC.state.build)
+        or destination.actorKey ~= actor or destination.locationKey ~= "bags"
+        or (job.status ~= "queued" and job.status ~= "paused")
+        or job.invalidatedAfterAction or job.invalidatedActiveTask or job.acquisition
+        or type(job.allocations) ~= "table" then return covered end
+
+    local root
+    for _, task in ipairs(job.tasks or {}) do
+        if task.outputItemID == job.rootItemID then
+            if root or task.recipeId ~= job.rootRecipeId or task.kind or task.status ~= "pending"
+                or task.outputKind ~= "item" or task.actorKey and task.actorKey ~= actor then return covered end
+            root = task
+        end
+    end
+    if not root or type(root.yield) ~= "number" or type(root.remainingExecutions) ~= "number" then return covered end
+    local allocatedToGoal
+    for _, allocation in ipairs(job.allocations) do
+        if allocation.producerTaskId == root.taskId then
+            if not allocation.goal then return covered end
+            allocatedToGoal = true
+        end
+    end
+    if not allocatedToGoal then return covered end
+
+    local recipe = pendingStockRecipe(root, job, catalog, actor)
+    if not recipe then return covered end
+    local mastery = output.GetGuaranteedMasteryOutput(recipe)
+    local currentYield = mastery and math.min(root.yield, mastery.outputMin) or root.yield
+    local currentCasts = pendingStockCasts(job, root, catalog, actor, output)
+    -- Only future production changes. Keep settled output and other sources in the forecast.
+    local lostOutput = root.remainingExecutions * root.yield - currentCasts * currentYield
+    return math.max(0, covered - lostOutput)
+end
+
 function Logistics.Preview(args, catalog)
     catalog = catalog or FC.Catalog.Snapshot()
     local recipe = args.recipeId and catalog.recipesById[args.recipeId]
-    local itemID = args.itemID or recipe and recipe.outputItemID
-    if not itemID then return nil, recipe and recipe.blocker or FC.L.pickRecipe end
-    local actor = FC.state.characterKey
+    local actor, intent = FC.state.characterKey, args.intent or "additional"
+    local destination = args.destination or {actorKey = actor, locationKey = "bags"}
+    local quality = recipe and recipe.qualityID
+    local exactVariant = quality or (recipe and recipe.recipeLevel)
+    local exactStock = exactVariant and intent == "stockUpTo"
+    local exactDestinationReason = quality and FC.L.catalog.qualityAdditional or FC.L.catalog.levelAdditional
+    if exactVariant and (intent ~= "additional" and not exactStock or args.demand
+        or args.networkOrderID or args.outputDisposition == "deliver") then return nil, exactDestinationReason end
+    if quality and (type(destination) ~= "table" or destination.actorKey ~= actor or destination.locationKey ~= "bags"
+        or args.itemID and args.itemID ~= recipe.outputItemID or args.auctionRestock) then return nil, exactDestinationReason end
+    if exactStock and (type(destination) ~= "table" or destination.actorKey ~= actor or destination.locationKey ~= "bags"
+        or args.directMaximum or args.availableMaximum or args.auctionRestock
+        or args.outputDisposition and args.outputDisposition ~= "keep") then
+        return nil, exactDestinationReason
+    end
+    local enchanting = recipe and recipe.outputKind == "enchant"
+    local requestedCasts, requestedQuantity = args.requestedCasts, args.quantity
+    if requestedCasts ~= nil then
+        if type(requestedCasts) ~= "number" or requestedCasts < 1 or requestedCasts > 9999 or requestedCasts % 1 ~= 0
+            or not recipe or recipe.outputKind ~= "item" or args.intent and args.intent ~= "additional"
+            or args.availableMaximum or args.directMaximum or args.demand then return nil, FC.L.quantityError end
+        if type(recipe.yield) ~= "number" or recipe.yield < 1 or recipe.yield >= math.huge or recipe.yield % 1 ~= 0 then
+            return nil, FC.L.yieldUnknown
+        end
+        requestedQuantity = requestedCasts * recipe.yield
+    end
+    local itemID = not enchanting and (args.itemID or recipe and recipe.outputItemID) or nil
+    if enchanting then
+        if args.itemID or args.directMaximum or args.availableMaximum or args.demand
+            or args.intent and args.intent ~= "additional"
+            or args.destination and (destination.locationKey ~= "bags" or destination.actorKey ~= actor) then
+            return nil, FC.L.enchanting.unavailable
+        end
+    elseif not itemID then return nil, recipe and recipe.blocker or FC.L.pickRecipe end
     local items, links, timedRecipe
-    local rootReagentChoice = args.availableMaximum and args.reagentChoice
+    local rootReagentChoice = (args.availableMaximum or enchanting) and args.reagentChoice
     if args.directMaximum and recipe then
         items = FC.Planner.DirectReagentItems(recipe)
         items[#items + 1] = itemID
@@ -317,46 +893,70 @@ function Logistics.Preview(args, catalog)
     local counts, reason = FC.InventoryAdapter.Snapshot(items)
     if not counts then return nil, reason end
     local settings = Logistics.GetSettings()
-    local inventory = FC.Queue.AvailableInventory(counts, args.replaces, args.batchOrders)
+    local inventory = FC.Queue.AvailableInventory(counts, args.replaces, args.batchOrders, args.networkOrderID)
+    local adapter = FC.InventoryAdapter
+    local outputVariant = exactVariant and adapter.CraftVariantKey and adapter.CraftVariantKey(itemID, recipe.outputLink)
+    if quality and (not outputVariant or outputVariant ~= recipe.outputVariantKey) then return nil, FC.L.catalog.qualityVariant end
+    local variantStock
+    if exactStock then
+        local carried = outputVariant and adapter.CountVariant and adapter.CountVariant(itemID, outputVariant)
+        if carried == nil then
+            return nil, quality and FC.L.catalog.qualityStockUnverified or FC.L.catalog.levelStockUnverified
+        end
+        -- Item-ID-only holds may reserve copies of this exact variant.
+        local reserved = FC.Queue.Reserved(args.replaces, args.batchOrders, args.networkOrderID)
+        variantStock = {carried = math.max(0, carried - (reserved[tostring(itemID)] or 0)),
+            committed = FC.Queue.OutstandingVariantOutput(recipe.id, itemID, outputVariant, args.replaces)}
+    end
     local provider = FC.MarketAdapter or FC.AuctionatorAdapter
     local quotes, missing = {}, {}
+    if exactVariant and provider then
+        local scoped = {}
+        for id, link in pairs(links or {}) do scoped[id] = link end
+        scoped[itemID] = {itemLink = recipe.outputLink, requireExact = true}
+        links = scoped
+    end
     if provider then quotes, missing = provider.QuoteItems(items, links, settings.provider, settings.allowFallback) end
     if type(quotes) ~= "table" then quotes = {} end
+    if exactVariant and (type(quotes[itemID]) ~= "table" or quotes[itemID].variantExact ~= true) then
+        quotes[itemID] = nil
+    end
     local auctionDepth, auctionDepthIncomplete = auctionDepthFor(args, itemID, items)
     local acquisitions, liveOffers
     if args.bagsOnly then acquisitions = {}
-    else acquisitions, liveOffers = observationsFor(items, actor, args.demand, args.replaces) end
+    else
+        local bankDestinationItem = args.destination and args.destination.locationKey == "bank" and itemID or nil
+        acquisitions, liveOffers = observationsFor(items, actor, args.demand, args.replaces, bankDestinationItem)
+    end
     local vendorEstimates = {}
     local owner = policy()
     if owner and owner.GetVendorPriceEstimate then
         for _, id in ipairs(items) do vendorEstimates[id] = owner.GetVendorPriceEstimate(id) end
     end
     local autoBuyVendor = settings.autoBuyVendor ~= false and args.autoBuyVendor ~= false
-    local destination = args.destination or {actorKey = actor, locationKey = "bags"}
-    local intent = args.intent or "additional"
     local covered = {}
-    if intent == "stockUpTo" then
+    if intent == "stockUpTo" and not exactStock then
         -- Pending production stays distinct from physical bags. The accepted
         -- goal and any unallocated guaranteed batch units can cover this target.
-        for _, job in ipairs(FC.Queue.GetJobs()) do
+        for _, job in ipairs(FC.Queue.GetOpenJobs()) do
             local goal = job.goal
             if job ~= args.replaces and goal and job.rootItemID == itemID
                 and goal.destination and goal.destination.actorKey == destination.actorKey
                 and goal.destination.locationKey == destination.locationKey then
-                covered[itemID] = (covered[itemID] or 0) + FC.Queue.OutstandingOutput(job)
-                    + FC.Queue.PendingCarriedSurplus(job)
+                covered[itemID] = (covered[itemID] or 0) + pendingStockCoverage(job, catalog, actor)
             end
         end
     end
     local now = GetServerTime and GetServerTime() or type(time) == "function" and time() or nil
     local request = {
-        catalog = catalog, rootRecipeId = args.recipeId, rootItemID = itemID, quantity = args.quantity,
+        catalog = catalog, rootRecipeId = args.recipeId, rootItemID = itemID, quantity = requestedQuantity,
         characterKey = actor, intent = intent, destination = destination,
         inventory = inventory, quotes = quotes, acquisitions = acquisitions,
         auctionDepth = auctionDepth, auctionDepthIncomplete = auctionDepthIncomplete,
         vendorEstimates = vendorEstimates,
         unitCaps = args.demand and {[itemID] = tonumber(args.demand.maxPrice)},
-        committedCoverage = covered, choices = args.choices or {}, rootReagentChoice = args.reagentChoice,
+        committedCoverage = covered, outputVariant = outputVariant, variantStock = variantStock,
+        choices = args.choices or {}, rootReagentChoice = args.reagentChoice,
         bagsOnly = args.bagsOnly,
         inspectUnavailable = args.inspectUnavailable == true,
         deferRecipeRequirements = args.deferRecipeRequirements == true,
@@ -368,7 +968,8 @@ function Logistics.Preview(args, catalog)
             policy = {autoBuyVendor = autoBuyVendor, demandRevision = args.demand and args.demand.revision},
         },
     }
-    local plan, quantity = nil, args.quantity
+    local plan, quantity = nil, requestedQuantity
+    local account, reserved = observeAccountEssences(request, args, recipe, items)
     if args.directMaximum then
         local blocker
         plan, blocker = FC.Planner.PreviewDirect(request, args.directMaximum, args.reagentChoice)
@@ -388,8 +989,18 @@ function Logistics.Preview(args, catalog)
     else
         plan = FC.Planner.Preview(request, nil, args.pauseSearch)
     end
+    plan = planNetworkSupply(plan, request, args, recipe, account, reserved)
+    local bonusPolicy = recipe and not enchanting and args.bonusPolicy == "minimum" and "minimum" or nil
+    if requestedCasts or bonusPolicy then
+        local scoped, goal = {}, {}
+        for key, value in pairs(plan) do scoped[key] = value end
+        for key, value in pairs(plan.goal or {}) do goal[key] = value end
+        scoped.goal, plan = goal, scoped
+    end
     plan.goal = plan.goal or {}
     plan.goal.intent, plan.goal.quantity, plan.goal.destination = intent, quantity, destination
+    plan.goal.requestedCasts = requestedCasts
+    plan.goal.bonusPolicy = bonusPolicy
     plan.goal.actor = FC.state.actor
     plan.goal.inventorySource = FC.InventoryAdapter.GetStatus().source
     plan.goal.autoBuyVendor = autoBuyVendor
@@ -417,13 +1028,111 @@ function Logistics.Preview(args, catalog)
     plan.goal.demandId = args.demand and args.demand.id
     plan.goal.ownerRevision = args.demand and args.demand.revision
     plan.goal.maxUnitPrice = args.demand and tonumber(args.demand.maxPrice)
-    local projection = FC.Pricing.Project(plan, {saleQuote = quotes[itemID]})
+    local profile = recipe and plan.rootRecipeId == recipe.id and recipe.outputProfile
+    local projection = FC.Pricing.Project(plan,
+        {saleQuote = itemID and quotes[itemID], outputLink = recipe and recipe.outputLink, outputProfile = profile})
     return plan, {
         catalog = catalog, counts = counts, inventory = inventory, quotes = quotes,
         acquisitions = acquisitions, projection = projection, now = now, missingQuotes = missing,
         vendorEstimates = vendorEstimates, comparisonLimited = comparisonLimited,
         auctionDepth = auctionDepth, auctionDepthIncomplete = auctionDepthIncomplete,
     }
+end
+
+do
+    local refreshingStock
+
+    function Logistics.RefreshIntermediateStock()
+        local state, queue, orders = FC.state, FC.Queue, FC.NetworkOrders
+        if refreshingStock or not (state and state.ready and queue and queue.CanRefreshStock
+            and orders and orders.CanReplaceUntouchedJobSupply) then return false end
+        refreshingStock = true
+        local refreshed = false
+        for _, job in ipairs(queue.GetOpenJobs()) do
+            local intermediates = {}
+            for _, allocation in ipairs(job.allocations or {}) do
+                if allocation.kind == "production" and allocation.consumerTaskId and allocation.itemID ~= job.rootItemID then
+                    intermediates[allocation.itemID] = true
+                end
+            end
+            if next(intermediates) and queue.CanRefreshStock(job) then
+                local goal = job.goal
+                local args = {recipeId = job.rootRecipeId, quantity = goal.quantity, intent = goal.intent,
+                    destination = goal.destination, choices = goal.sourceChoices, bonusPolicy = goal.bonusPolicy,
+                    autoBuyVendor = goal.autoBuyVendor, requestedCasts = goal.requestedCasts, replaces = job, refreshStock = true}
+                local function preview()
+                    local plan, details = Logistics.Preview(args)
+                    for index, supply in pairs(plan and plan.networkSupply or {}) do
+                        local requirement = plan.requirements[index]
+                        if requirement.accountStock and intermediates[requirement.itemID] and supply.covered > 0 then
+                            return plan, details
+                        end
+                    end
+                end
+                local replacement = queue.AcceptCurrent(preview, job, true)
+                if replacement then refreshed = true end
+            end
+        end
+        refreshingStock = nil
+        return refreshed
+    end
+end
+
+function Logistics.PreviewEnchant(recipeID, quantity, choice, catalog)
+    catalog = catalog or FC.Catalog.Snapshot()
+    local recipe = recipeID and catalog.recipesById[recipeID]
+    if not recipe or recipe.learned ~= true or recipe.outputKind ~= "enchant" then return nil, FC.L.pickRecipe end
+    return Logistics.Preview({recipeId = recipeID, quantity = quantity, reagentChoice = choice,
+        inspectUnavailable = true, deferRecipeRequirements = true}, catalog)
+end
+
+function Logistics.AcceptEnchant(recipeID, quantity, choice, reviewedPlan)
+    local function matches(plan)
+        return plan.outputKind == "enchant" and plan.rootRecipeId == recipeID and plan.summary
+            and plan.summary.requested == quantity
+    end
+    local function currentPlan()
+        local plan, details = Logistics.PreviewEnchant(recipeID, quantity, choice)
+        if plan and plan.status ~= "blocked" and not matches(plan) then return nil, FC.L.enchanting.unavailable end
+        return plan, details
+    end
+    if not reviewedPlan then return FC.Queue.AcceptCurrent(currentPlan) end
+    if reviewedPlan.status == "blocked" then return nil, reviewedPlan.blocker end
+    if not matches(reviewedPlan) then return nil, FC.L.enchanting.unavailable end
+    return FC.Queue.Accept(reviewedPlan, currentPlan)
+end
+
+function Logistics.QueueFinishedPurchase(itemID, quantity, itemLink, total, requestKey)
+    local queue = FC.Queue
+    for _, job in ipairs(queue.GetOpenJobs()) do
+        if not queue.IsClearing(job) and job.goal and job.goal.finishedPurchase == requestKey then
+            if job.goal.quantity == quantity then return job, nil, false end
+            return nil, FC.L.offerChanged
+        end
+    end
+    local actor, version = FC.state.characterKey, queue.GetRevision()
+    local function preview()
+        if FC.state.characterKey ~= actor or FC.Network.CanAuctionItem(itemID, itemLink) ~= true then return end
+        local priceAt = FC.Pricing.PrepareAuctionPurchase(itemID, itemLink, Logistics.GetSettings(), true)
+        if not priceAt then return end
+        local cost, _, quote, book = priceAt(quantity)
+        if cost ~= total then return end
+        local plan = FC.Planner.Preview({rootItemID = itemID, characterKey = actor, quantity = quantity,
+            destination = {actorKey = actor, locationKey = "bags"}, intent = "supply",
+            choices = {[itemID] = {source = "Buy"}}, quotes = {[itemID] = quote},
+            auctionDepth = book and {[itemID] = book}, limits = {states = 8000, craftChoices = 96},
+            revisions = {policy = {finishedPurchase = requestKey, queue = version}}})
+        local requirement = plan.requirements and plan.requirements[1]
+        if plan.status ~= "sourcing" or #plan.requirements ~= 1 or requirement.kind ~= "auction"
+            or requirement.quantity ~= quantity or requirement.maxTotalPrice ~= total then return end
+        plan.goal.finishedPurchase = requestKey
+        plan.goal.auctionOnly = {[itemID] = true}
+        return plan
+    end
+    local plan = preview()
+    if not plan then return nil, FC.L.offerChanged end
+    local job, reason = queue.Accept(plan, preview)
+    return job, reason, job ~= nil
 end
 
 function Logistics.PreviewAvailableCrafts(recipeID, maximum, choice, catalog)
@@ -438,7 +1147,7 @@ function Logistics.PreviewAvailableCrafts(recipeID, maximum, choice, catalog)
 end
 
 local function acquiring(allowPendingVendor)
-    for _, job in ipairs(FC.Queue.GetJobs()) do
+    for _, job in ipairs(FC.Queue.GetAcquisitionJobs()) do
         if job.acquisition then
             for _, action in ipairs(FC.Queue.Acquisitions(job)) do
                 if action.status == "issued"
@@ -449,10 +1158,25 @@ local function acquiring(allowPendingVendor)
     return false
 end
 
-function Logistics.IsWorkflowBusy(allowPendingVendor)
+local function hasRemoteVendorPurchase()
+    local remote = FC.ProcurementVendor
+    return remote and remote.HasPendingPurchase and remote.HasPendingPurchase()
+end
+
+function Logistics.IsWorkflowBusy(allowPendingVendor, fromRemoteVendor)
     local owner = policy()
     return priceScan ~= nil or acquiring(allowPendingVendor == true)
+        or not fromRemoteVendor and hasRemoteVendorPurchase()
         or owner and owner.IsWorkflowBusy and owner.IsWorkflowBusy("planner") or false
+end
+
+local function craftBlocksPurchase(itemID)
+    local execution = FC.Execution
+    return execution and execution.BlocksPurchase and execution.BlocksPurchase(itemID)
+end
+
+function Logistics.IsPurchaseBlocked(itemID, allowPendingVendor, fromRemoteVendor)
+    return craftBlocksPurchase(itemID) or Logistics.IsWorkflowBusy(allowPendingVendor, fromRemoteVendor)
 end
 
 local function readClock()
@@ -460,10 +1184,12 @@ local function readClock()
 end
 
 local function currentEntry(entry, forDisplay)
+    if entry and entry.procurementKey then return FC.Procurement.GetNeed(entry) ~= nil end
     local job, requirement = entry and entry.job, entry and entry.requirement
     local status = job and job.status
-    return job and requirement and (status == "queued" or forDisplay
-        and (status == "paused" or status == "running" or status == "uncertain"))
+    return job and requirement and (status == "queued"
+        or status == "running" and entry.kind ~= "bank" and not FC.Queue.IsClearing(job) and not job.invalidatedAfterAction
+        or forDisplay and (status == "paused" or status == "running" or status == "uncertain"))
         and job.characterKey == FC.state.characterKey
         and job.build == tostring(FC.state.build) and FC.Queue.GetJob(job.id) == job
         and job.requirements[entry.id] == requirement and requirement.itemID == entry.itemID
@@ -495,6 +1221,9 @@ end
 local restockSourceOrder = {bank = 1, vendor = 2, auction = 3, manual = 4}
 
 local function restockAllowance(entry, wanted, surface)
+    local destination = entry.job.goal and entry.job.goal.destination
+    if surface == "bank" and destination and destination.locationKey == "bank"
+        and entry.itemID == entry.job.rootItemID then return 0 end
     local id = directRestockGoal(entry)
     if not id or wanted == 0 then return wanted end
     local demand = Logistics.GetDemand(id)
@@ -565,14 +1294,19 @@ local function inspectAcquisition(job, action)
         local count = FC.InventoryAdapter.Count(requirement.itemID)
         if count ~= nil then
             local increment = math.max(0, count - action.before - (action.credited or 0))
+            -- An exact bag increase can settle the vendor journal even when
+            -- some of the units only restore a prior reservation.
+            local exactVendorReceipt = action.kind == "vendor" and status.reliable
+                and action.source and action.source ~= "none" and count == action.before + action.quantity
+                and not craftBlocksPurchase(requirement.itemID) and action or nil
             taken = FC.Queue.CreditAcquisition(job, action.index, math.min(increment,
-                action.quantity - (action.credited or 0)), count)
+                action.quantity - (action.credited or 0)), count, nil, exactVendorReceipt)
         end
     end
     if action.status == "confirmed" and action.blocksAutomaticPurchase then
         requirement.autoBuyBlocked = nil
     end
-    if taken > 0 and action.auto then
+    if action.status == "confirmed" or taken > 0 and action.auto then
         acquisitionUpdate("confirmed", job, action, taken, FC.L.acquisitionConfirmed)
     end
     if FC.Queue.GetAcquisition(job, action.index) == action and readClock() - action.startedAt >= 15 then
@@ -626,36 +1360,78 @@ function Logistics.ObserveCommodityDepth(itemID)
         else complete = false end
     end
     if not seen then return false end
-    return storeAuctionDepth(itemID, {itemID = itemID, commodity = true, offers = offers, complete = complete})
+    return storeAuctionDepth(itemID, {itemID = itemID, commodity = true, offers = offers, complete = complete}, true)
 end
 
 local function validVendorComparison(offer, itemID)
-    return type(offer) == "table" and offer.itemID == itemID and offer.unit == "item"
+    return type(offer) == "table" and offer.itemID == itemID and (offer.unit == "item" or offer.unit == "items")
         and (not offer.kind or offer.kind == "vendor")
         and validCount(offer.bundleSize) and offer.bundleSize > 0
         and validCount(offer.bundlePrice) and offer.bundlePrice > 0
         and (not offer.extraCurrency or type(offer.extraCurrency) == "table" and not next(offer.extraCurrency))
 end
 
+function Logistics.IsAuctionCheaperForVendor(offer, quantity, maxUnitPrice)
+    if not validCount(quantity) or quantity < 1 or type(offer) ~= "table"
+        or not validVendorComparison(offer, offer.itemID) then return end
+    maxUnitPrice = validAmount(maxUnitPrice) and maxUnitPrice > 0 and maxUnitPrice or nil
+    local pricing = FC.Pricing
+    local cost = pricing.VendorCost(offer, pricing.VendorOrderQuantity(offer, quantity))
+    local auction, observed = Logistics.GetProcurementAuctionPrice(offer.itemID, quantity, maxUnitPrice)
+    if auction and auction.quantity == quantity and validAmount(auction.totalCopper)
+        and (not maxUnitPrice or auction.totalCopper <= maxUnitPrice * quantity) then
+        return auction.totalCopper < cost, auction
+    end
+    if observed then return false, auction end
+    local owner = _G.FluxAuctionRestock
+    if owner and owner.GetVendorAuctionCost then
+        local nativeCost, nativeObserved = owner.GetVendorAuctionCost(offer.itemID, quantity, maxUnitPrice)
+        if validAmount(nativeCost) then return nativeCost < cost, {totalCopper = nativeCost, quantity = quantity} end
+        if nativeObserved then return false end
+    end
+    local estimate = pricing.GetAuctionPurchaseEstimate(offer.itemID, quantity, offer.itemLink, Logistics.GetSettings())
+    if validAmount(estimate) and (not maxUnitPrice or estimate <= quantity * maxUnitPrice) then
+        return estimate < cost
+    end
+end
+
 local function vendorComparison(entry, quantity)
     local job, requirement = entry.job, entry.requirement
     local goal = job.goal or {}
     local selected = goal.sourceChoices and goal.sourceChoices[tostring(entry.itemID)]
-    if selected and selected.source ~= "auto" or goal.auctionOnly and goal.auctionOnly[entry.itemID] then return end
+    if selected and selected.source ~= "auto" and selected.source ~= "vendor"
+        or goal.auctionOnly and goal.auctionOnly[entry.itemID] then return end
     if requirement.kind ~= "vendor" and requirement.kind ~= "auction" then return end
     local owner = policy()
     local accepted = requirement.kind == "vendor" and requirement.offer
     local observed = owner and owner.GetVendorPriceEstimate and owner.GetVendorPriceEstimate(entry.itemID)
     if not validVendorComparison(observed, entry.itemID) then observed = nil end
+    if observed and entry.procurementKey and requirement.kind == "vendor" then return observed end
     if not validVendorComparison(accepted, entry.itemID) then return observed end
     if not observed then return accepted end
     quantity = quantity or FC.Queue.AcquisitionRemaining(job, requirement)
-    local acceptedCost = math.ceil(quantity / accepted.bundleSize) * accepted.bundlePrice
-    local observedCost = math.ceil(quantity / observed.bundleSize) * observed.bundlePrice
+    local pricing = FC.Pricing
+    local acceptedCost = pricing.VendorCost(accepted, pricing.VendorOrderQuantity(accepted, quantity))
+    local observedCost = pricing.VendorCost(observed, pricing.VendorOrderQuantity(observed, quantity))
     return observedCost <= acceptedCost and observed or accepted
 end
 
+local function purchaseRemainder(entry, quantity)
+    local queue = FC.Queue
+    if entry.procurementKey and FC.Procurement then
+        local need = FC.Procurement.GetNeed(entry)
+        return need and math.min(quantity, need.toBuy) or 0
+    end
+    if not entry.job or not entry.requirement or not queue.PurchaseRemaining then return quantity end
+    local available = queue.PurchaseRemaining(entry.job, entry.requirement, entry.id)
+    return math.min(quantity, available)
+end
+
 function Logistics.IsAuctionShoppingEntry(entry)
+    if entry.procurementKey and ((entry.procurementIncoming or 0) > 0 or (entry.procurementIssued or 0) > 0) then
+        return true
+    end
+    if purchaseRemainder(entry, 1) == 0 then return false end
     return entry.kind == "auction" or entry.kind == "buy" or entry.kind == "manual"
         or entry.kind == "vendor" and ((entry.requirement.auctionAwaiting or 0) > 0 or vendorComparison(entry) ~= nil)
 end
@@ -673,22 +1449,32 @@ local function vendorAlternative(entry)
     if not canUseVendorForAuction(entry) then return end
     local need = Logistics.GetAuctionNeed(entry, nil, {})
     if need and need.mailKnown and need.pendingIncoming == 0 and need.toBuy > 0 then
+        -- A live auction click can review a new price. A vendor substitution
+        -- still has to fit the saved unit price and remaining approved cost.
+        local budget = need.acceptedCashRemaining
+        if not validAmount(budget) or budget <= 0 then return end
+        local cap = entry.requirement.maxUnitPrice
         if need.vendorCost then
-            need.maxUnitPrice = need.vendorUnitPrice
-            need.maxTotalPrice = need.vendorCost
+            need.maxUnitPrice = math.min(cap, need.vendorUnitPrice)
+            local step = need.vendorIncrement
+            if validCount(step) and step > 1 and budget == entry.requirement.maxTotalPrice then
+                -- An untouched shortage can use the known whole-pack fallback
+                -- when the merchant cannot sell the exact remainder.
+                local surplus = (step - need.toBuy % step) % step
+                budget = budget + math.floor(surplus * need.maxUnitPrice)
+            end
+            need.maxTotalPrice = math.min(budget, need.vendorCost)
             need.vendorBundle = true
-            return need
+        else
+            need.maxUnitPrice, need.maxTotalPrice = cap, budget
         end
-        -- Vendor bundles can have a fractional unit price. Use the actual
-        -- accepted ceiling here, independently of the AH's whole-coin field.
-        need.maxUnitPrice = entry.requirement.maxUnitPrice
-        if need.maxTotalPrice and need.maxTotalPrice > 0 then return need end
+        return need
     end
 end
 
 local function vendorReceiptBlocks(allowPendingVendor)
     local items, demands, waiting = {}, {}, false
-    for _, job in ipairs(FC.Queue.GetJobs()) do
+    for _, job in ipairs(FC.Queue.GetOpenJobs()) do
         if job.acquisition and job.status ~= "cancelled" and job.status ~= "replaced" and job.status ~= "complete" then
             for _, action in ipairs(FC.Queue.Acquisitions(job)) do
                 if action.status ~= "uncertain"
@@ -733,37 +1519,21 @@ local function matchesVendorAlternative(offer, entry, need)
         and (need.vendorBundle or offer.bundlePrice < need.maxUnitPrice * offer.bundleSize)
 end
 
-local function vendorOrderQuantity(offer, quantity, budget)
-    local units = math.min(quantity, offer.availableUnits or quantity)
-    local bundles = math.floor(units / offer.bundleSize)
-    if offer.bundlePrice > 0 then
-        local money = GetMoney and GetMoney()
-        if type(money) ~= "number" or issecretvalue and issecretvalue(money) then return end
-        bundles = math.min(bundles, math.floor(math.min(money, budget) / offer.bundlePrice))
+local function vendorStackSize(itemID)
+    local getStack = C_Item and C_Item.GetItemMaxStackSizeByID
+    local stack = getStack and getStack(itemID)
+    if not validCount(stack) or stack < 1 then
+        local getInfo = C_Item and C_Item.GetItemInfo or GetItemInfo
+        stack = getInfo and select(8, getInfo(itemID))
     end
-    return bundles * offer.bundleSize
-end
-
-local function substitutedVendorQuantity(requirement, offer, need)
-    if need.vendorBundle then return math.ceil(need.toBuy / offer.bundleSize) * offer.bundleSize end
-    return math.min(need.toBuy, requirement.quantity - (requirement.vendorIssuedUnits or 0))
-end
-
-local creditCarriedRequirements
-
-local function vendorBudget(requirement, quoted)
-    local credited = requirement.quantity - (requirement.remaining or requirement.quantity)
-    local units = requirement.vendorIssuedUnits or math.ceil(credited / quoted.bundleSize) * quoted.bundleSize
-    local copper = requirement.vendorIssuedCopper or units / quoted.bundleSize * quoted.bundlePrice
-    local budget = (requirement.maxTotalPrice or requirement.quantity / quoted.bundleSize * quoted.bundlePrice)
-        - copper - (requirement.auctionSpent or 0)
-    return units, copper, budget
+    return validCount(stack) and stack > 0 and stack or 1
 end
 
 local function matchesApprovedOffer(live, entry, kind, cap, quoted, offerId, estimatedVendor)
     if type(live) ~= "table" or not validAcquisitionOffer(live, entry, kind, cap)
         or quoted.kind ~= live.kind or quoted.itemID ~= live.itemID or quoted.unit ~= live.unit
-        or quoted.itemLink and live.itemLink ~= quoted.itemLink then return false end
+        or quoted.itemLink and live.itemLink ~= quoted.itemLink
+        or kind == "vendor" and quoted.exactQuantity == true and FC.Pricing.VendorIncrement(live) ~= 1 then return false end
     if estimatedVendor then
         return validAmount(quoted.bundlePrice) and validCount(quoted.bundleSize) and quoted.bundleSize > 0
             and live.bundlePrice / live.bundleSize <= quoted.bundlePrice / quoted.bundleSize
@@ -773,16 +1543,1422 @@ local function matchesApprovedOffer(live, entry, kind, cap, quoted, offerId, est
         and live.marketContext == quoted.marketContext and live.locationKey == quoted.locationKey
 end
 
-local function executeAcquisition(owner, offer, quantity, validate, batch)
-    local maximum = batch and offer.kind == "vendor" and offer.availableUnits == nil
+local function vendorUnitsForNextCraft(job, itemID)
+    local minimum, nextTask
+    for _, task in ipairs(job.tasks or {}) do
+        if task.status == "pending" and validCount(task.executions) and task.executions > 0 then
+            local units = 0
+            for _, input in ipairs(task.inputs or {}) do
+                if input.itemID == itemID then units = units + input.quantity end
+            end
+            local perCraft = units / task.executions
+            if validCount(perCraft) and perCraft > 0 and (not minimum or perCraft < minimum) then
+                minimum, nextTask = perCraft, task
+            end
+        end
+    end
+    return minimum, nextTask
+end
+
+local function merchantStageOffer(entry, selectedOffer, knownOffer, owner)
+    if entry.itemID == selectedOffer.itemID then return selectedOffer end
+    local requirement = entry.requirement
+    local quoted = requirement.offer or requirement.quote or requirement
+    local estimated = entry.offerId == nil and requirement.estimate == true
+    local cap = requirement.maxUnitPrice
+    local function usable(offer)
+        return matchesApprovedOffer(offer, entry, "vendor", cap, quoted, entry.offerId, estimated)
+            and (offer.availableUnits == nil or offer.availableUnits > 0)
+    end
+    if knownOffer then
+        if usable(knownOffer) then return knownOffer end
+        return
+    end
+    if not owner or not owner.GetAcquisitions then return end
+    for _, offer in ipairs(owner.GetAcquisitions(entry.itemID, entry.job.characterKey) or {}) do
+        if usable(offer) then return offer end
+    end
+end
+
+local function allocateVendorSlots(stages, available)
+    -- Bring the least supplied reagent toward the same share of its
+    -- remaining work. A first purchase can cover more than one stack when
+    -- a recipe needs that much for a single cast.
+    while available > 0 do
+        local selected, selectedSlots, lowest
+        for _, stage in ipairs(stages) do
+            local remaining = stage.demand - stage.units
+            if remaining > 0 and not stage.pending then
+                local firstCraft = stage.slots == 0 and stage.minimum - stage.carried or 0
+                local useful = math.min(remaining, math.max(stage.increment, firstCraft))
+                local rounded = math.ceil(useful / stage.increment) * stage.increment
+                local slots = math.max(1, math.ceil((stage.units + rounded) / stage.stack) - stage.slots)
+                local covered = (stage.carried + stage.units) / (stage.carried + stage.demand)
+                if slots <= available and (not lowest or covered < lowest) then
+                    selected, selectedSlots, lowest = stage, slots, covered
+                end
+            end
+        end
+        if not selected then break end
+        selected.slots = selected.slots + selectedSlots
+        local units = math.floor(selected.slots * selected.stack / selected.increment) * selected.increment
+        selected.units = math.min(selected.demand, units)
+        available = available - selectedSlots
+    end
+end
+
+local function stagedVendorRoot(job)
+    local clients = FC.Clients
+    if not job or not clients or not clients.GetCraftAcquisitionSnapshot or not clients.HasCraftAcquisitionSnapshot
+        or not clients.HasCraftAcquisitionSnapshot()
+        or job.characterKey ~= FC.state.characterKey or job.goal and job.goal.networkOrderID then return end
+    for _, task in ipairs(job.tasks or {}) do
+        if task.status == "pending" and task.recipeId == job.rootRecipeId and task.outputItemID == job.rootItemID
+            and not task.kind and (not task.outputKind or task.outputKind == "item")
+            and not task.unboundedBonus and (not task.yieldMax or task.yieldMax == task.yield) then return task end
+    end
+end
+
+local function vendorBagQuantity(offer, quantity)
+    local clients = FC.Clients
+    if not clients or not clients.GetGenericFreeSlots or not clients.GetCraftBagCapacity or quantity <= 0 then
+        return quantity
+    end
+    local byItem, stages, owner = {}, {}, policy()
+    local function stageFor(live)
+        local itemID = live.itemID
+        local stage = byItem[itemID]
+        if not stage then
+            local carried = FC.InventoryAdapter.Count(itemID)
+            stage = {live = live, stack = vendorStackSize(itemID), increment = FC.Pricing.VendorIncrement(live),
+                carried = validCount(carried) and carried or 0, demand = 0, slots = 0, units = 0}
+            stages[#stages + 1], byItem[itemID] = stage, stage
+        end
+        return stage
+    end
+    local starter, scoped
+    local entries = FC.Queue.GetRequirements()
+    for _, entry in ipairs(entries) do
+        if entry.itemID == offer.itemID and currentEntry(entry) and stagedVendorRoot(entry.job) then
+            scoped = scoped or entry.job
+        end
+        if (entry.kind == "vendor" or entry.itemID == offer.itemID and canUseVendorForAuction(entry))
+            and currentEntry(entry) and #(entry.job.tasks or {}) > 0
+            and (entry.requirement.auctionAwaiting or 0) == 0 then
+            local needed = purchaseRemainder(entry, entry.quantity)
+            local stage = byItem[entry.itemID]
+            local live = needed > 0 and merchantStageOffer(entry, offer, stage and stage.live, owner)
+            if live then
+                stage = stage or stageFor(live)
+                stage.demand = stage.demand + needed
+                local minimum, task = vendorUnitsForNextCraft(entry.job, entry.itemID)
+                if minimum then
+                    stage.minimum = math.min(stage.minimum or minimum, minimum)
+                    if task.outputKind == "item" then starter = starter or task end
+                end
+            end
+        end
+    end
+    if #stages == 0 then return scoped and 0 or quantity end
+    local free = clients.GetGenericFreeSlots()
+    if not validCount(free) then return 0 end
+    local selected = stageFor(offer)
+    selected.demand = math.max(selected.demand, quantity)
+    for _, stage in ipairs(stages) do
+        stage.minimum = stage.minimum or stage.increment
+        stage.demand = math.min(stage.demand, stage.live.availableUnits or stage.demand)
+    end
+    local restockReserve, mailReserve = Logistics.GetCraftRestockBagReserve()
+    local protectedSlots = math.max(math.min(2, #stages), restockReserve)
+    local reserve = protectedSlots
+    if starter and free > reserve then
+        -- Check room before spending any reagents. If the first output needs
+        -- a general slot, keep one in addition to the incoming-material hold.
+        local output = {maxYield = starter.yieldMax, outputLink = starter.outputLink}
+        if not clients.GetCraftBagCapacity(starter, output, 1, false, free) then reserve = reserve + 1 end
+    end
+
+    local pendingSlots = 0
+    for _, job in ipairs(FC.Queue.GetAcquisitionJobs()) do
+        for _, action in ipairs(FC.Queue.Acquisitions(job)) do
+            local requirement = job.requirements[action.index]
+            if requirement and action.kind == "vendor" and action.status == "issued" and not action.dispatching
+                and validCount(action.quantity) then
+                local carried = FC.InventoryAdapter.Count(requirement.itemID)
+                local seen = validCount(carried) and validCount(action.before) and carried - action.before or 0
+                local pending = action.quantity - math.max(action.credited or 0, seen)
+                local stage = byItem[requirement.itemID]
+                if stage then stage.pending = true end
+                pendingSlots = pendingSlots + math.ceil(math.max(0, pending) / vendorStackSize(requirement.itemID))
+            end
+        end
+    end
+
+    if pendingSlots == 0 then
+        local plan, evaluated = Logistics.PlanCraftAcquisition(entries, nil, {
+            surface = "vendor", vendorByItem = byItem, reserveSlots = protectedSlots, job = scoped,
+            finalVendorReserve = math.max(1, mailReserve or 0),
+        })
+        if evaluated then return math.min(quantity, plan and plan.quantities[offer.itemID] or 0) end
+    end
+    if scoped then return 0 end
+
+    allocateVendorSlots(stages, math.max(0, free - reserve - pendingSlots))
+    if pendingSlots > 0 then
+        -- Native bags may still show the same spare specialty slots until
+        -- the earlier purchase arrives. Size the next buy from its general slots.
+        quantity = math.min(quantity, selected.slots * selected.stack)
+    end
+    if quantity <= 0 then return 0 end
+    local fitting = clients.GetCraftBagCapacity({outputItemID = offer.itemID, yield = 1},
+        {maxYield = 1, outputLink = offer.itemLink}, quantity, true, free - selected.slots)
+    return fitting or 0
+end
+
+do
+    local function addUnits(counts, itemID, quantity)
+        if validCount(itemID) and itemID > 0 and validCount(quantity) and quantity > 0 then
+            counts[itemID] = (counts[itemID] or 0) + quantity
+        end
+    end
+
+    local craftWaveExtensions = setmetatable({}, {__mode = "k"})
+
+    function Logistics.ExtendReadyCraftWave(job, wave, nativeMax)
+        local extend = wave and wave.job == job and craftWaveExtensions[wave]
+        if extend and validCount(nativeMax) then return extend(nativeMax) end
+        return wave and wave.stageExecutions
+    end
+
+    local function cloneCraftBags(snapshot, reserve, positionedItems)
+        local bags = {free = snapshot.freeSlots, reserve = reserve, items = {}, specialty = {}}
+        for bag, slots in pairs(snapshot.specialtySlots) do bags.specialty[bag] = slots end
+        for itemID, current in pairs(snapshot.items) do
+            local item = {stackSize = current.stackSize, verified = current.verified, stacks = {},
+                specialty = current.specialty, mergeIndex = current.mergeIndex or 1,
+                positioned = positionedItems and positionedItems[itemID] and current.verified and current.positioned ~= false,
+                changed = current.changed}
+            for _, stack in ipairs(current.stacks) do
+                item.stacks[#item.stacks + 1] = {
+                    quantity = stack.quantity, bag = stack.bag, slot = item.positioned and stack.slot or nil,
+                    generic = stack.generic == true, merge = stack.merge,
+                }
+                if item.positioned and (not stack.bag or not stack.slot) then item.positioned = false end
+            end
+            bags.items[itemID] = item
+        end
+        return bags
+    end
+
+    local function placeCraftMaterial(bags, itemID, quantity, crafting)
+        local item = bags.items[itemID]
+        if not item or not validCount(quantity) then return false end
+        local stacks, size = item.stacks, item.stackSize
+        if quantity > 0 then item.changed = true end
+        local index, merged, stoppedOnPartial = item.mergeIndex, 0, false
+        while quantity > 0 and index <= #stacks do
+            local stack = stacks[index]
+            if stack.merge and stack.quantity > 0 and stack.quantity < size then
+                local added = math.min(quantity, size - stack.quantity)
+                stack.quantity, quantity = stack.quantity + added, quantity - added
+                if item.positioned then merged = merged + 1 end
+                if stack.quantity < size then
+                    stoppedOnPartial = true
+                    break
+                end
+            end
+            index = index + 1
+        end
+        item.mergeIndex = index
+        if quantity > 0 or stoppedOnPartial and merged > 1 then
+            item.positioned = false
+        elseif item.positioned and merged > 0 then
+            -- A top-up has a known destination when it has just one open
+            -- stack or fills all of them. The placement order is otherwise unknown.
+            for pending = index + (stoppedOnPartial and 1 or 0), #stacks do
+                local stack = stacks[pending]
+                if stack.merge and stack.quantity > 0 and stack.quantity < size then
+                    item.positioned = false
+                    break
+                end
+            end
+        end
+        while quantity > 0 do
+            local bag
+            for _, compatible in ipairs(item.specialty) do
+                if bags.specialty[compatible] > 0 then bag = compatible; break end
+            end
+            if bag then
+                bags.specialty[bag] = bags.specialty[bag] - 1
+            elseif bags.free > (crafting and 0 or bags.reserve) then
+                bags.free = bags.free - 1
+            else
+                return false
+            end
+            local amount = math.min(quantity, size)
+            stacks[#stacks + 1] = {quantity = amount, generic = not bag, merge = true, bag = bag}
+            item.mergeIndex = #stacks + (amount == size and 1 or 0)
+            quantity = quantity - amount
+        end
+        return true
+    end
+
+    local function placeCraftMaterials(bags, amounts)
+        local items = {}
+        for itemID in pairs(amounts) do items[#items + 1] = itemID end
+        table.sort(items, function(left, right)
+            local leftBags, rightBags = #bags.items[left].specialty, #bags.items[right].specialty
+            if leftBags == rightBags then return left < right end
+            return leftBags < rightBags
+        end)
+        for _, itemID in ipairs(items) do
+            if not placeCraftMaterial(bags, itemID, amounts[itemID]) then return false end
+        end
+        return true
+    end
+
+    local function addCraftOutput(task, refs, outputs)
+        local itemID, quantity = task.outputItemID, task.yieldMax or task.yield
+        if task.kind ~= "enchant" and (not task.outputKind or task.outputKind == "item")
+            and validCount(itemID) and itemID > 0 and validCount(quantity) and quantity > 0 then
+            local variant = task.outputVariantKey or task.qualityID or task.craftingQuality or task.recipeLevel
+            local previous = refs[itemID]
+            if outputs[itemID] and previous and previous.exactVariant ~= variant then return false end
+            refs[itemID] = {link = task.outputLink or previous and previous.link,
+                recipePreview = FC.target == "forever", exactVariant = variant}
+            outputs[itemID] = math.max(outputs[itemID] or 0, quantity)
+        end
+        return true
+    end
+
+    local function addCraftOutputs(job, refs, outputs, plan)
+        if plan then
+            if plan.job ~= job or not plan.stages or #plan.stages == 0 then return false end
+            for _, stage in ipairs(plan.stages) do
+                if not addCraftOutput(stage.task, refs, outputs) then return false end
+            end
+        else
+            for _, task in ipairs(job and job.tasks or {}) do
+                if (task.status == "pending" or task.status == "in_flight")
+                    and not addCraftOutput(task, refs, outputs) then return false end
+            end
+        end
+        return true
+    end
+
+    local function hasCraftOutputRoom(bags, outputs)
+        local worst = 0
+        for itemID, quantity in pairs(outputs) do
+            local item = bags.items[itemID]
+            if not item then return false end
+            worst = worst + math.ceil(quantity / item.stackSize)
+        end
+        if worst <= bags.free then return true end
+
+        local occupants, generic = {}, 0
+        -- Assign each needed stack to a distinct compatible specialty slot
+        -- where possible. Move an earlier assignment if it can use another bag.
+        local function assign(item, visited)
+            for _, bag in ipairs(item.specialty) do
+                local capacity = bags.specialty[bag] or 0
+                if capacity > 0 and not visited[bag] then
+                    visited[bag] = true
+                    local assigned = occupants[bag]
+                    if not assigned then assigned = {}; occupants[bag] = assigned end
+                    if #assigned < capacity then
+                        assigned[#assigned + 1] = item
+                        return true
+                    end
+                    for index, previous in ipairs(assigned) do
+                        if assign(previous, visited) then
+                            assigned[index] = item
+                            return true
+                        end
+                    end
+                end
+            end
+            return false
+        end
+        for itemID, quantity in pairs(outputs) do
+            local item = bags.items[itemID]
+            for index = item.mergeIndex, #item.stacks do
+                local stack = item.stacks[index]
+                if stack.merge and stack.quantity > 0 then quantity = quantity - (item.stackSize - stack.quantity) end
+                if quantity <= 0 then break end
+            end
+            for _ = 1, math.ceil(math.max(0, quantity) / item.stackSize) do
+                if not assign(item, {}) then
+                    generic = generic + 1
+                    if generic > bags.free then return false end
+                end
+            end
+        end
+        return true
+    end
+
+    local function activeIntakeCraft()
+        local execution = FC.Execution
+        local read = execution and execution.GetActiveIntakeCraft
+        if read then return read() end
+    end
+
+    local function addActiveIntakeOutput(refs, task, remaining, yield, unbounded)
+        if not task or not validCount(remaining) or remaining == 0 then return end
+        local itemID = task.outputItemID
+        local outputRefs, outputs = {}, {}
+        if not addCraftOutput(task, outputRefs, outputs) or not outputs[itemID] then return end
+        local prior, active = refs[itemID], outputRefs[itemID]
+        local sameVariant = not prior or prior.recipePreview == nil or prior.exactVariant == active.exactVariant
+        if sameVariant then refs[itemID] = active end
+        return {itemID = itemID, quantity = sameVariant and not unbounded and validCount(yield)
+            and remaining * yield or nil}
+    end
+
+    local function preservesActiveOutput(bags, snapshot, activeOutput)
+        if not activeOutput then return true end
+        local output = bags.items[activeOutput.itemID]
+        if not output then return false end
+        -- Merging other materials or using incompatible specialty slots does
+        -- not take room away from the batch already running.
+        if bags.free == snapshot.freeSlots then
+            local usesOutputBag = false
+            for _, bag in ipairs(output.specialty) do
+                if bags.specialty[bag] ~= snapshot.specialtySlots[bag] then usesOutputBag = true; break end
+            end
+            if not usesOutputBag then return true end
+        end
+        return activeOutput.quantity ~= nil and hasCraftOutputRoom(bags, {[activeOutput.itemID] = activeOutput.quantity})
+    end
+
+    local function unresolvedVendorAmounts(amounts, refs)
+        for _, job in ipairs(FC.Queue.GetAcquisitionJobs()) do
+            for _, pending in ipairs(FC.Queue.Acquisitions(job)) do
+                local material = job.requirements and job.requirements[pending.index]
+                if material and pending.kind == "vendor" and pending.status == "issued" and not pending.dispatching
+                    and validCount(pending.quantity) then
+                    local unresolved = math.max(0, pending.quantity - (pending.credited or 0))
+                    addUnits(amounts, material.itemID, unresolved)
+                    if unresolved > 0 then refs[material.itemID] = refs[material.itemID] or {} end
+                end
+            end
+        end
+    end
+
+    function Logistics.LimitActiveCraftVendorIntake(offer, maximum)
+        local task, remaining, yield, unbounded = activeIntakeCraft()
+        if not task or remaining == 0 then return maximum end
+        local itemID = offer.itemID
+        local refs, pending = {[itemID] = {link = offer.itemLink}}, {}
+        local activeOutput = addActiveIntakeOutput(refs, task, remaining, yield, unbounded)
+        if not activeOutput then return maximum end
+        local read = FC.Clients and FC.Clients.GetCraftAcquisitionSnapshot
+        if not read then return 0 end
+        unresolvedVendorAmounts(pending, refs)
+        local snapshot = read(refs)
+        if not snapshot then return 0 end
+        local increment = FC.Pricing.VendorIncrement(offer)
+        local alreadyPending = pending[itemID] or 0
+        local function fits(bundles)
+            pending[itemID] = alreadyPending + bundles * increment
+            local bags = cloneCraftBags(snapshot, 0)
+            return placeCraftMaterials(bags, pending) and preservesActiveOutput(bags, snapshot, activeOutput)
+        end
+        local low, high = 0, math.floor(maximum / increment)
+        if high == 0 or fits(high) then return high * increment end
+        high = high - 1
+        while low < high do
+            local test = math.floor((low + high + 1) / 2)
+            if fits(test) then low = test else high = test - 1 end
+        end
+        return low * increment
+    end
+
+    local function largestSpecialtyStacksFirst(left, right)
+        if left.generic ~= right.generic then return not left.generic end
+        return left.quantity > right.quantity
+    end
+
+    local function physicalStackOrder(left, right)
+        if left.bag == right.bag then return left.slot < right.slot end
+        return left.bag < right.bag
+    end
+
+    local function sortCraftInputs(item, order, confirmedGenericCount)
+        confirmedGenericCount = validCount(confirmedGenericCount) and confirmedGenericCount > 0 and confirmedGenericCount
+        if item.positioned and not item.changed and confirmedGenericCount then
+            local generic = {}
+            for _, stack in ipairs(item.stacks) do
+                if stack.generic then generic[#generic + 1] = stack end
+            end
+            table.sort(generic, function(left, right) return left.quantity > right.quantity end)
+            local selected = {}
+            for index = 1, math.min(confirmedGenericCount, #generic) do selected[generic[index]] = true end
+            table.sort(item.stacks, function(left, right)
+                if selected[left] ~= selected[right] then return selected[left] == true end
+                return largestSpecialtyStacksFirst(left, right)
+            end)
+            item.positioned = false
+            return
+        end
+        if confirmedGenericCount then order = nil end
+        if item.positioned and order == true then
+            table.sort(item.stacks, physicalStackOrder)
+            return
+        end
+        if item.positioned and type(order) == "table" then
+            for _, stack in ipairs(item.stacks) do
+                if stack.bag == order.bag and stack.slot == order.slot and stack.quantity == order.quantity then
+                    table.sort(item.stacks, function(left, right)
+                        if left == stack then return right ~= stack end
+                        if right == stack then return false end
+                        return largestSpecialtyStacksFirst(left, right)
+                    end)
+                    return
+                end
+            end
+        end
+        table.sort(item.stacks, largestSpecialtyStacksFirst)
+        item.positioned = false
+    end
+
+    local function recordCraftOrder(task, craftOrders, positionedItems)
+        if craftOrders[task] ~= nil then return end
+        local readOrder = FC.Clients.GetObservedCraftStackOrder
+        local order = readOrder and readOrder(task)
+        local readPrefix = FC.Clients.GetConfirmedCraftStackPrefix
+        local prefix = readPrefix and readPrefix(task)
+        craftOrders[task] = (order or prefix) and {observed = order, confirmed = prefix} or false
+        if order then
+            for itemID, evidence in pairs(order) do
+                if evidence then positionedItems[itemID] = true end
+            end
+        end
+        for itemID in pairs(prefix or {}) do positionedItems[itemID] = true end
+    end
+
+    local function fitCraftStage(bags, stage, craftOrders)
+        local task, consumption = stage.task, {}
+        local order = craftOrders[task]
+        for itemID, quantity in pairs(stage.inputs) do
+            local item = bags.items[itemID]
+            if not item or itemID == task.outputItemID then return false end
+            item.mergeIndex = 1
+            sortCraftInputs(item, order and order.observed and order.observed[itemID],
+                order and order.confirmed and order.confirmed[itemID])
+            -- The evidence describes the original arrangement only.
+            item.changed = true
+            consumption[itemID] = {units = quantity / stage.executions, index = 1,
+                release = FC.target == "forever" and item.verified}
+        end
+        local output = bags.items[task.outputItemID]
+        if not output then return false end
+        local remaining = stage.executions
+        while remaining > 0 do
+            -- Casts that fit in the same partial stack need no new slot.
+            -- Check each new stack before assuming a cast will release any inputs.
+            local stack = output.stacks[output.mergeIndex]
+            local fitting = stack and stack.merge and stack.quantity > 0
+                and math.floor((output.stackSize - stack.quantity) / task.yield) or 0
+            local casts = math.max(1, math.min(remaining, fitting))
+            -- Hold open slots for intake. Once the inputs are carried, the
+            -- craft may use any compatible room the cast can physically reach.
+            if not placeCraftMaterial(bags, task.outputItemID, casts * task.yield, true) then return false end
+            for itemID, input in pairs(consumption) do
+                local item, wanted = bags.items[itemID], casts * input.units
+                while wanted > 0 do
+                    local stack = item.stacks[input.index]
+                    if not stack then return false end
+                    local used = math.min(wanted, stack.quantity)
+                    stack.quantity, wanted = stack.quantity - used, wanted - used
+                    if stack.quantity == 0 then
+                        if used > 0 and input.release then
+                            if stack.generic then
+                                bags.free = bags.free + 1
+                            elseif stack.bag and bags.specialty[stack.bag] then
+                                bags.specialty[stack.bag] = bags.specialty[stack.bag] + 1
+                            end
+                        end
+                        input.index = input.index + 1
+                    end
+                end
+            end
+            remaining = remaining - casts
+        end
+        return true
+    end
+
+    local function packingStage(task, casts, refs)
+        if not validCount(casts) or casts == 0 or task.kind or task.skillScaled or task.variableYield
+            or task.unboundedBonus or task.outputRangeUnknown or (task.yieldMax or task.yield) ~= task.yield
+            or not addCraftOutput(task, refs, {}) then return end
+        local stage = {task = task, executions = casts, inputs = {}}
+        for _, line in ipairs(task.inputs or {}) do
+            local quantity = line.quantity / task.executions * casts
+            if not validCount(quantity) or quantity == 0 then return end
+            addUnits(stage.inputs, line.itemID, quantity)
+            refs[line.itemID] = refs[line.itemID] or {link = line.itemLink}
+        end
+        return stage
+    end
+
+    function Logistics.FitsLargerCraftAfterPacking(job, prep, prepCasts, final, finalCasts)
+        local clients, refs = FC.Clients, {}
+        if FC.target ~= "forever" or not clients or not clients.GetCraftAcquisitionSnapshot
+            or not clients.MoveCraftReagentStack or not clients.ConfirmCraftReagentMove then return false end
+        local first = packingStage(prep, prepCasts, refs)
+        local last = packingStage(final, finalCasts, refs)
+        if not first or not last then return false end
+        local snapshot = clients.GetCraftAcquisitionSnapshot(refs)
+        local output = snapshot and snapshot.items[final.outputItemID]
+        if not output or #output.specialty > 0 then return false end
+        local physical = {}
+        for itemID, item in pairs(snapshot.items) do physical[itemID] = item.carried end
+        local available = FC.Queue.AvailableInventory(physical, job)
+        for itemID, quantity in pairs(last.inputs) do
+            local incoming = itemID == prep.outputItemID and prepCasts * prep.yield or 0
+            if (available[itemID] or 0) + incoming - (first.inputs[itemID] or 0) < quantity then return false end
+        end
+        local bags = cloneCraftBags(snapshot, 0)
+        if not fitCraftStage(bags, first, {}) then return false end
+
+        -- Use only confirmed-compatible empty reagent slots here. A merge can
+        -- help the actual packing, but the forecast does not require one.
+        local moves, seen = 0, {}
+        for _, input in ipairs(final.inputs) do
+            local item = bags.items[input.itemID]
+            if not seen[item] and item.verified then
+                seen[item] = true
+                for _, stack in ipairs(item.stacks) do
+                    if stack.generic and stack.quantity > 0 and stack.quantity <= item.stackSize and moves < 4 then
+                        for _, bag in ipairs(item.specialty) do
+                            if bags.specialty[bag] > 0 then
+                                bags.specialty[bag], bags.free = bags.specialty[bag] - 1, bags.free + 1
+                                stack.generic, stack.bag, moves = false, bag, moves + 1
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return moves > 0 and bags.free > snapshot.freeSlots and fitCraftStage(bags, last, {}) == true
+    end
+
+    local function restockRoot(entries, options, offered)
+        local function rootTask(job)
+            if not job or job.status ~= "queued" or job.characterKey ~= FC.state.characterKey
+                or job.goal and job.goal.networkOrderID
+                or FC.Queue.IsClearing(job) or job.invalidatedAfterAction
+                or job.acquisition and ((options.surface ~= "mail" and options.surface ~= "craft")
+                    or not FC.Queue.CanCraftWithAcquisition(job)) then return end
+            for _, task in ipairs(job.tasks or {}) do
+                if task.status == "pending" and task.recipeId == job.rootRecipeId and task.outputItemID == job.rootItemID
+                    and not task.kind and (not task.outputKind or task.outputKind == "item")
+                    and not task.unboundedBonus and not task.outputRangeUnknown and not task.skillScaled
+                    and (not task.yieldMax or task.yieldMax == task.yield) then return job, task end
+            end
+        end
+        if options.job then return rootTask(options.job) end
+        for _, entry in ipairs(entries) do
+            if (offered[entry.itemID] or 0) > 0 or (options.vendorByItem or {})[entry.itemID] then
+                local job, root = rootTask(entry.job)
+                if root then return job, root end
+            end
+        end
+    end
+
+    function Logistics.CanFitCraftAcquisitions(amounts, options)
+        local clients, refs, outputs = FC.Clients, {}, {}
+        if not clients or not clients.GetCraftAcquisitionSnapshot then return false end
+        for itemID in pairs(amounts) do refs[itemID] = {link = (options.linksByItem or {})[itemID]} end
+        if options.job and not addCraftOutputs(options.job, refs, outputs, options.plan) then return false end
+        for job, plan in pairs(options.jobs or {}) do
+            if job ~= options.job and not addCraftOutputs(job, refs, outputs, plan ~= true and plan or nil) then return false end
+        end
+        local activeOutput = addActiveIntakeOutput(refs, activeIntakeCraft())
+        local snapshot = clients.GetCraftAcquisitionSnapshot(refs)
+        local reserve = options.reserveSlots or 0
+        if not snapshot or not validCount(reserve) then return false end
+        local bags = cloneCraftBags(snapshot, reserve)
+        return placeCraftMaterials(bags, amounts) and hasCraftOutputRoom(bags, outputs)
+            and preservesActiveOutput(bags, snapshot, activeOutput)
+    end
+
+    function Logistics.FittingAuctionMail(attachments, reserve)
+        local clients, refs = FC.Clients, {}
+        if not clients or not clients.GetCraftAcquisitionSnapshot or not validCount(reserve) then return {} end
+        if not attachments[1] then return {} end
+        for _, attachment in ipairs(attachments) do
+            refs[attachment.itemID] = {link = attachment.link}
+        end
+        local activeOutput = addActiveIntakeOutput(refs, activeIntakeCraft())
+        local snapshot = clients.GetCraftAcquisitionSnapshot(refs)
+        if not snapshot then return {} end
+        local bags, selected = cloneCraftBags(snapshot, reserve), {}
+        for _, attachment in ipairs(attachments) do
+            local itemID, quantity = attachment.itemID, attachment.quantity
+            local item = bags.items[itemID]
+            if item and not craftBlocksPurchase(itemID) then
+                local room = math.max(0, bags.free - bags.reserve) * item.stackSize
+                for _, bag in ipairs(item.specialty) do room = room + bags.specialty[bag] * item.stackSize end
+                for _, stack in ipairs(item.stacks) do
+                    if stack.merge and stack.quantity > 0 then room = room + item.stackSize - stack.quantity end
+                end
+                if quantity <= room then
+                    local state = bags
+                    if activeOutput then
+                        -- Only this item's stacks change; copy them and the slot counts for the trial.
+                        state = cloneCraftBags({freeSlots = bags.free, specialtySlots = bags.specialty,
+                            items = {[itemID] = item}}, reserve)
+                        if activeOutput.itemID ~= itemID then state.items[activeOutput.itemID] = bags.items[activeOutput.itemID] end
+                    end
+                    if placeCraftMaterial(state, itemID, quantity) and preservesActiveOutput(state, snapshot, activeOutput) then
+                        bags.free, bags.specialty, bags.items[itemID] = state.free, state.specialty, state.items[itemID]
+                        selected[#selected + 1] = attachment
+                    end
+                end
+            end
+        end
+        return selected
+    end
+
+    function Logistics.CanFitQueuedCraftIntake(plans, reserve, linksByItem)
+        if not FC.Clients or not FC.Clients.GetCraftAcquisitionSnapshot or not validCount(reserve) then return false end
+        local refs, intake, included, outputs = {}, {}, {}, {}
+        local craftOrders, positionedItems = {}, {}
+        linksByItem = linksByItem or {}
+        for _, plan in ipairs(plans) do
+            if not plan.fullIntake or not plan.job or included[plan.job] then return false end
+            included[plan.job] = true
+            for _, stage in ipairs(plan.stages) do
+                local task = stage.task
+                recordCraftOrder(task, craftOrders, positionedItems)
+                local variant = task.outputVariantKey or task.qualityID or task.craftingQuality or task.recipeLevel
+                local previous = refs[task.outputItemID]
+                if previous and previous.recipePreview ~= nil and previous.exactVariant ~= variant then return false end
+                refs[task.outputItemID] = {link = task.outputLink or linksByItem[task.outputItemID],
+                    recipePreview = FC.target == "forever", exactVariant = variant}
+                for _, ingredient in ipairs(task.inputs or {}) do
+                    local itemID = ingredient.itemID
+                    refs[itemID] = refs[itemID] or {link = linksByItem[itemID] or ingredient.itemLink}
+                end
+            end
+            if not addCraftOutputs(plan.job, refs, outputs, plan) then return false end
+            for itemID, quantity in pairs(plan.intakeQuantities or {}) do
+                refs[itemID] = refs[itemID] or {link = linksByItem[itemID]}
+                addUnits(intake, itemID, quantity)
+            end
+        end
+
+        local activeOutput = addActiveIntakeOutput(refs, activeIntakeCraft())
+        local snapshot = FC.Clients.GetCraftAcquisitionSnapshot(refs)
+        if not snapshot then return false end
+        local bags = cloneCraftBags(snapshot, reserve, positionedItems)
+        if not placeCraftMaterials(bags, intake) or not hasCraftOutputRoom(bags, outputs)
+            or not preservesActiveOutput(bags, snapshot, activeOutput) then return false end
+
+        local physical = {}
+        for itemID, item in pairs(snapshot.items) do physical[itemID] = item.carried end
+        local remaining = FC.Queue.AvailableInventory(physical, nil, included)
+        for itemID, quantity in pairs(intake) do addUnits(remaining, itemID, quantity) end
+        for _, plan in ipairs(plans) do
+            -- Crafted outputs can supply later stages in their own order.
+            local produced = {}
+            for _, stage in ipairs(plan.stages) do
+                for itemID, quantity in pairs(stage.inputs) do
+                    local used = math.min(produced[itemID] or 0, quantity)
+                    produced[itemID] = (produced[itemID] or 0) - used
+                    local carried = (remaining[itemID] or 0) - (quantity - used)
+                    if carried < 0 then return false end
+                    remaining[itemID] = carried
+                end
+                if not fitCraftStage(bags, stage, craftOrders) then return false end
+                addUnits(produced, stage.task.outputItemID, stage.executions * stage.task.yield)
+            end
+        end
+        return true
+    end
+
+    local function craftWaveLimit(snapshot, job, task)
+        local output = snapshot.items[task.outputItemID]
+        if not output or not validCount(task.yield) or task.yield == 0 then return 0 end
+        local slots, room, compatible = snapshot.freeSlots, 0, {}
+        for _, bag in ipairs(output.specialty) do
+            slots = slots + (snapshot.specialtySlots[bag] or 0)
+            compatible[bag] = true
+        end
+        for _, stack in ipairs(output.stacks) do
+            if stack.merge then room = room + math.max(0, output.stackSize - stack.quantity) end
+        end
+        if FC.target == "forever" then
+            local counted = {}
+            for _, step in ipairs(job.tasks) do
+                if step.status == "pending" then
+                    for _, line in ipairs(step.inputs or {}) do
+                        local itemID = line.itemID
+                        local item = snapshot.items[itemID]
+                        if item and item.verified and not counted[itemID] then
+                            counted[itemID] = true
+                            for _, stack in ipairs(item.stacks) do
+                                if stack.generic or compatible[stack.bag] then slots = slots + 1 end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        -- Even if all compatible reagent stacks were consumed, no other
+        -- physical slots could hold this output. Intake cannot create slots.
+        return math.min(999, math.floor((room + slots * output.stackSize) / task.yield))
+    end
+
+    function Logistics.PlanCraftAcquisition(entries, availableByItem, options)
+        options, availableByItem = options or {}, availableByItem or {}
+        local clients, planner = FC.Clients, FC.Planner
+        local job, root = restockRoot(entries, options, availableByItem)
+        if not root or not clients or not clients.GetCraftAcquisitionSnapshot
+            or not planner or not planner.PlanCraftRestock then return nil, false end
+
+        local refs, approved, increments, offered, paid, requirements = {}, {}, {}, {}, {}, {}
+        local later, future, auction, mail = {}, {}, {}, options.surface == "mail"
+        local craftOrders, positionedItems = {}, {}
+        local pending = (options.pendingByJob or {})[job.id] or {}
+        local observed = options.observedByItem or not mail and Logistics.GetObservedCraftMail and Logistics.GetObservedCraftMail(job) or {}
+        for _, entry in ipairs(FC.Queue.GetRequirements(job)) do
+            local itemID, requirement = entry.itemID, entry.requirement
+            local inMail = requirement.auctionAwaiting or 0
+            addUnits(requirements, itemID, entry.quantity)
+            addUnits(paid, itemID, inMail)
+            if entry.kind == "auction" then addUnits(auction, itemID, entry.quantity) end
+            if entry.kind == "vendor" and not options.vendorByItem then
+                local quoted = requirement.offer or requirement.quote or requirement
+                addUnits(approved, itemID, math.max(0, entry.quantity - inMail))
+                increments[itemID] = FC.Queue.VendorIncrement(job, quoted)
+            end
+            if mail then addUnits(offered, itemID, entry.quantity) end
+        end
+        for itemID, stage in pairs(options.vendorByItem or {}) do
+            local live = type(stage.live) == "table" and stage.live
+            addUnits(approved, itemID, math.min(stage.demand, live and live.availableUnits or stage.demand))
+            increments[itemID] = stage.increment
+        end
+        for itemID, quantity in pairs(offered) do
+            offered[itemID] = math.min(quantity, availableByItem[itemID] or 0)
+        end
+        for _, task in ipairs(job.tasks) do
+            if not validCount(task.outputItemID) then return nil, false end
+            if task.status == "pending" then recordCraftOrder(task, craftOrders, positionedItems) end
+            refs[task.outputItemID] = {link = task.outputLink, recipePreview = FC.target == "forever",
+                exactVariant = task.outputVariantKey or task.qualityID or task.craftingQuality or task.recipeLevel}
+            for _, input in ipairs(task.inputs or {}) do
+                local itemID = input.itemID
+                if not validCount(itemID) then return nil, false end
+                refs[itemID] = refs[itemID] or {link = (options.linksByItem or {})[itemID] or input.itemLink}
+            end
+        end
+        local availability, preferredSupply = {}, {}
+        for itemID in pairs(refs) do
+            local knownMail = offered[itemID] or 0
+            local outstanding = requirements[itemID] or 0
+            local unofferedPaid = math.max(0, (paid[itemID] or 0) - knownMail)
+            later[itemID] = math.min(math.max(unofferedPaid, pending[itemID] or 0, observed[itemID] or 0),
+                math.max(0, outstanding - knownMail))
+            approved[itemID] = math.min(approved[itemID] or 0, math.max(0, outstanding - knownMail - later[itemID]))
+            local known = knownMail + later[itemID] + approved[itemID]
+            -- An accepted route may require a later mailbox, auction, bank or
+            -- merchant visit. Budget its stock before the consuming craft
+            -- without representing it as an action available at this visit.
+            future[itemID] = math.max(0, outstanding - known)
+            availability[itemID] = known + future[itemID]
+            if knownMail + later[itemID] > 0 then preferredSupply[itemID] = knownMail + later[itemID] end
+        end
+        if not addCraftOutputs(job, refs, {}) then return nil, true end
+        local activeOutput = mail and addActiveIntakeOutput(refs, activeIntakeCraft())
+        local snapshot, evaluated = clients.GetCraftAcquisitionSnapshot(refs)
+        if not snapshot then return nil, evaluated end
+        local physical = {}
+        for itemID, item in pairs(snapshot.items) do physical[itemID] = item.carried end
+        local carried = FC.Queue.AvailableInventory(physical, job)
+        local reserve = options.reserveSlots or 0
+        if not validCount(reserve) then return nil, true end
+
+        local initialRoom, prefixes, outputByTask = {}, {}, {}
+        local function hasWaveOutputRoom(bags, stages, first)
+            local task = stages[first].task
+            if first == #stages then
+                local output = outputByTask[task]
+                if not output then
+                    output = {[task.outputItemID] = task.yieldMax or task.yield}
+                    outputByTask[task] = output
+                end
+                return hasCraftOutputRoom(bags, output)
+            end
+            local outputs = {}
+            for index = first, #stages do
+                local step = stages[index].task
+                local itemID = step.outputItemID
+                outputs[itemID] = math.max(outputs[itemID] or 0, step.yieldMax or step.yield)
+            end
+            return hasCraftOutputRoom(bags, outputs)
+        end
+
+        local function intakeRoom(item, specialty)
+            local room = 0
+            for _, bag in ipairs(item.specialty) do
+                room = room + (specialty[bag] or 0) * item.stackSize
+            end
+            for index = item.mergeIndex or 1, #item.stacks do
+                local stack = item.stacks[index]
+                if stack.merge and stack.quantity > 0 then
+                    room = room + math.max(0, item.stackSize - stack.quantity)
+                end
+            end
+            return room
+        end
+
+        local function cachedIntakeRoom(itemID, state, rooms)
+            local room = rooms[itemID]
+            if room == nil then
+                room = intakeRoom(state.items[itemID], state.specialtySlots)
+                rooms[itemID] = room
+            end
+            return room
+        end
+
+        local function fitsInitialIntake(amounts, state, rooms, hold)
+            local generic = math.max(0, state.freeSlots - hold)
+            for itemID, quantity in pairs(amounts) do
+                local item = state.items[itemID]
+                if not item then return false end
+                -- Specialty room shared by multiple items can make a wave
+                -- fail later. This check grants each item the full room.
+                local room = cachedIntakeRoom(itemID, state, rooms)
+                generic = generic - math.max(0, math.ceil((quantity - room) / item.stackSize))
+                if generic < 0 then return false end
+            end
+            return true
+        end
+
+        local function opensIntakeRoom(bags)
+            if bags.free > snapshot.freeSlots then return true end
+            -- A craft can spend general slots while opening a reagent slot
+            -- or a matching stack for its next delivery.
+            for itemID in pairs(requirements) do
+                local item = bags.items[itemID]
+                if item and intakeRoom(item, bags.specialty) > cachedIntakeRoom(itemID, snapshot, initialRoom) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function fitCarriedPrefix(stage)
+            local counts = prefixes[stage.task]
+            if not counts then counts = {}; prefixes[stage.task] = counts end
+            if counts[stage.executions] == false then return end
+            if counts.executions ~= stage.executions then
+                local trial = cloneCraftBags(snapshot, reserve, positionedItems)
+                if not FC.Queue.CanProcess(job, stage.task, stage.executions)
+                    or not fitCraftStage(trial, stage, craftOrders) or not opensIntakeRoom(trial) then
+                    counts[stage.executions] = false
+                    return
+                end
+                counts.executions = stage.executions
+                counts.snapshot = {freeSlots = trial.free, specialtySlots = trial.specialty, items = trial.items, rooms = {}}
+            end
+            return counts.snapshot
+        end
+
+        local function fitIntake(stages, needed, executions, fullIntake, hold, topUp, extra)
+            local bags
+            local initial, rooms = snapshot, initialRoom
+            local order, selection, delivered = {}, nil, {}
+            local upfront = fullIntake and {}
+            local firstIndex = 1
+            if stages[1].carriedPrefix then
+                if upfront then return end
+                local prefix = fitCarriedPrefix(stages[1])
+                if not prefix then return end
+                initial, rooms = prefix, prefix.rooms
+                firstIndex = 2
+            end
+            if mail then
+                local wanted = {}
+                for itemID, quantity in pairs(needed) do addUnits(wanted, itemID, math.min(quantity, offered[itemID] or 0)) end
+                if not next(needed) and #stages == 1 and stages[1].task == root
+                    and executions == (root.remainingExecutions or root.executions) then
+                    -- A carried final batch can still have paid deliveries to collect.
+                    -- Check the mail and the final output against the same bag space.
+                    for itemID, quantity in pairs(paid) do
+                        addUnits(wanted, itemID, math.min(quantity, offered[itemID] or 0))
+                    end
+                end
+                for itemID, quantity in pairs(extra or {}) do wanted[itemID] = math.max(wanted[itemID] or 0, quantity) end
+                if not next(wanted) and (upfront or next(needed)) then return end
+                if options.select and next(wanted) then
+                    order, selection = options.select(wanted)
+                    if not order then return end
+                    for itemID, quantity in pairs(wanted) do
+                        if not validCount(order[itemID]) or order[itemID] < quantity then return end
+                    end
+                else
+                    order = wanted
+                end
+                if not upfront then
+                    if not bags and not fitsInitialIntake(order, initial, rooms, hold) then return end
+                    bags = bags or cloneCraftBags(initial, hold, positionedItems)
+                    if not placeCraftMaterials(bags, order) or not hasWaveOutputRoom(bags, stages, firstIndex)
+                        or firstIndex == 1 and not preservesActiveOutput(bags, snapshot, activeOutput) then return end
+                end
+                for itemID, quantity in pairs(order) do
+                    delivered[itemID] = quantity
+                    if upfront then addUnits(upfront, itemID, quantity) end
+                end
+            end
+
+            local purchased, incoming, anticipated, firstFuture, firstPending = {}, {}, {}, {}, {}
+            local pendingWave, auctionWave
+            if not mail then
+                pendingWave, auctionWave = {}, {}
+                for itemID, quantity in pairs(needed) do
+                    local incomingUnits = math.min(quantity, later[itemID])
+                    addUnits(pendingWave, itemID, incomingUnits)
+                    local unpaid = math.max(0, quantity - incomingUnits - approved[itemID])
+                    addUnits(auctionWave, itemID, math.min(unpaid, future[itemID], auction[itemID] or 0))
+                end
+            end
+            for index = firstIndex, #stages do
+                local stage = stages[index]
+                local before = {}
+                if pendingWave then
+                    for itemID, quantity in pairs(stage.needed) do
+                        if (pendingWave[itemID] or auctionWave[itemID]) and quantity > (delivered[itemID] or 0) then
+                            -- Keep the next mailbox trip balanced even when an
+                            -- accepted auction source has not arrived yet.
+                            for incomingItemID, units in pairs(pendingWave) do
+                                addUnits(before, incomingItemID, units)
+                                addUnits(delivered, incomingItemID, units)
+                                addUnits(incoming, incomingItemID, units)
+                                if upfront or index == 1 then addUnits(firstPending, incomingItemID, units) end
+                            end
+                            for incomingItemID, units in pairs(auctionWave) do
+                                addUnits(before, incomingItemID, units)
+                                addUnits(delivered, incomingItemID, units)
+                                addUnits(anticipated, incomingItemID, units)
+                                if upfront or index == 1 then addUnits(firstFuture, incomingItemID, units) end
+                            end
+                            pendingWave = nil
+                            break
+                        end
+                    end
+                end
+                for itemID, quantity in pairs(stage.needed) do
+                    local deliveredUnits = math.min(quantity, delivered[itemID] or 0)
+                    delivered[itemID], quantity = (delivered[itemID] or 0) - deliveredUnits, quantity - deliveredUnits
+                    local deferred = math.min(quantity, (later[itemID] or 0) - (incoming[itemID] or 0))
+                    addUnits(incoming, itemID, deferred)
+                    quantity = quantity - deferred
+                    local increment = increments[itemID] or 1
+                    local vendorRoom = (approved[itemID] or 0) - (purchased[itemID] or 0)
+                    local amount = math.min(math.ceil(quantity / increment), math.floor(vendorRoom / increment)) * increment
+                    if topUp and topUp[itemID] and amount > 0 and index == 1 then
+                        local stocked = math.floor(math.min(topUp[itemID], vendorRoom) / increment) * increment
+                        amount = math.max(amount, stocked)
+                    end
+                    local shortage = math.max(0, quantity - amount)
+                    if shortage > future[itemID] - (anticipated[itemID] or 0) then return end
+                    addUnits(purchased, itemID, amount)
+                    addUnits(delivered, itemID, amount - quantity)
+                    addUnits(anticipated, itemID, shortage)
+                    if upfront or index == 1 then
+                        if not mail then addUnits(order, itemID, amount) end
+                        addUnits(firstFuture, itemID, shortage)
+                        addUnits(firstPending, itemID, deferred)
+                    end
+                    addUnits(before, itemID, amount + deferred + shortage)
+                end
+                if extra and not mail and index == 1 then
+                    for itemID, maximum in pairs(extra) do
+                        local amount = maximum - (purchased[itemID] or 0)
+                        if amount > 0 then
+                            addUnits(purchased, itemID, amount)
+                            addUnits(delivered, itemID, amount)
+                            addUnits(order, itemID, amount)
+                            addUnits(before, itemID, amount)
+                        end
+                    end
+                end
+                if upfront then
+                    for itemID, quantity in pairs(before) do addUnits(upfront, itemID, quantity) end
+                else
+                    local hasIntake = next(before) ~= nil
+                    if not bags and hasIntake and not fitsInitialIntake(before, initial, rooms, hold) then return end
+                    bags = bags or cloneCraftBags(initial, hold, positionedItems)
+                    if hasIntake and (not placeCraftMaterials(bags, before) or not hasWaveOutputRoom(bags, stages, index))
+                        or not fitCraftStage(bags, stage, craftOrders) then return end
+                end
+            end
+            if upfront then
+                if not fitsInitialIntake(upfront, initial, rooms, hold) then return end
+                bags = cloneCraftBags(initial, hold, positionedItems)
+                if not placeCraftMaterials(bags, upfront) or not hasWaveOutputRoom(bags, stages, 1)
+                    or not preservesActiveOutput(bags, snapshot, activeOutput) then return end
+                for _, stage in ipairs(stages) do
+                    if not fitCraftStage(bags, stage, craftOrders) then return end
+                end
+            end
+            if firstIndex > 1 then
+                -- A carried craft creates the space these supplies need.
+                -- Publish the supplies only when the craft has settled.
+                order, selection, firstFuture, firstPending = {}, nil, {}, {}
+            end
+            local first = stages[1]
+            local readyCraft = not next(first.needed) and not (upfront and next(upfront))
+                and FC.Queue.CanProcess(job, first.task, first.executions)
+            return {quantities = order, selection = selection, futureQuantities = firstFuture,
+                pendingQuantities = firstPending, fullIntake = fullIntake, intakeQuantities = upfront,
+                readyCraft = readyCraft, reserveSlots = hold}
+        end
+
+        local function fitWave(stages, needed, executions, fullIntake)
+            local finalHold = options.surface == "vendor" and options.finalVendorReserve
+            if finalHold then
+                for _, stage in ipairs(stages) do
+                    if stage.task ~= root then finalHold = nil; break end
+                end
+            end
+            local hold = finalHold and math.min(reserve, finalHold) or reserve
+            local fit = fitIntake(stages, needed, executions, fullIntake, hold)
+            if finalHold and fit and not next(fit.pendingQuantities) and not next(fit.futureQuantities) then
+                local topUp = {}
+                local noSpecialtySlots = {}
+                for itemID, quantity in pairs(fit.quantities) do
+                    if quantity < (approved[itemID] or 0) then
+                        local item = snapshot.items[itemID]
+                        local merge = intakeRoom(item, noSpecialtySlots)
+                        local stacks = math.ceil(math.max(0, quantity - merge) / item.stackSize)
+                        local room = merge + stacks * item.stackSize
+                        if room > quantity then topUp[itemID] = room end
+                    end
+                end
+                if next(topUp) then
+                    -- Extra units can delay an input stack emptying. Replay
+                    -- the wave so topping up keeps its proven craft count.
+                    return fitIntake(stages, needed, executions, fullIntake, hold, topUp) or fit
+                end
+            end
+            return fit
+        end
+
+        local function fillSpareReagentSpace(plan)
+            local fit, first = plan.fit, plan.stages[1]
+            local vendor = options.surface == "vendor"
+            if fit.intakeQuantities or first.carriedPrefix or not (vendor or mail)
+                or mail and options.select and not options.selectAtMost then return fit end
+
+            local reserve = fit.reserveSlots
+            -- Keep an initial multi-stage pickup in its planned proportions.
+            -- A running order can refill the current stage and replay the rest.
+            local useNormalForInputs = #plan.stages == 1 or (root.completedExecutions or 0) > 0
+            local mandatory, candidates, limits = {}, {}, {}
+            for itemID, quantity in pairs(fit.quantities) do addUnits(mandatory, itemID, quantity) end
+            for itemID, quantity in pairs(fit.pendingQuantities) do addUnits(mandatory, itemID, quantity) end
+            for itemID, quantity in pairs(fit.futureQuantities) do addUnits(mandatory, itemID, quantity) end
+            for itemID, maximum in pairs(vendor and approved or offered) do
+                local item = snapshot.items[itemID]
+                local previous = fit.quantities[itemID] or 0
+                -- Outside the next craft, collect only paid supply or more
+                -- of an item already selected by the wave.
+                if mail and not first.inputs[itemID] and previous == 0 then
+                    maximum = math.min(maximum, paid[itemID] or 0)
+                end
+                if item and (#item.specialty > 0 or useNormalForInputs and first.inputs[itemID]) and maximum > previous then
+                    candidates[#candidates + 1] = itemID
+                    limits[itemID] = maximum
+                end
+            end
+            if #candidates == 0 then return fit end
+
+            local function spareBags()
+                local bags = cloneCraftBags(snapshot, reserve, positionedItems)
+                if not placeCraftMaterials(bags, mandatory) then return end
+                if not useNormalForInputs then bags.reserve = math.max(bags.reserve, bags.free) end
+                return bags
+            end
+            local bags = spareBags()
+            if not bags then return fit end
+            table.sort(candidates, function(left, right)
+                local leftRequired, rightRequired = first.inputs[left] ~= nil, first.inputs[right] ~= nil
+                if leftRequired ~= rightRequired then return leftRequired end
+                local leftBags, rightBags = #bags.items[left].specialty, #bags.items[right].specialty
+                if leftBags ~= rightBags then return leftBags < rightBags end
+                return left < right
+            end)
+
+            local function fittingExtra(itemID, maximum)
+                if vendor then
+                    local increment = increments[itemID] or 1
+                    return math.floor(maximum / increment) * increment
+                elseif options.selectAtMost then
+                    return options.selectAtMost(itemID, maximum) or 0
+                end
+                return maximum
+            end
+
+            local function maximumExtra(itemID, bagState)
+                local previous = fit.quantities[itemID] or 0
+                local item = bagState.items[itemID]
+                local room = intakeRoom(item, bagState.specialty)
+                if useNormalForInputs and first.inputs[itemID] then
+                    room = room + math.max(0, bagState.free - bagState.reserve) * item.stackSize
+                end
+                local maximum = math.min(limits[itemID], previous + room)
+                maximum = fittingExtra(itemID, maximum)
+                return maximum, maximum - previous
+            end
+
+            local extra = {}
+            for _, itemID in ipairs(candidates) do
+                local maximum, added = maximumExtra(itemID, bags)
+                if added > 0 and placeCraftMaterial(bags, itemID, added) then extra[itemID] = maximum end
+            end
+            if not next(extra) then return fit end
+
+            -- Stocking more can change the first stack emptied during the
+            -- craft. Recheck the staged output before authorizing a pickup.
+            local function replay()
+                return fitIntake(plan.stages, plan.needed, plan.executions, false, reserve, fit.quantities, extra)
+            end
+            local combined = replay()
+            if combined or not useNormalForInputs and #candidates == 1 then return combined or fit end
+
+            -- One refill can delay a slot release. Retain independently
+            -- fitting additions while keeping this fallback bounded.
+            bags, extra = spareBags(), {}
+            local best = fit
+            for index = 1, math.min(4, #candidates) do
+                local itemID = candidates[index]
+                local previous = fit.quantities[itemID] or 0
+                local maximum, added = maximumExtra(itemID, bags)
+                if added > 0 then
+                    extra[itemID] = maximum
+                    local partial = replay()
+                    if not partial and useNormalForInputs and first.inputs[itemID] then
+                        -- Filling every open slot can crowd out a starter
+                        -- stack. Try smaller lots against the same cast wave.
+                        local low, high = previous, maximum - 1
+                        while low < high do
+                            local middle = math.floor((low + high + 1) / 2)
+                            local amount = fittingExtra(itemID, middle)
+                            extra[itemID] = amount > previous and amount or nil
+                            local trial = amount > previous and replay()
+                            if trial then
+                                low, partial, maximum = middle, trial, amount
+                            elseif amount <= previous then
+                                low = middle
+                            else
+                                high = amount - 1
+                            end
+                        end
+                    end
+                    if partial then
+                        best = partial
+                        extra[itemID] = maximum
+                        placeCraftMaterial(bags, itemID, maximum - previous)
+                    else
+                        extra[itemID] = nil
+                    end
+                end
+            end
+            return best
+        end
+
+        local deferredPlan
+        local remaining = root.remainingExecutions or root.executions
+        local function quote(stages, needed, executions)
+            if stages[#stages].task == root and executions == remaining then
+                local fit = fitWave(stages, needed, executions, true)
+                if fit then return fit end
+            end
+            if options.fullIntakeOnly then return end
+            if deferredPlan and options.surface == "vendor" then
+                local canPurchase
+                for itemID, quantity in pairs(stages[1].needed) do
+                    if quantity > later[itemID] and approved[itemID] >= (increments[itemID] or 1) then
+                        canPurchase = true
+                        break
+                    end
+                end
+                if not canPurchase then return end
+            end
+            local fit = fitWave(stages, needed, executions, false)
+            if fit and (options.surface == "vendor" and not next(fit.quantities)
+                or mail and fit.readyCraft and not next(fit.quantities)) then
+                -- Keep the best deferred wave, but a smaller wave may already
+                -- have its intermediates and offer a purchase we can make now.
+                deferredPlan = deferredPlan or {executions = executions, stages = stages, needed = needed, fit = fit}
+                return
+            end
+            return fit
+        end
+
+        local minimum = options.fullIntakeOnly and remaining or nil
+        local routing = {allowCarriedPrefix = not options.fullIntakeOnly, preferAvailable = preferredSupply,
+            canUseCarriedPrefix = fitCarriedPrefix}
+        local maximum = craftWaveLimit(snapshot, job, root)
+        local plan = maximum > 0 and planner.PlanCraftRestock(job, root, carried, availability, quote, maximum, minimum, routing)
+        -- Completed final casts may leave only reagent space. Stock the
+        -- remaining intermediate there while the next final batch is blocked.
+        local intermediateOnly = options.surface == "vendor" and snapshot.freeSlots == 0
+            and (root.completedExecutions or 0) > 0
+        if not plan and (mail or intermediateOnly) and not options.fullIntakeOnly then
+            for _, task in ipairs(job.tasks) do
+                if task ~= root and task.status == "pending" then
+                    maximum = craftWaveLimit(snapshot, job, task)
+                    plan = maximum > 0 and planner.PlanCraftRestock(job, task, carried, availability, quote, maximum, nil, routing)
+                    if plan then break end
+                end
+            end
+        end
+        local function stockWaveUpfront(candidate)
+            if not candidate or candidate.fit.fullIntake or #candidate.stages < 2
+                or candidate.stages[1].carriedPrefix then return end
+            local fit = fitWave(candidate.stages, candidate.needed, candidate.executions, true)
+            if fit and next(fit.quantities) and not next(fit.futureQuantities) and not next(fit.pendingQuantities) then
+                -- This entire wave can be stocked during the current merchant visit.
+                -- Keep partial orders separate from complete orders when pooling.
+                fit.fullIntake = false
+                candidate.fit = fit
+                return candidate
+            end
+        end
+        if options.surface == "vendor" and not options.fullIntakeOnly then
+            local stocked = (not plan or deferredPlan and deferredPlan.executions >= plan.executions)
+                and stockWaveUpfront(deferredPlan)
+            plan = stocked or stockWaveUpfront(plan) or plan
+        end
+        if plan and deferredPlan and deferredPlan.fit.readyCraft and deferredPlan.stages[1].task == root
+            and (plan.stages[1].task ~= root or plan.stages[1].executions < deferredPlan.stages[1].executions) then
+            local stocked = fillSpareReagentSpace(deferredPlan)
+            if next(stocked.quantities) then
+                deferredPlan.fit = stocked
+                plan = deferredPlan
+            else
+                plan.fit = fillSpareReagentSpace(plan)
+            end
+        else
+            plan = plan or deferredPlan
+            if not plan then return nil, true end
+            plan.fit = fillSpareReagentSpace(plan)
+        end
+        local first = plan.stages[1]
+        local wave = {job = job, rootTask = root, executions = plan.executions, task = first.task,
+            stageExecutions = first.executions, quantities = plan.fit.quantities,
+            selection = options.materialize and options.materialize(plan.fit.quantities) or plan.fit.selection,
+            futureQuantities = plan.fit.futureQuantities, pendingQuantities = plan.fit.pendingQuantities,
+            fullIntake = plan.fit.fullIntake, intakeQuantities = plan.fit.intakeQuantities,
+            reserveSlots = plan.fit.reserveSlots, readyCraft = plan.fit.readyCraft,
+            stages = plan.stages}
+        if options.surface == "craft" and plan.fit.readyCraft and first.task ~= root and not first.carriedPrefix
+            and #plan.stages > 1 then
+            local limit = first.task.remainingExecutions or first.task.executions
+            for index = 2, #plan.stages do
+                local stage = plan.stages[index]
+                if stage.task == first.task then limit = limit - stage.executions end
+            end
+            for itemID, quantity in pairs(first.inputs) do
+                limit = math.min(limit, math.floor((carried[itemID] or 0) * first.executions / quantity))
+            end
+            if limit > first.executions then
+                local checkedLimit, checkedResult
+                craftWaveExtensions[wave] = function(nativeMax)
+                    local maximum = math.min(limit, nativeMax, FC.Queue.CraftExecutionLimit(job, first.task))
+                    if maximum <= first.executions then return first.executions end
+                    if maximum == checkedLimit then return checkedResult end
+                    local stages = {}
+                    for index, stage in ipairs(plan.stages) do stages[index] = stage end
+                    local expanded = {task = first.task, inputs = {}, needed = first.needed}
+                    stages[1] = expanded
+                    local function fits(executions)
+                        expanded.executions = executions
+                        for itemID, quantity in pairs(first.inputs) do
+                            expanded.inputs[itemID] = quantity / first.executions * executions
+                        end
+                        local fit = fitWave(stages, plan.needed, plan.executions, plan.fit.fullIntake)
+                        return fit and fit.readyCraft
+                    end
+                    local best = maximum
+                    if not fits(maximum) then
+                        -- Budget a few more proofs when extra output would crowd later stages.
+                        local low, high = first.executions, maximum - 1
+                        while low < high do
+                            local middle = math.floor((low + high + 1) / 2)
+                            if fits(middle) then low = middle else high = middle - 1 end
+                        end
+                        best = low
+                    end
+                    checkedLimit, checkedResult = maximum, best
+                    return best
+                end
+            end
+        end
+        return wave, true
+    end
+end
+
+local function vendorStageForJob(stage, job)
+    if not stage then return end
+    if stage.byJob then return stage.byJob[job] end
+    if stage.job == job then return stage end
+end
+
+local function vendorOrderQuantity(offer, quantity, budget, skipBagLimit)
+    if offer.bundlePrice > 0 then
+        local money = GetMoney and GetMoney()
+        if type(money) ~= "number" or issecretvalue and issecretvalue(money) then return end
+        budget = math.min(money, budget)
+    end
+    local fitting = skipBagLimit and quantity or vendorBagQuantity(offer, quantity)
+    local affordable = FC.Pricing.VendorAffordableQuantity(offer, fitting, budget)
+    return affordable and affordable > 0 and Logistics.LimitActiveCraftVendorIntake(offer, affordable) or affordable
+end
+
+local function substitutedVendorQuantity(requirement, offer, need)
+    if need.vendorBundle then return FC.Pricing.VendorOrderQuantity(offer, need.toBuy) end
+    return math.min(need.toBuy, requirement.quantity - (requirement.vendorIssuedUnits or 0))
+end
+
+local creditCarriedRequirements
+
+local function vendorBudget(requirement, quoted, entry)
+    local pricing = FC.Pricing
+    local credited = requirement.quantity - (requirement.remaining or requirement.quantity)
+    local units = requirement.vendorIssuedUnits or pricing.VendorOrderQuantity(quoted, credited)
+    local copper = requirement.vendorIssuedCopper or pricing.VendorCost(quoted, units)
+    local budget = (requirement.maxTotalPrice or pricing.VendorCost(quoted, requirement.quantity))
+        - copper - (requirement.auctionSpent or 0)
+    if entry and FC.Queue.PurchaseRemaining then
+        local _, _, remoteSpend = FC.Queue.PurchaseRemaining(entry.job, requirement, entry.id)
+        budget = budget - (remoteSpend or 0)
+    end
+    return units, copper, budget
+end
+
+local function executeAcquisition(owner, offer, quantity, validate)
+    local maximum = offer.kind == "vendor" and offer.availableUnits == nil
         and validCount(offer.slot) and offer.slot > 0 and GetMerchantItemMaxStack
         and GetMerchantItemMaxStack(offer.slot)
-    local stack = validCount(maximum) and math.floor(maximum / offer.bundleSize) * offer.bundleSize
-    if not stack or stack == 0 or quantity <= stack then
+    if not validCount(maximum) or quantity <= maximum then
+        return pcall(owner.ExecuteAcquisition, offer, quantity, validate)
+    end
+    local step = offer.bundlePrice % offer.bundleSize == 0 and FC.Pricing.VendorIncrement(offer) or offer.bundleSize
+    local stack = math.floor(maximum / step) * step
+    if stack == 0 then
         return pcall(owner.ExecuteAcquisition, offer, quantity, validate)
     end
     -- Unlimited stock can be sent in native-sized chunks before the bags
-    -- update. Keep one receipt and the original quantity and budget limits.
+    -- update. Full price denominations on intermediate chunks preserve the
+    -- quoted copper total even for a fractional unit price.
     local total = 0
     for _ = 1, 12 do
         local requested = math.min(stack, quantity - total)
@@ -802,6 +2978,11 @@ local function executeAcquisition(owner, offer, quantity, validate, batch)
     return true, true, nil, total, true
 end
 
+local function vendorRejectedAsBusy(owner, accepted, reason, issued)
+    local busy = owner.Text and owner.Text.busy
+    return accepted == false and issued == nil and busy ~= nil and reason == busy
+end
+
 local function acquire(entry, automatic, selection, batch)
     if not currentEntry(entry) then return false, FC.L.alreadyCovered end
     local job, requirement = entry.job, entry.requirement
@@ -810,6 +2991,7 @@ local function acquire(entry, automatic, selection, batch)
     local vendorSelected = selection ~= nil and selection.kind == "vendor"
     local substituted = entry.kind == "auction" and (automatic == true or vendorSelected)
     local kind = bankSelection and "bank" or substituted and "vendor" or entry.kind
+    if kind == "vendor" and craftBlocksPurchase(entry.itemID) then return false, FC.L.workflowBusy end
     local parallelVendor = kind == "vendor" and batch ~= nil and canIssueVendor(entry, true)
     local owner = policy()
     local liveOffers
@@ -833,6 +3015,14 @@ local function acquire(entry, automatic, selection, batch)
         creditCarriedRequirements(entry.itemID)
     end
     local needed, orderQuantity = FC.Queue.AcquisitionRemaining(job, requirement)
+    if kind == "vendor" then
+        local allowed = purchaseRemainder(entry, needed)
+        if allowed < needed then
+            local accepted = requirement.offer or requirement.quote or requirement
+            local step = FC.Queue.VendorIncrement(job, accepted)
+            needed, orderQuantity = allowed, math.ceil(allowed / step) * step
+        end
+    end
     if needed <= 0 then
         return false, FC.L.alreadyCovered
     end
@@ -867,7 +3057,8 @@ local function acquire(entry, automatic, selection, batch)
         end
         return credited > 0, credited > 0 and FC.L.acquisitionConfirmed or FC.L.acquisitionPending
     end
-    if Logistics.IsWorkflowBusy(batch ~= nil) or FC.Execution.IsBusy and FC.Execution.IsBusy() then
+    if Logistics.IsWorkflowBusy(batch ~= nil) or kind == "vendor" and craftBlocksPurchase(entry.itemID)
+        or kind ~= "vendor" and FC.Execution.IsBusy and FC.Execution.IsBusy() then
         return false, FC.L.workflowBusy
     end
     if (automatic or substituted or batch) and not sameObservation() then return false, FC.L.offerChanged end
@@ -928,12 +3119,16 @@ local function acquire(entry, automatic, selection, batch)
         end
     end
     if not offer then return false, changed and not substituted and FC.L.offerChanged or FC.L.offerUnavailable end
+    local pricing = FC.Pricing
     local quantity = bankSelection and math.min(needed, bankSelection.quantity) or orderQuantity
-    if estimatedVendor then quantity = math.ceil(needed / offer.bundleSize) * offer.bundleSize end
+    if estimatedVendor then quantity = pricing.VendorOrderQuantity(offer, needed) end
     local vendor = offer.kind == "vendor"
+    if vendor and Logistics.IsAuctionCheaperForVendor(offer, authorized and authorized.toBuy or needed) then
+        return false, FC.L.vendorAuctionCheaper
+    end
     if substituted then quantity = substitutedVendorQuantity(requirement, offer, authorized)
     elseif directRestockGoal(entry) then
-        quantity = math.min(quantity, restockOrderSize(entry, needed, kind, offer.bundleSize))
+        quantity = math.min(quantity, restockOrderSize(entry, needed, kind, pricing.VendorIncrement(offer)))
     end
     if quantity <= 0 then return false, FC.L.alreadyCovered end
     local issuedUnits, issuedCopper, budget
@@ -944,17 +3139,50 @@ local function acquire(entry, automatic, selection, batch)
             issuedUnits, issuedCopper = requirement.vendorIssuedUnits or 0, requirement.vendorIssuedCopper or 0
             budget = authorized.maxTotalPrice
         else
-            issuedUnits, issuedCopper, budget = vendorBudget(requirement, quoted)
+            issuedUnits, issuedCopper, budget = vendorBudget(requirement, quoted, entry)
         end
         local available = substituted and authorized.vendorBundle and quantity or math.min(quantity, requirement.quantity - issuedUnits)
-        quantity = vendorOrderQuantity(offer, available, batch and math.min(batch.funds, budget) or budget)
-        if not quantity or vendorSelected and quantity ~= selection.quantity then
+        local staged = batch and vendorStageForJob(batch.stage, job)
+        if batch and batch.stage then
+            if not staged or staged.revision ~= job.planRevision then return false, FC.L.offerChanged end
+            available = math.min(available, staged.remaining[entry.itemID] or 0)
+        end
+        quantity = vendorOrderQuantity(offer, available, batch and math.min(batch.funds, budget) or budget, staged ~= nil)
+        if not quantity or vendorSelected and (quantity > selection.quantity
+            or not batch and quantity ~= selection.quantity) then
             return false, FC.L.offerChanged
         end
         if quantity <= 0 then return false, FC.L.offerUnavailable end
     else
         quantity = math.min(quantity, offer.availableUnits or quantity)
         if quantity <= 0 then return false, FC.L.offerUnavailable end
+    end
+    local staged = vendor and batch and vendorStageForJob(batch.stage, job)
+    if staged then
+        local amounts, links = {[entry.itemID] = quantity}, {[entry.itemID] = offer.itemLink}
+        -- A previous command may have been accepted while its carried stock
+        -- is still pending. Its additions share this action's live bag space.
+        for _, pendingJob in ipairs(FC.Queue.GetAcquisitionJobs()) do
+            for _, pending in ipairs(FC.Queue.Acquisitions(pendingJob)) do
+                local material = pendingJob.requirements and pendingJob.requirements[pending.index]
+                if material and pending.kind == "vendor" and pending.status == "issued" and validCount(pending.quantity) then
+                    local itemID = material.itemID
+                    local unresolved = math.max(0, pending.quantity - (pending.credited or 0))
+                    if unresolved > 0 then amounts[itemID] = (amounts[itemID] or 0) + unresolved end
+                end
+            end
+        end
+        local waves
+        if batch.stage.byJob then
+            waves = {}
+            for member, component in pairs(batch.stage.byJob) do
+                waves[member] = component.plan or true
+            end
+        end
+        if not Logistics.CanFitCraftAcquisitions(amounts, {reserveSlots = staged.reserve, linksByItem = links,
+            job = job, plan = staged.plan, jobs = waves}) then
+            return false, FC.L.clients.noCapacity
+        end
     end
     local action = {kind = kind, index = entry.id, quantity = quantity, before = count, startedAt = readClock(),
         credited = 0, status = "issued", dispatching = true, auto = automatic == true,
@@ -966,27 +3194,35 @@ local function acquire(entry, automatic, selection, batch)
     else job.acquisition = action end
     local function recordIssue(units)
         if not vendor then return end
-        local copper = units / offer.bundleSize * offer.bundlePrice
+        local copper = pricing.VendorCost(offer, units)
         action.totalCopper = copper
         requirement.vendorIssuedUnits = issuedUnits + units
         requirement.vendorIssuedCopper = issuedCopper + copper
         if batch then batch.funds = math.max(0, batch.funds - copper) end
+        if staged then staged.remaining[entry.itemID] = staged.remaining[entry.itemID] - units end
     end
     local function validate(live, units, totalCopper)
-        if not live or not matches(live) or type(units) ~= "number"
-            or units <= 0 or units % live.bundleSize ~= 0 then return false end
-        local total = live.bundlePrice * (units / live.bundleSize)
+        if not live or not matches(live) or not validCount(units)
+            or units <= 0 or units % pricing.VendorIncrement(live) ~= 0 then return false end
+        if vendor and craftBlocksPurchase(entry.itemID) then return false end
+        if staged and (staged.job ~= job or staged.revision ~= job.planRevision or job.status ~= "queued"
+            or staged.task and staged.task.status ~= "pending" or units > (staged.remaining[entry.itemID] or 0)) then return false end
+        local total = pricing.VendorCost(live, units)
         local outstanding = FC.Queue.AcquisitionRemaining(job, requirement)
+        if kind == "vendor" then outstanding = purchaseRemainder(entry, outstanding) end
+        if vendor and (Logistics.IsAuctionCheaperForVendor(live, outstanding)
+            or units < outstanding and Logistics.IsAuctionCheaperForVendor(live, units)) then return false end
         if substituted then
             local current = vendorAlternative(entry)
             if not current or current.maxUnitPrice ~= cap or current.maxTotalPrice ~= budget
                 or substitutedVendorQuantity(requirement, live, current) < units then return false end
-        elseif directRestockGoal(entry) and units > restockOrderSize(entry, outstanding, kind, live.bundleSize) then
+        elseif directRestockGoal(entry) and units > restockOrderSize(entry, outstanding, kind, pricing.VendorIncrement(live)) then
             return false
         end
         return FC.Queue.GetAcquisition(job, entry.id) == action and action.status == "issued"
             and currentEntry(entry) and job.planRevision == revision
             and live.offerId == offer.offerId and live.bundleSize == offer.bundleSize and live.bundlePrice == offer.bundlePrice
+            and pricing.VendorIncrement(live) == pricing.VendorIncrement(offer)
             and live.marketContext == offer.marketContext and live.locationKey == offer.locationKey
             and (not automatic or acceptedVendor(job, requirement))
             and (not (automatic or substituted or batch) or sameObservation())
@@ -997,7 +3233,7 @@ local function acquire(entry, automatic, selection, batch)
             and (not batch or total <= batch.funds)
             and (not vendor or total <= budget)
     end
-    local called, ok, why, issued = executeAcquisition(owner, offer, quantity, validate, batch)
+    local called, ok, why, issued = executeAcquisition(owner, offer, quantity, validate)
     action.dispatching = nil
     if not called then
         -- The owner may have issued the native action before throwing.
@@ -1009,9 +3245,10 @@ local function acquire(entry, automatic, selection, batch)
     if not ok then
         FC.Queue.RemoveAcquisition(job, action)
         FC.Queue.FinishDeferredInvalidation(job)
-        return false, why, true
+        return false, why, true, vendor and vendorRejectedAsBusy(owner, ok, why, issued)
     end
-    if issued ~= nil and (type(issued) ~= "number" or issued <= 0 or issued > quantity or issued % offer.bundleSize ~= 0) then
+    if issued ~= nil and (not validCount(issued) or issued <= 0 or issued > quantity
+        or issued % pricing.VendorIncrement(offer) ~= 0) then
         recordIssue(quantity)
         markUncertain(job, action)
         return false, FC.L.acquisitionUncertain, true
@@ -1028,10 +3265,11 @@ local function acquire(entry, automatic, selection, batch)
             end
         end)
     end
-    return true, FC.L.acquisitionPending, true
+    local feedback = action.status == "confirmed" and FC.L.acquisitionConfirmed or FC.L.acquisitionPending
+    return true, feedback, true
 end
 
-local function vendorShare(entry, offers, automatic, action, allowAlternative, allowPendingVendor)
+local function vendorShare(entry, offers, automatic, action, allowAlternative, allowPendingVendor, skipBagLimit)
     local substituted = allowAlternative and entry.kind == "auction"
     if not currentEntry(entry) or FC.Queue.IsClearing(entry.job) or entry.kind ~= "vendor" and not substituted
         or action and FC.Queue.GetAcquisition(entry.job, entry.id) ~= action
@@ -1042,12 +3280,12 @@ local function vendorShare(entry, offers, automatic, action, allowAlternative, a
         local need = vendorAlternative(entry)
         if not need then return end
         for _, offer in ipairs(offers) do
-            if matchesVendorAlternative(offer, entry, need) then
+            if matchesVendorAlternative(offer, entry, need) and not Logistics.IsAuctionCheaperForVendor(offer, need.toBuy) then
                 local requested = substitutedVendorQuantity(req, offer, need)
-                local quantity = vendorOrderQuantity(offer, requested, need.maxTotalPrice)
+                local quantity = vendorOrderQuantity(offer, requested, need.maxTotalPrice, skipBagLimit)
                 -- Shares stay on bundle boundaries so each charge and receipt
                 -- can be credited without rounding across accepted caps.
-                if quantity and quantity > 0 and quantity == requested and quantity <= need.toBuy then
+                if quantity and quantity > 0 and (skipBagLimit or quantity == requested) and quantity <= need.toBuy then
                     return {entry = entry, offer = offer, needed = need.toBuy, requested = requested, quantity = quantity,
                         issuedUnits = req.vendorIssuedUnits or 0, issuedCopper = req.vendorIssuedCopper or 0,
                         budget = need.maxTotalPrice, revision = job.planRevision, substitutedAuction = true}
@@ -1059,21 +3297,28 @@ local function vendorShare(entry, offers, automatic, action, allowAlternative, a
     local incoming = Logistics.GetAuctionNeed(entry, nil, {})
     if (req.auctionAwaiting or 0) > 0 or incoming and incoming.pendingIncoming > 0 then return end
     local needed, requested = FC.Queue.AcquisitionRemaining(job, req)
-    if needed <= 0 then return end
+    local allowed = purchaseRemainder(entry, needed)
+    if allowed <= 0 then return end
     local quoted = req.offer or req.quote or req
     if not validCount(quoted.bundleSize) or quoted.bundleSize < 1 or not validAmount(quoted.bundlePrice) then return end
+    if allowed < needed then
+        local increment = FC.Queue.VendorIncrement(job, quoted)
+        needed, requested = allowed, math.ceil(allowed / increment) * increment
+    end
     local estimated = entry.offerId == nil and req.estimate == true
     local cap = req.maxUnitPrice or entry.itemID == job.rootItemID and job.goal and job.goal.maxUnitPrice
     for _, offer in ipairs(offers) do
-        if matchesApprovedOffer(offer, entry, "vendor", cap, quoted, entry.offerId, estimated) then
-            local issuedUnits, issuedCopper, budget = vendorBudget(req, quoted)
-            local quantity = estimated and math.ceil(needed / offer.bundleSize) * offer.bundleSize or requested
+        if matchesApprovedOffer(offer, entry, "vendor", cap, quoted, entry.offerId, estimated)
+            and not Logistics.IsAuctionCheaperForVendor(offer, needed) then
+            local issuedUnits, issuedCopper, budget = vendorBudget(req, quoted, entry)
+            local quantity = estimated and FC.Pricing.VendorOrderQuantity(offer, needed) or requested
             if directRestockGoal(entry) then
-                quantity = math.min(quantity, restockOrderSize(entry, needed, "vendor", offer.bundleSize))
+                quantity = math.min(quantity, restockOrderSize(entry, needed, "vendor", FC.Pricing.VendorIncrement(offer)))
             end
             quantity = math.min(quantity, req.quantity - issuedUnits)
-            local purchasable = vendorOrderQuantity(offer, quantity, budget)
-            if purchasable and purchasable > 0 then
+            local purchasable = vendorOrderQuantity(offer, quantity, budget, skipBagLimit)
+            if purchasable and purchasable > 0
+                and (purchasable >= needed or not Logistics.IsAuctionCheaperForVendor(offer, purchasable)) then
                 return {entry = entry, offer = offer, needed = needed, requested = quantity, quantity = purchasable,
                     issuedUnits = issuedUnits, issuedCopper = issuedCopper, budget = budget, revision = job.planRevision}
             end
@@ -1084,12 +3329,13 @@ end
 local function sameVendorTerms(left, right)
     return left.offerId == right.offerId and left.itemID == right.itemID and left.bundleSize == right.bundleSize
         and left.bundlePrice == right.bundlePrice and left.locationKey == right.locationKey
+        and FC.Pricing.VendorIncrement(left) == FC.Pricing.VendorIncrement(right)
         and left.marketContext == right.marketContext and left.revision == right.revision
         and left.availableUnits == right.availableUnits
 end
 
 local function quoteVendorGroup(entry, candidates, owner, automatic, batch, allowAlternative)
-    if directRestockGoal(entry) then return end
+    if batch and batch.stage or directRestockGoal(entry) or craftBlocksPurchase(entry.itemID) then return end
     local blockedItems = vendorReceiptBlocks(batch ~= nil)
     if not blockedItems or blockedItems[entry.itemID] then return end
     local offers = owner.GetAcquisitions(entry.itemID, entry.job.characterKey) or {}
@@ -1113,7 +3359,7 @@ local function quoteVendorGroup(entry, candidates, owner, automatic, batch, allo
     end
     if not selected or #shares < 2 then return end
     local offer = first.offer
-    local total = quantity / offer.bundleSize * offer.bundlePrice
+    local total = FC.Pricing.VendorCost(offer, quantity)
     if batch and total > batch.funds or vendorOrderQuantity(offer, quantity, total) ~= quantity then return end
     local positions = {}
     for index, job in ipairs(FC.Queue.GetJobs()) do positions[job] = index end
@@ -1123,6 +3369,7 @@ end
 
 local function buyVendorGroup(shares, quantity, owner, automatic, batch)
     local offer = shares[1].offer
+    local pricing = FC.Pricing
     local before, reason = FC.InventoryAdapter.Count(offer.itemID)
     if not validCount(before) then return false, reason or FC.L.loading end
     local stock = FC.InventoryAdapter.GetStatus()
@@ -1145,15 +3392,16 @@ local function buyVendorGroup(shares, quantity, owner, automatic, batch)
     local authorized
     local function validate(live, units, totalCopper)
         local now = FC.InventoryAdapter.GetStatus()
-        if type(live) ~= "table" or not sameVendorTerms(offer, live) or not now.reliable
+        if craftBlocksPurchase(offer.itemID) or type(live) ~= "table" or not sameVendorTerms(offer, live) or not now.reliable
             or now.source ~= stock.source or now.sourceGeneration ~= stock.sourceGeneration
             or FC.InventoryAdapter.Count(offer.itemID) ~= before or not validCount(units)
-            or units <= 0 or units > quantity or units % offer.bundleSize ~= 0 then return false end
-        local total = units / offer.bundleSize * offer.bundlePrice
+            or units <= 0 or units > quantity or units % pricing.VendorIncrement(offer) ~= 0 then return false end
+        local total = pricing.VendorCost(offer, units)
         local money = GetMoney and GetMoney()
         if totalCopper ~= nil and totalCopper ~= total
             or batch and total > batch.funds
             or total > 0 and (not validCount(money) or money < total) then return false end
+        if units < quantity and Logistics.IsAuctionCheaperForVendor(live, units) then return false end
         for _, share in ipairs(shares) do
             local current = vendorShare(share.entry, {live}, automatic, share.action, share.substitutedAuction)
             if not current or current.revision ~= share.revision or current.needed ~= share.needed
@@ -1166,10 +3414,10 @@ local function buyVendorGroup(shares, quantity, owner, automatic, batch)
         return true
     end
 
-    local called, ok, why, issued, chunked = executeAcquisition(owner, offer, quantity, validate, batch)
+    local called, ok, why, issued, chunked = executeAcquisition(owner, offer, quantity, validate)
     local uncertain = not called or ok and not chunked and (not authorized or issued ~= nil and issued ~= authorized)
     local remaining = (ok or uncertain) and (chunked and issued or authorized or quantity) or 0
-    local receivedBefore, started = before, {}
+    local receivedBefore, started, issuedUnits = before, {}, 0
     for _, share in ipairs(shares) do
         local entry, action = share.entry, share.action
         local units = math.min(remaining, share.quantity)
@@ -1177,7 +3425,8 @@ local function buyVendorGroup(shares, quantity, owner, automatic, batch)
         if units > 0 then
             action.before, action.quantity = receivedBefore, units
             receivedBefore = receivedBefore + units
-            local copper = units / offer.bundleSize * offer.bundlePrice
+            local copper = pricing.VendorCost(offer, issuedUnits + units) - pricing.VendorCost(offer, issuedUnits)
+            issuedUnits = issuedUnits + units
             action.totalCopper = copper
             entry.requirement.vendorIssuedUnits = share.issuedUnits + units
             entry.requirement.vendorIssuedCopper = share.issuedCopper + copper
@@ -1190,11 +3439,13 @@ local function buyVendorGroup(shares, quantity, owner, automatic, batch)
         for _, share in ipairs(started) do markUncertain(share.entry.job, share.action) end
         return false, FC.L.acquisitionUncertain, true
     end
-    if not ok then return false, why, true end
+    if not ok then return false, why, true, vendorRejectedAsBusy(owner, ok, why, issued) end
+    local confirmed = true
     for _, share in ipairs(started) do
         local job, action = share.entry.job, share.action
         acquisitionUpdate("issued", job, action, action.quantity, FC.L.acquisitionPending)
         inspectAcquisition(job, action)
+        confirmed = confirmed and action.status == "confirmed"
     end
     if C_Timer and C_Timer.After then
         C_Timer.After(16, function()
@@ -1203,15 +3454,16 @@ local function buyVendorGroup(shares, quantity, owner, automatic, batch)
             end
         end)
     end
-    return true, FC.L.acquisitionPending, true
+    return true, confirmed and FC.L.acquisitionConfirmed or FC.L.acquisitionPending, true
 end
 
 function Logistics.Acquire(entry, automatic, candidates, batch, selection)
+    if entry and purchaseRemainder(entry, 1) == 0 then return false, FC.L.alreadyCovered end
     local owner = policy()
     local allowAlternative = selection ~= nil or automatic == true and entry and entry.kind == "auction"
     if currentEntry(entry) and (entry.kind == "vendor" or allowAlternative) and canIssueVendor(entry, batch ~= nil)
         and owner and owner.GetAcquisitions and owner.ExecuteAcquisition
-        and not Logistics.IsWorkflowBusy(batch ~= nil) and not (FC.Execution.IsBusy and FC.Execution.IsBusy()) then
+        and not Logistics.IsPurchaseBlocked(entry.itemID, batch ~= nil) then
         local shares, quantity = quoteVendorGroup(entry, candidates, owner, automatic, batch, allowAlternative)
         if shares then
             creditCarriedRequirements(entry.itemID)
@@ -1296,6 +3548,10 @@ local function auctionMailbox(itemID)
     end
     local known, ownerPending = pcall(auction.GetPolicyCoverage, {}, "item", itemID)
     if not known or not validCount(ownerPending) then return displayOnly() end
+    local collector = Flux and Flux.Mail
+    local native = collector and collector.GetLogisticsObservedMail and collector.GetLogisticsObservedMail()
+    local nativeCount = native and native[itemID]
+    if validCount(nativeCount) and nativeCount > 0 then mailbox = math.max(mailbox or 0, nativeCount) end
     -- An explicit purchase can subtract available coverage while the inbox
     -- is unverified. Only an observed count labels a delivery as collectable.
     return mailbox or 0, math.max(mailbox or 0, cached or 0, providerCount, ownerPending), nil, true,
@@ -1312,7 +3568,7 @@ end
 
 local function detachedAuctionReceipts(itemID, actorKey)
     local entries = {}
-    for _, job in ipairs(FC.Queue.GetJobs()) do
+    for _, job in ipairs(FC.Queue.GetReleasedAuctionJobs()) do
         -- Older closed jobs never reconciled their saved awaiting quantity. A
         -- fresh release records that the receipt is still being tracked.
         if job.characterKey == actorKey and job.auctionReceiptsReleased then
@@ -1327,21 +3583,442 @@ local function detachedAuctionReceipts(itemID, actorKey)
     return entries
 end
 
-local function restockIncoming()
-    local items = {}
-    local actorKey, build = FC.state.characterKey, tostring(FC.state.build)
-    local function addReceipt(entry)
-        local itemID, quantity = entry.itemID, entry.requirement.auctionAwaiting
-        if entry.job.characterKey == actorKey and entry.job.build == build
-            and validCount(itemID) and itemID > 0 and validCount(quantity) and quantity > 0 then
-            items[itemID] = (items[itemID] or 0) + quantity
+local mailScopeCache, observedCraftMailCache
+local function mailPlanRevision()
+    local queue, inventory = FC.Queue, FC.InventoryAdapter
+    local getRevision = inventory.GetPlanningRevision or inventory.GetRevision
+    if not queue.GetRevision or not getRevision then return end
+    local revision = getRevision()
+    if type(revision) ~= "string" and type(revision) ~= "number" then return end
+    local readOrderRevision = FC.Clients and FC.Clients.GetCraftStackOrderRevision
+    local orderRevision = readOrderRevision and readOrderRevision() or 0
+    return tostring(FC.state.characterKey) .. ":" .. tostring(queue.GetRevision()) .. ":" .. tostring(revision)
+        .. ":" .. tostring(orderRevision)
+end
+
+local function mailCollectionRevision()
+    local revision = mailPlanRevision()
+    local execution = FC.Execution
+    local read = execution and execution.GetActiveIntakeCraft
+    if not revision or not read then return revision end
+    local task, remaining = read()
+    if task then return revision .. ":" .. tostring(task.recipeId) .. ":" .. tostring(remaining) end
+    return revision
+end
+
+local function craftMailScope()
+    local revision = mailPlanRevision()
+    local actorKey = FC.state.characterKey
+    if revision and mailScopeCache and mailScopeCache.revision == revision and mailScopeCache.actorKey == actorKey then
+        return mailScopeCache
+    end
+    local scope = {revision = revision, actorKey = actorKey, wanted = {}, byJob = {}, jobsByItem = {},
+        entries = FC.Queue.GetRequirements()}
+    local orders, inventory = FC.NetworkOrders, FC.NetworkInventory
+    local actor, checkedActor
+    for _, entry in ipairs(scope.entries) do
+        local job = entry.job
+        if job.rootRecipeId and job.status == "queued" and FC.Queue.CanCraftWithAcquisition(job)
+            and not FC.Queue.GetAcquisition(job, entry.id) and currentEntry(entry) then
+            local remaining = FC.Queue.AcquisitionRemaining(job, entry.requirement)
+            local needed, pending = FC.Queue.PurchaseRemaining(job, entry.requirement, entry.id)
+            if pending and pending > 0 and orders and orders.GetLinkedSupply then
+                if not checkedActor then
+                    checkedActor = true
+                    actor = inventory and inventory.GetCurrentActor and inventory.GetCurrentActor()
+                end
+                if actor then
+                    -- A linked pickup in the crafter's own inbox is still local demand.
+                    for _, order in ipairs(orders.GetLinkedSupply(job.id, entry.id, actor.key)) do
+                        if order.localRetrieval and order.sourceKey == actor.key and order.requesterKey == actor.key
+                            and order.sourceLocation == "mail" then
+                            local untouched = math.max(0, order.quantity - (order.receivedQuantity or 0))
+                            needed = needed + (order.pendingSupplyQuantity or untouched)
+                        end
+                    end
+                end
+            end
+            needed = math.min(needed, remaining)
+            if needed > 0 then
+                local itemID = entry.itemID
+                local byItem = scope.byJob[job] or {}
+                byItem[itemID] = (byItem[itemID] or 0) + needed
+                scope.byJob[job] = byItem
+                local jobs = scope.jobsByItem[itemID] or {}
+                jobs[job], scope.jobsByItem[itemID] = true, jobs
+                scope.wanted[itemID] = (scope.wanted[itemID] or 0) + needed
+            end
         end
     end
-    -- Planning coverage can include unrelated mail. Only paid order receipts
-    -- belong to the HUD, including purchases released by cancelled work.
+    mailScopeCache = scope
+    return scope
+end
+
+function Logistics.GetObservedCraftMail(job, confirmedOnly)
+    local scope = craftMailScope()
+    local mail = Flux and Flux.Mail
+    local native, nativeRevision
+    if mail and mail.GetLogisticsObservedMail then native, nativeRevision = mail.GetLogisticsObservedMail() end
+    nativeRevision = nativeRevision or native
+    local revision = mailPlanRevision()
+    local view = observedCraftMailCache
+    if not revision or not view or view.scope ~= scope or view.revision ~= revision
+        or view.nativeRevision ~= nativeRevision then
+        view = {scope = scope, revision = revision, nativeRevision = nativeRevision, observed = {}, forecast = {}}
+        local countInMail = FC.InventoryAdapter.InformationalMailCount
+        for itemID, needed in pairs(scope.wanted) do
+            local count, cached
+            if countInMail then count, cached = countInMail(itemID) end
+            local observed = native and native[itemID]
+            observed = validCount(observed) and observed or 0
+            if validCount(count) and not cached then
+                observed = math.max(observed, count)
+            end
+            if observed > 0 then view.observed[itemID] = math.min(needed, observed) end
+            local forecast = math.max(observed, validCount(count) and count or 0)
+            if forecast > 0 then view.forecast[itemID] = math.min(needed, forecast) end
+        end
+        observedCraftMailCache = view
+    end
+    local items = confirmedOnly and view.observed or view.forecast
+    if not job then return items end
+    local result = {}
+    for itemID, needed in pairs(scope.byJob[job] or {}) do
+        if items[itemID] then result[itemID] = math.min(items[itemID], needed) end
+    end
+    return result
+end
+
+local function getWantedCraftMail()
+    return craftMailScope().wanted
+end
+
+local observeAuctionIncoming
+local function restockIncoming()
+    local items, observations = {}, {}
+    local actorKey, build = FC.state.characterKey, tostring(FC.state.build)
+    local function addReceipt(entry)
+        local itemID, quantity = entry.itemID, entry.requirement.auctionAwaiting or 0
+        if entry.job.characterKey ~= actorKey or entry.job.build ~= build or not validCount(itemID) or itemID < 1 then return end
+        if not validCount(quantity) then return end
+        if quantity < entry.quantity and entry.job.status == "queued" and entry.job.rootRecipeId
+            and Logistics.IsAuctionShoppingEntry(entry) then
+            local observation = observeAuctionIncoming(itemID, actorKey, observations)
+            local matched = observation.matched and observation.matched[entry.requirement]
+            if observation.usable and matched then quantity = quantity + (matched.releasedMail or 0) end
+        end
+        if validCount(quantity) and quantity > 0 then items[itemID] = (items[itemID] or 0) + quantity end
+    end
+    -- Released receipts still count for reconciliation and coverage. Only
+    -- receipts on active orders create a mail follow-up.
     for _, entry in ipairs(FC.Queue.GetRequirements()) do addReceipt(entry) end
-    for _, entry in ipairs(detachedAuctionReceipts(nil, actorKey)) do addReceipt(entry) end
-    return items
+    return FC.Procurement and FC.Procurement.GetIncoming(items, true) or items
+end
+
+function Logistics.GetCraftRestockBagReserve()
+    local incoming = restockIncoming()
+    local items, slots = {}, 0
+    local function add(itemID)
+        if not items[itemID] then
+            items[itemID] = true
+            slots = slots + 1
+        end
+    end
+    for itemID, quantity in pairs(incoming) do
+        if validCount(itemID) and itemID > 0 and validCount(quantity) and quantity > 0 then add(itemID) end
+        if slots == 2 then break end
+    end
+    if slots < 2 then
+        for itemID in pairs(Logistics.GetObservedCraftMail(nil, true)) do
+            add(itemID)
+            if slots == 2 then break end
+        end
+    end
+    local mailSlots = 0
+    local mail = Flux and Flux.Mail
+    if slots > 0 and mail and type(mail.GetSetting) == "function" then
+        -- FluxUI needs an intake slot above the slots its mail opener keeps free.
+        local keepFree = tonumber(mail.GetSetting("OpenAll", "KeepFreeSpace")) or 2
+        if validCount(keepFree) then mailSlots = keepFree + 1 end
+    end
+    local mailReserve = math.max(slots, mailSlots)
+    local vendorPending = false
+    for _, entry in ipairs(FC.Queue.GetRequirements()) do
+        if slots == 2 then break end
+        if entry.kind == "vendor" and currentEntry(entry) then
+            vendorPending = true
+            local carried = FC.InventoryAdapter.Count(entry.itemID)
+            if not validCount(carried) or FC.Queue.AvailableCount(entry.itemID, carried, entry.job) == 0 then
+                add(entry.itemID)
+            end
+        end
+    end
+    return math.max(slots, mailSlots, vendorPending and 1 or 0), mailReserve
+end
+
+local upfrontCraftRestock = setmetatable({}, {__mode = "k"})
+
+function Logistics.ShouldAcquireBeforeCraft(job, task)
+    if not task or task.status ~= "pending" or not job or job.status ~= "queued"
+        or not job.rootRecipeId or not job.rootItemID or job.acquisition or job.vendorAcquisitions
+        or job.characterKey ~= FC.state.characterKey or job.goal and job.goal.networkOrderID
+        or task.recipeId == job.rootRecipeId and task.outputItemID == job.rootItemID then return false end
+
+    local revision = mailPlanRevision()
+    local mail = Flux and Flux.Mail
+    local reserveSetting = mail and mail.GetSetting and mail.GetSetting("OpenAll", "KeepFreeSpace")
+    local cached = upfrontCraftRestock[job]
+    if revision and cached and cached.revision == revision and cached.reserveSetting == reserveSetting then
+        return cached.wait
+    end
+
+    local entries, available = FC.Queue.GetRequirements(job), {}
+    for _, entry in ipairs(entries) do
+        if currentEntry(entry) then
+            local itemID = entry.itemID
+            available[itemID] = (available[itemID] or 0) + entry.quantity
+        end
+    end
+    local plan = next(available) and Logistics.PlanCraftAcquisition(entries, available, {
+        surface = "review", fullIntakeOnly = true, reserveSlots = Logistics.GetCraftRestockBagReserve(),
+    })
+    local wait = plan and plan.fullIntake == true and next(plan.intakeQuantities or {}) ~= nil or false
+    if revision then
+        upfrontCraftRestock[job] = {revision = revision, reserveSetting = reserveSetting, wait = wait}
+    end
+    return wait
+end
+
+local craftWaveCache = setmetatable({}, {__mode = "k"})
+
+function Logistics.GetCraftRestockWave(job)
+    if not stagedVendorRoot(job) or not FC.Queue.CanCraftWithAcquisition(job) then return end
+    local reserve = Logistics.GetCraftRestockBagReserve()
+    local revision = mailPlanRevision()
+    local cached = craftWaveCache[job]
+    if revision and cached and cached.revision == revision and cached.reserve == reserve then return cached.plan end
+    local plan = Logistics.PlanCraftAcquisition({}, nil, {surface = "craft", job = job, reserveSlots = reserve})
+    if revision then craftWaveCache[job] = {revision = revision, reserve = reserve, plan = plan} end
+    return plan
+end
+
+local craftPackingCache = setmetatable({}, {__mode = "k"})
+
+function Logistics.CanPrepareLargerCraft(job, prep, prepCasts, final, finalCasts)
+    local revision = mailPlanRevision()
+    local cached = revision and craftPackingCache[job]
+    if cached and cached.revision == revision and cached.prep == prep and cached.prepCasts == prepCasts
+        and cached.final == final and cached.finalCasts == finalCasts then return cached.fits end
+    local fits = Logistics.FitsLargerCraftAfterPacking(job, prep, prepCasts, final, finalCasts)
+    if revision then
+        craftPackingCache[job] = {revision = revision, prep = prep, prepCasts = prepCasts,
+            final = final, finalCasts = finalCasts, fits = fits}
+    end
+    return fits
+end
+
+local function mailAttachmentOptions(attachments, incoming)
+    local byItem, available, links = {}, {}, {}
+    for _, attachment in ipairs(attachments) do
+        local id, quantity = attachment.itemID, attachment.quantity
+        if validCount(id) and validCount(quantity) and quantity > 0 and quantity <= (incoming[id] or 0) then
+            local item = byItem[id]
+            if not item then
+                item = {groups = {}, bySize = {}, totals = {0}, byQuantity = {[0] = {}}}
+                byItem[id] = item
+            end
+            links[id] = links[id] or attachment.link
+            local group = item.bySize[quantity]
+            if not group then
+                group = {}
+                item.bySize[quantity] = group
+                item.groups[#item.groups + 1] = group
+            end
+            group[#group + 1] = attachment
+        end
+    end
+    for id, item in pairs(byItem) do
+        local limit, totals, known = incoming[id], item.totals, item.byQuantity
+        for _, group in ipairs(item.groups) do
+            local size = group[1].quantity
+            local remaining, chunk = math.min(#group, math.floor(limit / size)), 1
+            -- Binary groups retain every possible stack count while visiting the
+            -- reachable totals only logarithmically many times per stack size.
+            while remaining > 0 do
+                local copies = math.min(chunk, remaining)
+                local units = copies * size
+                for index = #totals, 1, -1 do
+                    local previous = totals[index]
+                    local total = previous + units
+                    if total <= limit and not known[total] then
+                        known[total] = {group = group, copies = copies, previous = known[previous]}
+                        totals[#totals + 1] = total
+                    end
+                end
+                remaining, chunk = remaining - copies, chunk * 2
+            end
+        end
+        item.groups, item.bySize = nil, nil
+        table.sort(totals)
+        available[id] = totals[#totals]
+    end
+    return byItem, available, links
+end
+
+local function selectMailAttachments(byItem, needed, quantitiesOnly)
+    local quantities, selected = {}, not quantitiesOnly and {}
+    for id, quantity in pairs(needed) do
+        local item = byItem[id]
+        if not item then return end
+        local first, last = 1, #item.totals
+        while first < last do
+            local middle = math.floor((first + last) / 2)
+            if item.totals[middle] >= quantity then last = middle else first = middle + 1 end
+        end
+        local picked = item.totals[first]
+        if not picked or picked < quantity then return end
+        quantities[id] = picked
+        if selected then
+            local node, used = item.byQuantity[picked], {}
+            while node.group do
+                local first = (used[node.group] or 0) + 1
+                local last = first + node.copies - 1
+                for index = first, last do selected[#selected + 1] = node.group[index] end
+                used[node.group] = last
+                node = node.previous
+            end
+        end
+    end
+    return quantities, selected
+end
+
+local function largestMailBundle(byItem, itemID, maximum)
+    local item = byItem[itemID]
+    if not item then return end
+    local totals = item.totals
+    local first, last = 1, #totals
+    while first <= last do
+        local middle = math.floor((first + last) / 2)
+        if totals[middle] <= maximum then first = middle + 1
+        else last = middle - 1 end
+    end
+    return totals[last]
+end
+
+local mailAttachmentJobs = setmetatable({}, {__mode = "k"})
+local cachedAuctionMailPlan
+
+local function bindMailOutputs(selected, plans)
+    local jobs = {}
+    for _, plan in ipairs(plans) do jobs[plan.job] = plan end
+    for _, attachment in ipairs(selected) do mailAttachmentJobs[attachment] = jobs end
+    return selected
+end
+
+local function buildAuctionMailPlan(attachments, reserve)
+    local paid, scope = restockIncoming(), craftMailScope()
+    local limits = {}
+    for itemID, quantity in pairs(paid) do limits[itemID] = quantity end
+    for itemID, quantity in pairs(scope.wanted) do limits[itemID] = math.max(limits[itemID] or 0, quantity) end
+    for itemID in pairs(limits) do
+        if craftBlocksPurchase(itemID) then limits[itemID] = nil end
+    end
+    local byItem, available, links = mailAttachmentOptions(attachments, limits)
+    if not next(available) then return {} end
+
+    local function quote(entries, bounds, counts, itemLinks, fullOnly)
+        return Logistics.PlanCraftAcquisition(entries, counts, {
+            surface = "mail", reserveSlots = reserve, linksByItem = itemLinks, fullIntakeOnly = fullOnly,
+            select = function(needed) return selectMailAttachments(bounds, needed, true) end,
+            selectAtMost = function(itemID, maximum) return largestMailBundle(bounds, itemID, maximum) end,
+            materialize = function(amounts)
+                local _, selected = selectMailAttachments(bounds, amounts)
+                return selected
+            end,
+        })
+    end
+    local plan, evaluated = quote(scope.entries, byItem, available, links)
+    if not evaluated then
+        local paidItems, paidAvailable = mailAttachmentOptions(attachments, paid)
+        local _, selected = selectMailAttachments(paidItems, paidAvailable)
+        return Logistics.FittingAuctionMail(selected or {}, reserve)
+    end
+    if plan and not plan.fullIntake then return bindMailOutputs(plan.selection or {}, {plan}) end
+
+    local groups, sequence = {}, {}
+    for _, entry in ipairs(scope.entries) do
+        local job = entry.job
+        if scope.byJob[job] and (not plan or plan.job ~= job) then
+            if not groups[job] then
+                groups[job] = {}
+                sequence[#sequence + 1] = groups[job]
+            end
+            groups[job][#groups[job] + 1] = entry
+        end
+    end
+    if #sequence == 0 then return plan and bindMailOutputs(plan.selection or {}, {plan}) or {} end
+
+    local selected, claimed, plans = {}, {}, {}
+    local remainingByItem, remainingCounts, remainingLinks = byItem, available, links
+    local function include(candidate)
+        plans[#plans + 1] = candidate
+        if #plans > 1 and not Logistics.CanFitQueuedCraftIntake(plans, reserve, links) then
+            plans[#plans] = nil
+            return
+        end
+        for _, attachment in ipairs(candidate.selection or {}) do
+            claimed[attachment] = true
+            limits[attachment.itemID] = limits[attachment.itemID] - attachment.quantity
+            selected[#selected + 1] = attachment
+        end
+        remainingCounts = nil
+    end
+    if plan then include(plan) end
+    for _, entries in ipairs(sequence) do
+        if not remainingCounts then
+            local remaining = {}
+            for _, attachment in ipairs(attachments) do
+                if not claimed[attachment] then remaining[#remaining + 1] = attachment end
+            end
+            remainingByItem, remainingCounts, remainingLinks = mailAttachmentOptions(remaining, limits)
+        end
+        if not next(remainingCounts) then break end
+        local candidate = quote(entries, remainingByItem, remainingCounts, remainingLinks, true)
+        if candidate and candidate.fullIntake then include(candidate) end
+    end
+    return bindMailOutputs(selected, plans)
+end
+
+local function planAuctionMail(attachments, reserve)
+    local revision = mailCollectionRevision()
+    local cached = cachedAuctionMailPlan
+    if revision and cached and cached.revision == revision and cached.reserve == reserve
+        and #attachments == #cached.attachments then
+        local unchanged = true
+        for index, attachment in ipairs(attachments) do
+            if attachment ~= cached.attachments[index] then unchanged = false; break end
+        end
+        if unchanged then return cached.selected end
+    end
+    local selected = buildAuctionMailPlan(attachments, reserve)
+    if revision then
+        cachedAuctionMailPlan = {revision = revision, reserve = reserve, attachments = attachments, selected = selected}
+    end
+    return selected
+end
+
+local function canTakeAuctionMail(itemID, quantity, link, reserve, attachment)
+    if not validCount(quantity) or quantity < 1 or craftBlocksPurchase(itemID) then return false end
+    local limit = restockIncoming()[itemID] or 0
+    if attachment and attachment.itemID == itemID and attachment.quantity == quantity then
+        limit = math.max(limit, getWantedCraftMail()[itemID] or 0)
+    end
+    if quantity > limit then return false end
+    return Logistics.CanFitCraftAcquisitions({[itemID] = quantity}, {
+        reserveSlots = reserve,
+        linksByItem = {[itemID] = link},
+        jobs = attachment and mailAttachmentJobs[attachment] or craftMailScope().jobsByItem[itemID],
+    }) == true
 end
 
 local function matchIncoming(itemID, actorKey, mailbox, pending)
@@ -1386,8 +4063,10 @@ local function incomingByRequirement(itemID, actorKey, mailbox, pending)
     local candidates, observedPool, overallPool, detached = matchIncoming(itemID, actorKey, mailbox, pending)
     -- A cancelled job does not reserve its confirmed purchase. Return these
     -- units to the shared pool after removing the provider's copy of the receipt.
+    local releasedMail = 0
     for _, receipt in ipairs(detached) do
         observedPool, overallPool = observedPool + receipt.mailed, overallPool + receipt.incoming
+        releasedMail = releasedMail + receipt.mailed
     end
     for _, candidate in ipairs(candidates) do
         local queued = candidate.entry
@@ -1397,6 +4076,8 @@ local function incomingByRequirement(itemID, actorKey, mailbox, pending)
             local incoming = math.min(overallPool, candidate.quantity - candidate.incoming)
             local mailed = math.min(observedPool, incoming)
             candidate.incoming, candidate.mailed = candidate.incoming + incoming, candidate.mailed + mailed
+            candidate.releasedMail = math.min(releasedMail, mailed)
+            releasedMail = releasedMail - candidate.releasedMail
             overallPool, observedPool = overallPool - incoming, observedPool - mailed
         end
         result[queued.requirement] = candidate
@@ -1404,7 +4085,7 @@ local function incomingByRequirement(itemID, actorKey, mailbox, pending)
     return result, overallPool, observedPool
 end
 
-local function observeAuctionIncoming(itemID, characterKey, observations)
+observeAuctionIncoming = function(itemID, characterKey, observations)
     local observation = observations and observations[itemID]
     if observation then return observation end
     local mailbox, pending, blocker, usable, verified = auctionMailbox(itemID)
@@ -1418,7 +4099,7 @@ end
 
 -- The approved plan can contain several indivisible listings. After an outside
 -- purchase or a bag gain choose only a lot from a feasible remaining subset.
-local function nextAuctionLot(requirement, wanted)
+local function nextAuctionLot(requirement, wanted, waveLimit)
     local candidates, total = {}, 0
     local filled = requirement.auctionLotsFilled or {}
     for index, lot in ipairs(requirement.auctionLots) do
@@ -1431,8 +4112,20 @@ local function nextAuctionLot(requirement, wanted)
             end
         end
     end
-    if total == wanted then return candidates[1] and candidates[1].index end
+    if total == wanted then
+        for _, lot in ipairs(candidates) do
+            if not waveLimit or lot.quantity <= waveLimit then return lot.index end
+        end
+        return
+    end
     if total < wanted or wanted * #candidates > 200000 then return end
+    if waveLimit then
+        table.sort(candidates, function(left, right)
+            local leftFits, rightFits = left.quantity <= waveLimit, right.quantity <= waveLimit
+            if leftFits ~= rightFits then return leftFits end
+            return left.index < right.index
+        end)
+    end
     local firstLot = {[0] = 0}
     for _, lot in ipairs(candidates) do
         local unused = {}
@@ -1454,17 +4147,38 @@ end
 local function auctionIntent(entry, need)
     return {jobId = entry.job.id, id = entry.id, itemID = entry.itemID, kind = "auction", quantity = need.remaining,
         planRevision = entry.job.planRevision, actorKey = entry.job.characterKey, unit = "item",
-        minQuantity = need.minQuantity,
+        -- A minimum of one lets the auction owner apply the total budget while
+        -- assembling a commodity offer across price tiers.
+        minQuantity = need.minQuantity or 1,
         stackSize = need.stackSize, stackMaxTotalPrice = need.stackMaxTotalPrice,
-        maxUnitPrice = need.maxUnitPrice, maxTotalPrice = need.maxTotalPrice}
+        craftingOrder = need.craftingOrder or nil, allowSurplus = need.allowSurplus,
+        maxUnitPrice = need.maxUnitPrice, maxTotalPrice = need.maxTotalPrice,
+        vendorBundleSize = need.vendorBounded and not need.vendorPack and need.vendorBundleSize or nil,
+        vendorBundlePrice = need.vendorBounded and not need.vendorPack and need.vendorBundlePrice or nil}
 end
 
 function Logistics.CanReviewAuctionPrice(entry, need)
-    if not currentEntry(entry) or entry.searchOnly or entry.job.acquisition or not need or not need.mailUsable
-        or not need.toBuy or need.toBuy <= 0 or need.vendorCost then return false end
+    if entry.searchOnly or entry.job.acquisition or not need or not need.mailUsable
+        or not need.toBuy or need.toBuy <= 0 or not currentEntry(entry) then return false end
+    if need.craftingOrder then return not need.vendorPreferred end
+    if entry.procurementKey then return need.reviewable == true and not need.vendorPreferred end
+    if need.vendorCost then return false end
     local requirement, goal = entry.requirement, entry.job.goal or {}
     return requirement.kind == "auction" and requirement.estimate == true and not requirement.auctionLots
-        and not requirement.auctionNeedsReplan and not goal.demandId
+        and not requirement.auctionNeedsReplan and not goal.demandId and not goal.finishedPurchase
+end
+
+local function applyLiveAuctionReview(need)
+    local available = GetMoney and GetMoney()
+    if validCount(available) and available > 0 then
+        need.livePrice = true
+        need.maxUnitPrice, need.maxTotalPrice = available, available
+    end
+end
+
+local function useCraftAuctionPrices(need)
+    need.livePrice, need.allowSurplus = true, true
+    need.maxUnitPrice, need.maxTotalPrice = nil, nil
 end
 
 local function vendorCosts(entry, quantity)
@@ -1474,25 +4188,133 @@ local function vendorCosts(entry, quantity)
     local goalCap = entry.itemID == entry.job.rootItemID and entry.job.goal and entry.job.goal.maxUnitPrice
     local unit = comparison.bundlePrice / comparison.bundleSize
     if not validAmount(goalCap) or unit <= goalCap then
-        return math.ceil(quantity / comparison.bundleSize) * comparison.bundlePrice, unit, comparison.bundleSize, goalCap
+        local pricing = FC.Pricing
+        local cost = pricing.VendorCost(comparison, pricing.VendorOrderQuantity(comparison, quantity))
+        return cost, unit, pricing.VendorIncrement(comparison), goalCap, comparison
     end
 end
 
+local function procurementAuctionNeed(entry, quantity, observations)
+    local need = FC.Procurement.GetNeed(entry)
+    local vendorOnly
+    if not need then
+        local incoming, issued = entry.procurementIncoming or 0, entry.procurementIssued or 0
+        local shortage = entry.quantity + issued
+        if incoming <= 0 and issued <= 0 and (entry.kind ~= "vendor" or shortage <= 0) then return end
+        need = {remaining = shortage + incoming, toBuy = shortage,
+            pendingIncoming = incoming, phase = issued > 0 and "buying" or nil}
+        if entry.kind ~= "vendor" or issued > 0 or shortage <= 0 then return need end
+        vendorOnly = true
+    end
+    local req = entry.requirement
+    local offer
+    if vendorOnly then
+        -- The explicit route still has a merchant price to display, even
+        -- though it must never enable an Auction House purchase.
+        local owner = policy()
+        local observed = owner and owner.GetVendorPriceEstimate and owner.GetVendorPriceEstimate(entry.itemID)
+        local accepted = req.offer or req.quote
+        if validVendorComparison(observed, entry.itemID) then offer = observed
+        elseif validVendorComparison(accepted, entry.itemID) then offer = accepted end
+    elseif need.vendorAlternative or entry.kind == "vendor" then
+        offer = vendorComparison(entry, need.toBuy)
+        if entry.kind == "vendor" and not offer then vendorOnly = true end
+    end
+    if offer then
+        local price, size = offer.bundlePrice, offer.bundleSize
+        need.vendorBundleSize, need.vendorBundlePrice = size, price
+        need.vendorUnitPrice = price / size
+        need.vendorExactQuantity = offer.exactQuantity == true or nil
+        need.vendorCost = FC.Pricing.VendorCost(offer, FC.Pricing.VendorOrderQuantity(offer, need.toBuy))
+    end
+    if vendorOnly then
+        need.vendorPreferred, need.maxUnitPrice, need.maxTotalPrice = true, nil, nil
+        return need
+    end
+    local observation = observeAuctionIncoming(entry.itemID, FC.state.characterKey, observations)
+    need.mailKnown, need.mailUsable, need.mailBlocker = observation.verified == true, observation.usable == true, observation.blocker
+    if need.craftingOrder then
+        useCraftAuctionPrices(need)
+    elseif req.auctionLots then
+        need.stackIndex = nextAuctionLot(req, need.toBuy)
+        local lot = need.stackIndex and req.auctionLots[need.stackIndex]
+        if not lot then need.lotBlocked, need.reason = true, "lotsChanged"; return need end
+        need.stackSize, need.stackMaxTotalPrice = lot.quantity, lot.total
+    end
+    if offer and not need.craftingOrder then
+        local price, size = offer.bundlePrice, offer.bundleSize
+        local fullPack = FC.Pricing.VendorIncrement(offer) > 1
+        local totalLimit = need.vendorCost - 1
+        local unitLimit = fullPack and totalLimit or math.ceil(price / size)
+        need.vendorPack = fullPack or nil
+        if need.reviewable then
+            need.maxUnitPrice, need.maxTotalPrice = unitLimit, totalLimit
+            need.vendorBounded = true
+        elseif need.maxTotalPrice and need.maxUnitPrice and need.vendorCost <= need.maxTotalPrice
+            and need.vendorUnitPrice <= need.maxUnitPrice then
+            need.maxUnitPrice = math.min(need.maxUnitPrice, unitLimit)
+            need.maxTotalPrice = math.min(need.maxTotalPrice, totalLimit)
+            need.vendorBounded = true
+        end
+        if need.vendorBounded or entry.kind == "vendor" then
+            if need.vendorBounded and fullPack then need.minQuantity = need.toBuy end
+            need.vendorLimit = need.vendorBounded and need.maxTotalPrice == totalLimit and need.maxUnitPrice == unitLimit
+            local cheaper, market = Logistics.IsAuctionCheaperForVendor(offer, need.toBuy)
+            if cheaper then
+                need.vendorPreferred = false
+            elseif market then
+                need.vendorPreferred = market.totalCopper ~= nil
+                    or market.vendorCost and need.vendorCost <= market.vendorCost or false
+            elseif entry.kind == "vendor" or need.vendorLimit and totalLimit <= 0 then
+                need.vendorPreferred = true
+            end
+        end
+    end
+    local review = liveAuctionReview
+    if not need.craftingOrder and review and review.procurementKey == entry.procurementKey and review.actorKey == entry.job.characterKey
+        and Logistics.CanReviewAuctionPrice(entry, need) then
+        if need.vendorCost then need.livePrice = true else applyLiveAuctionReview(need) end
+        if need.livePrice then need.allowSurplus = true end
+    end
+    local auction = _G.FluxAuctionRestock
+    if not observations and need.mailUsable and auction and auction.GetLogisticsState
+        and (need.craftingOrder or (need.maxUnitPrice or 0) > 0 and (need.maxTotalPrice or 0) > 0) then
+        local desired = validCount(quantity) and math.min(quantity, need.toBuy) or need.toBuy
+        need.phase, need.reason, need.quote = auction.GetLogisticsState(auctionIntent(entry, need), desired)
+        need.ready = need.phase == "ready"
+    end
+    return need
+end
+
 function Logistics.GetAuctionNeed(entry, quantity, observations)
+    if entry.procurementKey then return procurementAuctionNeed(entry, quantity, observations) end
     if not currentEntry(entry, observations ~= nil) or not Logistics.IsAuctionShoppingEntry(entry) then return end
     local requirement = entry.requirement
     local remaining = FC.Queue.AcquisitionRemaining(entry.job, requirement)
     if remaining <= 0 then return end
+    local purchase = purchaseRemainder(entry, remaining)
     local cap = requirement.maxUnitPrice
     if validAmount(cap) and cap > 0 then cap = math.floor(cap) else cap = nil end
     local budget = requirement.maxTotalPrice
-    local auctionSpent, vendorSpent = requirement.auctionSpent or 0, requirement.vendorIssuedCopper or 0
+    local remoteSpend
+    if FC.Queue.PurchaseRemaining then
+        local _, _, spent = FC.Queue.PurchaseRemaining(entry.job, requirement, entry.id)
+        remoteSpend = spent
+    end
+    local auctionSpent, vendorSpent = (requirement.auctionSpent or 0) + (remoteSpend or 0), requirement.vendorIssuedCopper or 0
     if validAmount(budget) and validCount(auctionSpent) and validCount(vendorSpent) then
         -- Provider estimates retain fractional copper. Authorize only whole
         -- copper at or below the accepted estimate and deduct actual receipts.
         budget = math.max(0, math.floor(budget) - auctionSpent - vendorSpent)
     else budget = nil end
-    local result = {remaining = remaining, maxUnitPrice = cap, maxTotalPrice = budget, ready = false}
+    local result = {remaining = remaining, purchaseRemaining = purchase, maxUnitPrice = cap, maxTotalPrice = budget, ready = false,
+        acceptedCashRemaining = budget}
+    local goal = entry.job.goal or {}
+    local auction = _G.FluxAuctionRestock
+    result.craftingOrder = auction and auction.SupportsLogisticsCraftingOrder == true
+        and (entry.job.rootRecipeId ~= nil or entry.job.outputKind == "enchant")
+        and not goal.demandId and not goal.finishedPurchase and requirement.source ~= "manual"
+    if result.craftingOrder then useCraftAuctionPrices(result) end
     local observation = observeAuctionIncoming(entry.itemID, entry.job.characterKey, observations)
     result.mailKnown = observation.verified == true
     result.mailUsable = observation.usable == true
@@ -1501,28 +4323,43 @@ function Logistics.GetAuctionNeed(entry, quantity, observations)
     result.pendingMail = incoming and incoming.mailed or 0
     result.pendingIncoming = incoming and incoming.incoming or math.min(remaining, requirement.auctionAwaiting or 0)
     if not result.mailUsable then
-        result.vendorCost, result.vendorUnitPrice = vendorCosts(entry, remaining)
+        local cost, unit, _, _, quote = vendorCosts(entry, purchase)
+        result.vendorCost, result.vendorUnitPrice = cost, unit
+        result.vendorExactQuantity = quote and quote.exactQuantity == true or nil
+        result.auctionCheaper = quote and Logistics.IsAuctionCheaperForVendor(quote, purchase) or nil
         return result
     end
-    local wanted = math.max(0, remaining - result.pendingIncoming)
+    local wanted = math.min(purchase, math.max(0, remaining - result.pendingIncoming))
     result.toBuy = restockAllowance(entry, wanted, "auction")
     result.targetLimited = result.toBuy < wanted
-    local vendorCost, vendorUnit, bundleSize, goalCap = vendorCosts(entry, result.toBuy)
+    local batch, fullToBuy = entry.shoppingBatch, result.toBuy
+    if batch then
+        local received = math.max(0, batch.before - fullToBuy)
+        result.toBuy = math.min(result.toBuy, math.max(0, batch.quantity - received))
+        if result.toBuy == 0 then return result end
+    end
+    local vendorCost, vendorUnit, increment, goalCap, vendor = vendorCosts(entry, result.toBuy)
     result.vendorCost, result.vendorUnitPrice = vendorCost, vendorUnit
-    if vendorCost and type(requirement.auctionLots) ~= "table" then
+    result.vendorIncrement = increment
+    result.auctionCheaper = vendor and Logistics.IsAuctionCheaperForVendor(vendor, result.toBuy) or nil
+    if vendor and vendor.exactQuantity == true then
+        result.vendorExactQuantity = true
+        result.vendorBundleSize, result.vendorBundlePrice = vendor.bundleSize, vendor.bundlePrice
+    end
+    if not result.craftingOrder and vendorCost and type(requirement.auctionLots) ~= "table" then
         local cheaper = vendorCost - 1
         if requirement.kind == "vendor" and budget then cheaper = math.min(cheaper, budget) end
-        result.minQuantity = bundleSize == 1 and 1 or result.toBuy
+        result.minQuantity = increment == 1 and 1 or result.toBuy
         result.maxTotalPrice = cheaper
         -- With a whole replacement the aggregate cap is decisive,
         -- including when an auction stack has a fractional unit price.
-        result.maxUnitPrice = bundleSize == 1 and math.floor(cheaper / result.toBuy) or cheaper
+        result.maxUnitPrice = increment == 1 and math.floor(cheaper / result.toBuy) or cheaper
         if validAmount(goalCap) then result.maxUnitPrice = math.min(result.maxUnitPrice, math.floor(goalCap)) end
     end
-    if type(requirement.auctionLots) == "table" and not result.minQuantity and result.toBuy > 0 then
-        result.stackIndex = nextAuctionLot(requirement, result.toBuy)
+    if not result.craftingOrder and type(requirement.auctionLots) == "table" and not result.minQuantity and result.toBuy > 0 then
+        result.stackIndex = nextAuctionLot(requirement, fullToBuy, batch and result.toBuy)
         local lot = result.stackIndex and requirement.auctionLots[result.stackIndex]
-        if not lot then
+        if not lot or batch and lot.quantity > result.toBuy then
             result.lotBlocked = true
             result.reason = "lotsChanged"
             return result
@@ -1530,17 +4367,13 @@ function Logistics.GetAuctionNeed(entry, quantity, observations)
         result.stackSize, result.stackMaxTotalPrice = lot.quantity, lot.total
     end
     local review = liveAuctionReview
-    if review and review.job == entry.job and review.requirement == requirement
+    if not result.craftingOrder and review and review.job == entry.job and review.requirement == requirement
         and review.revision == entry.job.planRevision and Logistics.CanReviewAuctionPrice(entry, result) then
-        local available = GetMoney and GetMoney()
-        if validCount(available) and available > 0 then
-            result.livePrice = true
-            result.maxUnitPrice, result.maxTotalPrice = available, available
-        end
+        applyLiveAuctionReview(result)
     end
-    local auction = _G.FluxAuctionRestock
-    if not observations and auction and auction.GetLogisticsState and (result.maxUnitPrice or 0) > 0
-        and (result.maxTotalPrice or 0) > 0 then
+    if batch then result.allowSurplus = nil end
+    if not observations and auction and auction.GetLogisticsState
+        and (result.craftingOrder or (result.maxUnitPrice or 0) > 0 and (result.maxTotalPrice or 0) > 0) then
         local wanted = validCount(quantity) and math.min(quantity, result.toBuy) or result.toBuy
         if wanted > 0 then
             local phase, reason, quote = auction.GetLogisticsState(auctionIntent(entry, result), wanted)
@@ -1570,24 +4403,35 @@ function Logistics.GetAuctionNeeds(entries)
 end
 
 function Logistics.GetAuctionSearchQuantity(entry, need)
+    if entry.procurementKey and FC.Procurement then
+        return need and need.toBuy or entry.quantity
+    end
     local incoming = need and need.pendingIncoming or entry.requirement.auctionAwaiting or 0
-    return need and (need.toBuy or math.max(0, need.remaining - incoming)) or math.max(0, entry.quantity - incoming)
+    local quantity = need and (need.toBuy or math.max(0, need.remaining - incoming)) or math.max(0, entry.quantity - incoming)
+    return purchaseRemainder(entry, quantity)
 end
 
 -- Price observations decide which shortages belong in Shopping. An estimate
 -- can surface a row, but only the live owner quote can authorize a purchase.
 function Logistics.GetAuctionShoppingEntries(preferred, compareVendors)
     local entries = FC.Queue.GetRequirements()
+    if FC.Procurement then
+        local combined = {}
+        for _, entry in ipairs(entries) do combined[#combined + 1] = entry end
+        for _, entry in ipairs(FC.Procurement.GetEntries()) do combined[#combined + 1] = entry end
+        entries = combined
+    end
     local needs = Logistics.GetAuctionNeeds(entries)
     local candidates, items, seen = {}, {}, {}
     for _, entry in ipairs(entries) do
-        if Logistics.IsAuctionShoppingEntry(entry) or compareVendors and entry.kind == "vendor" then
+        if entry.kind == "vendor" and (entry.procurementKey or compareVendors) or Logistics.IsAuctionShoppingEntry(entry) then
             local requirement, need = entry.requirement, needs[entry]
             local action = entry.job.acquisition
             local pending = (requirement.auctionAwaiting or 0) > 0 or need and (need.pendingIncoming or 0) > 0
                 or action and action.kind == "auction" and action.index == entry.id
-            local selected = preferred and entry.job == preferred.job and entry.id == preferred.id
-            local vendorCost = not (compareVendors or selected or pending) and need and need.vendorCost
+            local selected = preferred and (entry.job == preferred.job and entry.id == preferred.id
+                or entry.procurementKey and entry.procurementKey == preferred.procurementKey)
+            local vendorCost = not (entry.procurementKey or compareVendors or selected or pending) and need and need.vendorCost
             candidates[#candidates + 1] = {entry = entry, vendorCost = vendorCost}
             if vendorCost and not seen[entry.itemID] then
                 seen[entry.itemID] = true
@@ -1635,17 +4479,19 @@ local function groupedAuction(entries, needs)
     local candidates = {}
     for _, entry in ipairs(entries) do
         local need, req = needs[entry], entry.requirement
-        if currentEntry(entry) and entry.job.rootRecipeId and not FC.Queue.IsClearing(entry.job) and not entry.searchOnly
+        if not entry.procurementKey and currentEntry(entry) and entry.job.rootRecipeId and not FC.Queue.IsClearing(entry.job) and not entry.searchOnly
             and req.kind == "auction" and not entry.job.acquisition
-            and not directRestockGoal(entry) and not req.auctionNeedsReplan
-            and need and need.mailUsable and not need.livePrice and not need.lotBlocked
+            and not directRestockGoal(entry) and need and need.mailUsable and not need.lotBlocked
             and not need.vendorCost and not need.minQuantity
-            and validCount(need.toBuy) and need.toBuy > 0 and validCount(need.maxUnitPrice)
-            and validCount(need.maxTotalPrice) then
+            and validCount(need.toBuy) and need.toBuy > 0 then
             local quantity = need.stackSize or need.toBuy
-            local total = math.min(need.maxTotalPrice, need.stackMaxTotalPrice or math.huge)
-            local cap = math.min(need.maxUnitPrice, math.floor(total / quantity))
-            if cap > 0 then
+            local cap
+            if not need.craftingOrder and not need.livePrice and not req.auctionNeedsReplan
+                and validCount(need.maxUnitPrice) and validCount(need.maxTotalPrice) then
+                local total = math.min(need.maxTotalPrice, need.stackMaxTotalPrice or math.huge)
+                cap = math.min(need.maxUnitPrice, math.floor(total / quantity))
+            end
+            if need.craftingOrder or cap and cap > 0 then
                 candidates[#candidates + 1] = {entry = entry, need = need, cap = cap, quantity = quantity}
             end
         end
@@ -1655,9 +4501,10 @@ local function groupedAuction(entries, needs)
         return a.entry.id < b.entry.id
     end)
 
-    local groups, byItem = {}, {}
+    local groups, crafting, capped = {}, {}, {}
     for _, candidate in ipairs(candidates) do
         local entry = candidate.entry
+        local byItem = candidate.need.craftingOrder and crafting or capped
         local group = byItem[entry.itemID]
         if not group then
             group = {shares = {}, jobs = {}}
@@ -1674,23 +4521,31 @@ local function groupedAuction(entries, needs)
         local shares = group.shares
         if #shares > 1 then
             local leader = shares[1].entry
-            local quantity, remaining, incoming, limit, revisions = 0, 0, 0, math.huge, {}
+            local quantity, remaining, incoming, averageLimit, unitLimit = 0, 0, 0, math.huge, math.huge
+            local revisions = {}
             local wholeStack, verified = nil, true
+            local craftingOrder = shares[1].need.craftingOrder
             for _, share in ipairs(shares) do
                 local entry, need = share.entry, share.need
                 quantity, remaining = quantity + share.quantity, remaining + need.toBuy
                 incoming = incoming + need.pendingIncoming
-                limit = math.min(limit, share.cap)
+                if not craftingOrder then
+                    averageLimit = math.min(averageLimit, share.cap)
+                    unitLimit = math.min(unitLimit, need.maxUnitPrice)
+                end
                 verified = verified and need.mailKnown
                 if need.stackSize then wholeStack = true end
                 revisions[#revisions + 1] = ("%d/%d/%q/%d/%d/%d/%d/%d/%d"):format(entry.job.id, entry.id,
-                    tostring(entry.job.planRevision), need.toBuy, need.maxUnitPrice, need.maxTotalPrice,
+                    tostring(entry.job.planRevision), need.toBuy, need.maxUnitPrice or 0, need.maxTotalPrice or 0,
                     need.stackIndex or 0, need.stackSize or 0, need.stackMaxTotalPrice or 0)
             end
-            if not validCount(quantity * limit) then return end
+            local budget = quantity * averageLimit
+            if not craftingOrder and not validCount(budget) then return end
             local need = {entry = leader, remaining = remaining, toBuy = quantity, pendingIncoming = incoming,
-                mailKnown = verified, mailUsable = true, maxUnitPrice = limit, maxTotalPrice = quantity * limit, ready = false,
-                groupRevision = table.concat(revisions, "|")}
+                mailKnown = verified, mailUsable = true, maxUnitPrice = wholeStack and averageLimit or unitLimit,
+                maxTotalPrice = budget, ready = false,
+                craftingOrder = craftingOrder, groupRevision = table.concat(revisions, "|")}
+            if craftingOrder then useCraftAuctionPrices(need) end
             if wholeStack then
                 -- Each split must still fund one compatible accepted whole
                 -- lot. A smaller combined listing would break that approval.
@@ -1754,6 +4609,10 @@ end
 
 creditCarriedRequirements = function(itemID)
     local entries, counts, creditedReceipts = {}, {}, {}
+    local orders = FC.NetworkOrders
+    local function isProcurementCollecting(id)
+        return orders and orders.IsCollectingProcurement and orders.IsCollectingProcurement(id)
+    end
     local function observe(entry)
         local id, requirement = entry.itemID, entry.requirement
         if counts[id] == nil then counts[id] = FC.InventoryAdapter.Count(id) or false end
@@ -1761,13 +4620,16 @@ creditCarriedRequirements = function(itemID)
         if count and (not requirement.baseline or count < requirement.baseline) then requirement.baseline = count end
     end
     for _, entry in ipairs(FC.Queue.GetRequirements()) do
-        if not itemID or entry.itemID == itemID then
+        if (not itemID or entry.itemID == itemID)
+            and not isProcurementCollecting(entry.itemID) then
             observe(entry)
             entries[#entries + 1] = entry
         end
     end
     local detached = detachedAuctionReceipts(itemID, FC.state.characterKey)
-    for _, entry in ipairs(detached) do observe(entry) end
+    for _, entry in ipairs(detached) do
+        if not isProcurementCollecting(entry.itemID) then observe(entry) end
+    end
     local function credit(entry, limit)
         local count, requirement = counts[entry.itemID], entry.requirement
         if count and requirement.baseline and count > requirement.baseline then
@@ -1838,10 +4700,120 @@ local function creditAuctionReceipt(entry, action, quantity, totalCopper)
     action.status, job.lastAcquisition, job.acquisition = "confirmed", action, nil
 end
 
+local function buyForCrafter(entry, quantity, prepareOnly, explicit, reviewPrice, shownOffer)
+    local procurement = FC.Procurement
+    if Logistics.IsPurchaseBlocked() then return false, FC.L.workflowBusy end
+    local auction = _G.FluxAuctionRestock
+    local native = auction and (prepareOnly and auction.PrepareLogistics or not prepareOnly and auction.ExecuteLogistics)
+    if not native then return false, FC.L.acquireManually end
+    if not validCount(quantity) or quantity <= 0 then return false, FC.L.quantityError end
+    local need = Logistics.GetAuctionNeed(entry)
+    if not need then return false, FC.L.alreadyCovered end
+    if not need.mailUsable then return false, need.mailBlocker or FC.L.auctionMailboxUnknown end
+    if reviewPrice and not need.craftingOrder then
+        if not prepareOnly or not explicit or not Logistics.CanReviewAuctionPrice(entry, need) then
+            return false, FC.L.offerChanged
+        end
+        liveAuctionReview = {procurementKey = entry.procurementKey, actorKey = entry.job.characterKey}
+        need = Logistics.GetAuctionNeed(entry)
+        if not need or not need.livePrice then return false, "money" end
+    end
+    if need.lotBlocked then return false, "lotsChanged" end
+    if not need.craftingOrder and ((need.maxUnitPrice or 0) <= 0 or (need.maxTotalPrice or 0) <= 0) then
+        return false, FC.L.auctionCapUnknown
+    end
+    quantity = math.min(quantity, need.toBuy)
+    if need.stackSize and quantity < need.stackSize then return false, FC.L.quantityError end
+    local function approval(quote)
+        if quote and validCount(quote.quantity) and quote.quantity > 0
+            and validCount(quote.totalCopper) and quote.totalCopper > 0 then
+            local surplus = need.allowSurplus and quote.allowSurplus == true
+            if quote.quantity > need.toBuy and not surplus then return end
+            return {quantity = quote.quantity, totalCopper = quote.totalCopper,
+                procurementKey = entry.procurementKey, actorKey = entry.job.characterKey, allowSurplus = surplus}
+        end
+    end
+    local requiresApproval = need.livePrice or need.reviewable and need.vendorCost ~= nil
+    local approvedOffer = requiresApproval and need.ready and approval(need.quote)
+    if requiresApproval and not prepareOnly and (not approvedOffer or not shownOffer
+        or shownOffer.quantity ~= approvedOffer.quantity or shownOffer.totalCopper ~= approvedOffer.totalCopper) then
+        return false, "changed"
+    end
+    local request = auctionIntent(entry, need)
+    local paid, attempt
+    local function sameReference(receipt)
+        return receipt and receipt.jobId == request.jobId and receipt.id == request.id
+            and receipt.itemID == request.itemID and receipt.planRevision == request.planRevision
+    end
+    local function authorize(receipt, units, copper)
+        if craftBlocksPurchase() or not sameReference(receipt) or not validCount(units)
+            or units <= 0 then return false end
+        local surplus = request.allowSurplus and (prepareOnly or approvedOffer and approvedOffer.allowSurplus
+            and approvedOffer.quantity == units)
+        if units > quantity and not surplus then return false end
+        local current = Logistics.GetAuctionNeed(entry, nil, {})
+        if not current or not current.mailUsable or current.lotBlocked
+            or units > current.toBuy and (not surplus or current.toBuy ~= need.toBuy)
+            or current.maxUnitPrice ~= request.maxUnitPrice or current.maxTotalPrice ~= request.maxTotalPrice
+            or current.stackIndex ~= need.stackIndex or current.livePrice ~= need.livePrice
+            or current.craftingOrder ~= need.craftingOrder
+            or current.allowSurplus ~= need.allowSurplus
+            or current.vendorBounded ~= need.vendorBounded
+            or current.vendorPack ~= need.vendorPack
+            or current.vendorBundlePrice ~= need.vendorBundlePrice or current.vendorBundleSize ~= need.vendorBundleSize
+            or current.vendorExactQuantity ~= need.vendorExactQuantity then return false end
+        if copper == nil then return true end
+        local money, before = GetMoney and GetMoney(), procurement.CountCarried(entry.itemID)
+        local displayed = approvedOffer or shownOffer
+        if not validCount(copper) or not validCount(money) or copper > money or not validCount(before)
+            or not current.craftingOrder and (copper > current.maxTotalPrice or copper > units * current.maxUnitPrice)
+            or current.stackSize and (units ~= current.stackSize or copper > current.stackMaxTotalPrice)
+            or current.vendorBounded and not current.vendorPack and copper * current.vendorBundleSize >= units * current.vendorBundlePrice
+            or not current.craftingOrder and units > current.toBuy and current.vendorCost and copper >= current.vendorCost
+            or displayed and (units ~= displayed.quantity or copper > displayed.totalCopper
+                or current.craftingOrder and copper ~= displayed.totalCopper) then return false end
+        paid = {quantity = units, copper = copper, before = before}
+        return true
+    end
+    local function observe(event, receipt)
+        if not sameReference(receipt) then return end
+        if event == "state" then
+            if prepareOnly and receipt.phase == "ready" and (requiresApproval or need.vendorCost) then
+                local latest = Logistics.GetAuctionNeed(entry)
+                local quote = latest and latest.ready and approval(latest.quote)
+                if requiresApproval then approvedOffer = quote end
+                if need.vendorCost and quote and quote.quantity == need.toBuy then
+                    procurementAuctionSamples = procurementAuctionSamples or {}
+                    procurementAuctionSamples[entry.itemID] = {at = marketTime(),
+                        quantity = quote.quantity, totalCopper = quote.totalCopper}
+                end
+            elseif need.vendorLimit and quantity == need.toBuy and receipt.reason == "noOffer" then
+                procurementAuctionSamples = procurementAuctionSamples or {}
+                procurementAuctionSamples[entry.itemID] = {at = marketTime(), quantity = quantity, vendorCost = need.vendorCost}
+            end
+            FC:Emit("ACQUISITION_CHANGED", "auctionState", entry, nil, FC.L.auctionFeedback[receipt.reason or receipt.phase])
+        elseif event == "submitted" and paid and validCount(receipt.attemptID) and receipt.attemptID > 0
+            and receipt.quantity == paid.quantity and receipt.totalCopper == paid.copper then
+            attempt = procurement.Begin(entry, "auction", paid.quantity, paid.copper, paid.before, need.stackIndex, approvedOffer)
+            if attempt then attempt.attemptID = receipt.attemptID end
+        elseif attempt and receipt.attemptID == attempt.attemptID then
+            if event == "confirmed" and procurement.Confirm(entry, attempt, receipt) then
+                Logistics.InvalidateAuctionDepth(entry.itemID)
+                FC:Emit("ACQUISITION_CHANGED", "auctionPurchased", entry, attempt.quantity, FC.L.auctionPurchased)
+            elseif event == "failed" then
+                procurement.Fail(entry, attempt)
+            end
+        end
+    end
+    if prepareOnly then return native(request, quantity, authorize, observe, explicit == true) end
+    return native(request, quantity, authorize, observe)
+end
+
 local function auctionAction(entry, quantity, prepareOnly, explicit, reviewPrice, shownOffer)
+    if entry.procurementKey then return buyForCrafter(entry, quantity, prepareOnly, explicit, reviewPrice, shownOffer) end
     if not currentEntry(entry) or not Logistics.IsAuctionShoppingEntry(entry) then return false, FC.L.alreadyCovered end
     if entry.job.acquisition then return false, FC.L.acquisitionPending end
-    if Logistics.IsWorkflowBusy() or FC.Execution.IsBusy and FC.Execution.IsBusy() then
+    if Logistics.IsPurchaseBlocked() then
         return false, FC.L.workflowBusy
     end
     local auction = _G.FluxAuctionRestock
@@ -1851,7 +4823,7 @@ local function auctionAction(entry, quantity, prepareOnly, explicit, reviewPrice
     local need = Logistics.GetAuctionNeed(entry)
     if not need then return false, FC.L.alreadyCovered end
     if not need.mailUsable then return false, need.mailBlocker or FC.L.auctionMailboxUnknown end
-    if reviewPrice then
+    if reviewPrice and not need.craftingOrder then
         if not explicit or not Logistics.CanReviewAuctionPrice(entry, need) then return false, FC.L.offerChanged end
         local money = GetMoney and GetMoney()
         if not validCount(money) or money <= 0 then return false, "money" end
@@ -1859,9 +4831,9 @@ local function auctionAction(entry, quantity, prepareOnly, explicit, reviewPrice
         need = Logistics.GetAuctionNeed(entry)
     end
     if need.lotBlocked then return false, "lotsChanged" end
-    if (entry.requirement.kind ~= "auction" and entry.requirement.kind ~= "vendor") or not need.maxUnitPrice or need.maxUnitPrice <= 0
-        or not need.maxTotalPrice or need.maxTotalPrice <= 0
-        or entry.requirement.auctionNeedsReplan then return false, FC.L.auctionCapUnknown or FC.L.offerChanged end
+    if entry.requirement.kind ~= "auction" and entry.requirement.kind ~= "vendor" then return false, FC.L.offerChanged end
+    if not need.craftingOrder and ((need.maxUnitPrice or 0) <= 0 or (need.maxTotalPrice or 0) <= 0
+        or entry.requirement.auctionNeedsReplan) then return false, FC.L.auctionCapUnknown or FC.L.offerChanged end
     if not validCount(quantity) or quantity <= 0 then return false, FC.L.quantityError end
     quantity = math.min(quantity, need.toBuy)
     if quantity <= 0 then return false, FC.L.alreadyCovered end
@@ -1872,8 +4844,9 @@ local function auctionAction(entry, quantity, prepareOnly, explicit, reviewPrice
     elseif need.livePrice then
         local latest = need.quote
         if not latest or not shownOffer or shownOffer.quantity ~= latest.quantity
-            or shownOffer.totalCopper ~= latest.totalCopper then return false, "changed" end
-        approvedOffer = {quantity = latest.quantity, totalCopper = latest.totalCopper}
+            or shownOffer.totalCopper ~= latest.totalCopper
+            or latest.quantity > quantity and (not need.allowSurplus or latest.allowSurplus ~= true) then return false, "changed" end
+        approvedOffer = {quantity = latest.quantity, totalCopper = latest.totalCopper, allowSurplus = latest.allowSurplus}
     end
     local job = entry.job
     local request = auctionIntent(entry, need)
@@ -1886,22 +4859,30 @@ local function auctionAction(entry, quantity, prepareOnly, explicit, reviewPrice
     end
     local function authorize(live, units, totalCopper)
         if not (currentEntry(entry) and sameReference(live) and not job.acquisition and not acquiring()
-            and not (FC.Execution.IsBusy and FC.Execution.IsBusy())
+            and not craftBlocksPurchase()
             and job.planRevision == request.planRevision
             and FC.InventoryAdapter.GetStatus().source == action.source
-            and validCount(units) and units > 0 and units <= quantity) then return false end
+            and validCount(units) and units > 0) then return false end
+        local surplus = request.allowSurplus and (prepareOnly or approvedOffer and approvedOffer.allowSurplus
+            and approvedOffer.quantity == units)
+        if units > quantity and not surplus then return false end
+        if entry.shoppingBatch and not Logistics.IsAuctionBatchCurrent(entry, units) then return false end
         local current = Logistics.GetAuctionNeed(entry)
-        if not current or not current.mailUsable or current.lotBlocked or units > current.toBuy
+        if not current or not current.mailUsable or current.lotBlocked
+            or units > current.toBuy and (not surplus or current.toBuy ~= need.toBuy)
+            or current.craftingOrder ~= need.craftingOrder
             or current.maxUnitPrice ~= request.maxUnitPrice or current.maxTotalPrice ~= request.maxTotalPrice
-            or current.minQuantity ~= request.minQuantity or units < (current.minQuantity or 1)
+            or (current.minQuantity or 1) ~= request.minQuantity or units < request.minQuantity
             or current.stackIndex ~= action.stackIndex or current.stackSize ~= request.stackSize
             or current.stackMaxTotalPrice ~= request.stackMaxTotalPrice then return false end
         if totalCopper == nil then return true end
         if current.stackSize and (units ~= current.stackSize or totalCopper > current.stackMaxTotalPrice) then return false end
-        if approvedOffer and (units ~= approvedOffer.quantity or totalCopper > approvedOffer.totalCopper) then return false end
+        if approvedOffer and (units ~= approvedOffer.quantity or totalCopper > approvedOffer.totalCopper
+            or current.craftingOrder and totalCopper ~= approvedOffer.totalCopper) then return false end
         local money = GetMoney and GetMoney()
-        if not validCount(totalCopper) or totalCopper > current.maxTotalPrice
-            or totalCopper > units * current.maxUnitPrice or not validCount(money) or totalCopper > money then return false end
+        if not validCount(totalCopper) or not validCount(money) or totalCopper > money
+            or not current.craftingOrder and (totalCopper > current.maxTotalPrice
+                or totalCopper > units * current.maxUnitPrice) then return false end
         local mailbox, pending, _, usable = auctionMailbox(entry.itemID)
         if not usable then return false end
         -- A later purchase's baseline must exclude matching stock from earlier
@@ -1972,7 +4953,8 @@ local function splitGroupedPurchase(shares, quantity, totalCopper, mailbox, pend
         -- share receives any rounding remainder, so no copper is created or lost.
         local cumulative = units == quantity and totalCopper or math.floor(totalCopper * units / quantity)
         local copper = cumulative - paid
-        if not validCount(copper) or copper > take * need.maxUnitPrice or copper > need.maxTotalPrice
+        if not validCount(copper)
+            or not need.craftingOrder and (copper > take * need.maxUnitPrice or copper > need.maxTotalPrice)
             or need.stackSize and (take ~= need.stackSize or copper > need.stackMaxTotalPrice) then return end
         paid = cumulative
         actions[#actions + 1] = {entry = entry, action = {kind = "auction", index = entry.id,
@@ -1984,7 +4966,7 @@ local function splitGroupedPurchase(shares, quantity, totalCopper, mailbox, pend
 end
 
 local function runGroupedAuction(entries, prepareOnly, explicit, shownOffer)
-    if Logistics.IsWorkflowBusy() or FC.Execution.IsBusy and FC.Execution.IsBusy() then return false, FC.L.workflowBusy end
+    if Logistics.IsPurchaseBlocked() then return false, FC.L.workflowBusy end
     local auction = _G.FluxAuctionRestock
     local run = auction and (prepareOnly and auction.PrepareLogistics or not prepareOnly and auction.ExecuteLogistics)
     if not run then return false, FC.L.acquireManually end
@@ -2008,24 +4990,27 @@ local function runGroupedAuction(entries, prepareOnly, explicit, shownOffer)
     end
     local function authorize(other, quantity, totalCopper)
         local currentStatus = FC.InventoryAdapter.GetStatus()
-        if not sameReference(other) or acquiring() or FC.Execution.IsBusy and FC.Execution.IsBusy()
+        local surplus = need.allowSurplus and (prepareOnly or need.quote and need.quote.allowSurplus == true
+            and need.quote.quantity == quantity)
+        if not sameReference(other) or acquiring() or craftBlocksPurchase()
             or not currentStatus.reliable or currentStatus.source ~= status.source
             or currentStatus.sourceGeneration ~= status.sourceGeneration
-            or not validCount(quantity) or quantity <= 0 or quantity > need.toBuy
+            or not validCount(quantity) or quantity <= 0 or quantity > need.toBuy and not surplus
             or need.stackSize and quantity ~= need.stackSize then return false end
         local current = groupedAuction(entries)
         if not current or current.groupRevision ~= need.groupRevision then return false end
         if totalCopper == nil then return true end
         local money = GetMoney and GetMoney()
-        if not validCount(totalCopper) or totalCopper <= 0 or totalCopper > need.maxTotalPrice
-            or totalCopper > quantity * need.maxUnitPrice or not validCount(money) or totalCopper > money
-            or shownOffer and (quantity ~= shownOffer.quantity or totalCopper > shownOffer.totalCopper) then
+        if not validCount(totalCopper) or totalCopper <= 0 or not validCount(money) or totalCopper > money
+            or not need.craftingOrder and (totalCopper > need.maxTotalPrice or totalCopper > quantity * need.maxUnitPrice)
+            or shownOffer and (quantity ~= shownOffer.quantity or totalCopper > shownOffer.totalCopper
+                or need.craftingOrder and totalCopper ~= shownOffer.totalCopper) then
             return false
         end
         local mailbox, pending, _, usable = auctionMailbox(request.itemID)
         if not usable then return false end
         local _, externalMail, externalPending = matchIncoming(request.itemID, request.actorKey, mailbox, pending)
-        local actions = splitGroupedPurchase(shares, quantity, totalCopper, externalMail, externalPending, status.source)
+        local actions = splitGroupedPurchase(shares, math.min(quantity, need.toBuy), totalCopper, externalMail, externalPending, status.source)
         if not actions then return false end
         approved = {quantity = quantity, totalCopper = totalCopper, actions = actions}
         return true
@@ -2138,7 +5123,7 @@ local function coverageWithOwner(demand, ownerQuantity, ownerItemID)
     return rows
 end
 
-local refreshAuctionRestock
+local refreshAuctionRestock, refreshAuctionCraftProgress
 
 local function merchantOpen()
     local inventory = Flux and Flux.Inventory
@@ -2146,12 +5131,34 @@ local function merchantOpen()
     return MerchantFrame and MerchantFrame.IsShown and MerchantFrame:IsShown() == true or false
 end
 
-local vendorScheduled, merchantVisitOpen, vendorPass
+local vendorScheduled, merchantVisitOpen, vendorPass, vendorBags
 local declinedVendor = {}
 local reportedVendor = {}
-local scheduleVendor, runVendorPass, startVendorPass
+local scheduleVendor, runVendorPass, startVendorPass, stageVendorEntries
 local VENDOR_RETRIES = 20
 local VENDOR_FRAME_RETRIES = 3
+
+local function sameVendorInventory(left, right)
+    return left and right and left.source == right.source and left.sourceGeneration == right.sourceGeneration
+end
+
+local function observeVendorBags()
+    local status = FC.InventoryAdapter.GetStatus()
+    if not status.reliable or not validCount(status.bagGeneration) or status.bagGeneration == 0 then return end
+    if not sameVendorInventory(vendorBags, status) or status.bagGeneration ~= vendorBags.bagGeneration then
+        vendorBags = {source = status.source, sourceGeneration = status.sourceGeneration,
+            bagGeneration = status.bagGeneration}
+    end
+end
+
+local function vendorDeclined(marker)
+    return marker == true or marker and (marker == vendorBags or not sameVendorInventory(marker, vendorBags))
+end
+
+local function rememberVendorDecline(declines, requirement, retryOnBagChange)
+    -- Only a confirmed no-dispatch refusal can become eligible again.
+    declines[requirement] = retryOnBagChange and not declines[requirement] and vendorBags or true
+end
 
 local function retryVendor(retries, workflowBusy)
     if retries <= 0 then return end
@@ -2161,8 +5168,8 @@ local function retryVendor(retries, workflowBusy)
 end
 
 local function vendorWorkflowBlocked(retries, allowPendingVendor)
-    if FC.Execution.IsBusy and FC.Execution.IsBusy()
-        or InCombatLockdown and InCombatLockdown() or GetCursorInfo and GetCursorInfo() then
+    if craftBlocksPurchase() then return true end
+    if InCombatLockdown and InCombatLockdown() or GetCursorInfo and GetCursorInfo() then
         retryVendor(retries, false)
         return true
     end
@@ -2174,7 +5181,8 @@ end
 
 local function hasAutomaticVendorNeed()
     for _, entry in ipairs(FC.Queue.GetRequirements()) do
-        if currentEntry(entry) and canIssueVendor(entry, true) and not declinedVendor[entry.requirement]
+        if not craftBlocksPurchase(entry.itemID)
+            and currentEntry(entry) and canIssueVendor(entry, true) and not vendorDeclined(declinedVendor[entry.requirement])
             and (entry.kind == "vendor" or canUseVendorForAuction(entry))
             and acceptedVendor(entry.job, entry.requirement) then return true end
     end
@@ -2183,6 +5191,7 @@ end
 
 local function runVendorPurchases(retries)
     if not merchantOpen() or Logistics.GetSettings().autoBuyVendor == false then return end
+    Logistics.RefreshVendorStock()
     local blockedItems, blockedDemands = vendorReceiptBlocks()
     if not blockedItems then return end
     local queued, alternatives = {}, {}
@@ -2191,7 +5200,8 @@ local function runVendorPurchases(retries)
         local demandID = job.goal and job.goal.demandId
         -- Unresolved receipts can affect other jobs covering the same stock.
         if not job.acquisition and not blockedItems[entry.itemID] and not blockedDemands[demandID]
-            and currentEntry(entry) and acceptedVendor(job, entry.requirement) and not declinedVendor[entry.requirement] then
+            and not craftBlocksPurchase(entry.itemID) and currentEntry(entry)
+            and acceptedVendor(job, entry.requirement) and not vendorDeclined(declinedVendor[entry.requirement]) then
             if entry.kind == "vendor" then
                 queued[#queued + 1] = entry
             elseif canUseVendorForAuction(entry) then
@@ -2203,9 +5213,9 @@ local function runVendorPurchases(retries)
     if #queued == 0 then return end
     if vendorWorkflowBlocked(retries) then return end
     for _, entry in ipairs(queued) do
-        local ok, message, attempted = Logistics.Acquire(entry, true, queued)
+        local ok, message, attempted, ownerBusy = Logistics.Acquire(entry, true, queued)
         if ok or entry.job.acquisition then return end
-        if attempted then declinedVendor[entry.requirement] = true end
+        if attempted then rememberVendorDecline(declinedVendor, entry.requirement, ownerBusy) end
         if (attempted or message == FC.L.offerChanged) and not reportedVendor[entry.requirement] then
             reportedVendor[entry.requirement] = true
             FC:Emit("ACQUISITION_CHANGED", "blocked", entry, 0, message)
@@ -2227,6 +5237,7 @@ scheduleVendor = function(delay, retries, prepareIndex)
         vendorScheduled = nil
         if not merchantOpen() then return end
         merchantVisitOpen = true
+        observeVendorBags()
         local remaining = retries or VENDOR_RETRIES
         local automaticNeed = (scheduled.prepareIndex or not vendorPass) and hasAutomaticVendorNeed()
         if scheduled.prepareIndex and automaticNeed then
@@ -2249,7 +5260,7 @@ end
 local function closeVendorVisit()
     merchantVisitOpen, vendorScheduled, vendorPass = false, nil, nil
     declinedVendor, reportedVendor = {}, {}
-    for _, job in ipairs(FC.Queue.GetJobs()) do
+    for _, job in ipairs(FC.Queue.GetAcquisitionJobs()) do
         for _, action in ipairs(FC.Queue.Acquisitions(job)) do
             if action.status == "issued" and action.kind == "vendor" then
                 inspectAcquisition(job, action)
@@ -2332,7 +5343,8 @@ local function bankRequirements()
     end
 
     local function add(entry, taken)
-        if not currentEntry(entry) or entry.job.acquisition or blocked[entry.itemID] then return end
+        if entry.job.status ~= "queued" or not currentEntry(entry) or entry.job.acquisition
+            or blocked[entry.itemID] then return end
         local itemID, job, requirement = entry.itemID, entry.job, entry.requirement
         local needed = FC.Queue.AcquisitionRemaining(job, requirement)
         needed = restockAllowance(entry, needed, "bank")
@@ -2384,7 +5396,9 @@ local function moveBankGroup(row)
         return false, observation.reason or FC.L.loading
     end
     for _, member in ipairs(row.members) do
-        if not currentEntry(member.entry) or member.job.acquisition then return false, FC.L.offerChanged end
+        if not currentEntry(member.entry) or member.job.acquisition then
+            return false, FC.L.offerChanged
+        end
     end
     local offset = 0
     for _, member in ipairs(row.members) do
@@ -2446,7 +5460,7 @@ local function moveBankGroup(row)
     return true, FC.L.acquisitionPending
 end
 
-local function vendorAlternativeRow(entry, owner, blockedItems, blockedDemands, allowPendingVendor)
+local function vendorAlternativeRow(entry, owner, blockedItems, blockedDemands, allowPendingVendor, staged, offerCache)
     local job, requirement = entry.job, entry.requirement
     local action = FC.Queue.GetAcquisition(job, entry.id)
     if action and action.kind == "vendor" and action.substitutedAuction then
@@ -2459,9 +5473,18 @@ local function vendorAlternativeRow(entry, owner, blockedItems, blockedDemands, 
         or blockedDemands[job.goal and job.goal.demandId] or not canUseVendorForAuction(entry) then return end
     local need = vendorAlternative(entry)
     if not need then return end
-    for _, offer in ipairs(owner.GetAcquisitions(entry.itemID, job.characterKey) or {}) do
-        if matchesVendorAlternative(offer, entry, need) then
-            local quantity = vendorOrderQuantity(offer, substitutedVendorQuantity(requirement, offer, need), need.maxTotalPrice)
+    local itemID = entry.itemID
+    local offers = offerCache[itemID]
+    if not offers then
+        offers = owner.GetAcquisitions(itemID, job.characterKey) or {}
+        offerCache[itemID] = offers
+    end
+    for _, offer in ipairs(offers) do
+        if matchesVendorAlternative(offer, entry, need) and not Logistics.IsAuctionCheaperForVendor(offer, need.toBuy) then
+            -- Stage the accepted offers together. Quoting each alternative
+            -- separately would simulate the same bag inventory again.
+            local quantity = vendorOrderQuantity(offer, substitutedVendorQuantity(requirement, offer, need),
+                need.maxTotalPrice, staged and stagedVendorRoot(job) ~= nil)
             if quantity and quantity > 0 then
                 return {kind = "vendor", job = job, itemID = entry.itemID, id = entry.id,
                     quantity = quantity, entry = entry, offer = offer}
@@ -2470,9 +5493,10 @@ local function vendorAlternativeRow(entry, owner, blockedItems, blockedDemands, 
     end
 end
 
-local function vendorRequirements(allowPendingVendor)
-    local rows = {}
+local function vendorRequirements(allowPendingVendor, staged)
+    local rows, offerCache = {}, {}
     local owner = merchantOpen() and policy()
+    if owner then Logistics.RefreshVendorStock() end
     local blockedItems, blockedDemands
     if owner and owner.GetAcquisitions and owner.ExecuteAcquisition then
         blockedItems, blockedDemands = vendorReceiptBlocks(allowPendingVendor)
@@ -2489,19 +5513,21 @@ local function vendorRequirements(allowPendingVendor)
                 entry.quantity = math.min(entry.quantity, action.quantity - (action.credited or 0))
             end
             local need = not action and Logistics.GetAuctionNeed(entry, nil, {})
-            if not action and ((requirement.auctionAwaiting or 0) > 0 or need and (need.pendingIncoming or 0) > 0) then
+            if not action and ((requirement.auctionAwaiting or 0) > 0
+                or need and ((need.pendingIncoming or 0) > 0 or need.auctionCheaper and not owner)) then
                 entry.quantity = 0
             end
             if not job.acquisition and directRestockGoal(entry) then
                 local quoted = requirement.offer or requirement.quote or requirement
-                local bundle = type(quoted.bundleSize) == "number" and quoted.bundleSize >= 1 and quoted.bundleSize or 1
+                local bundle = FC.Queue.VendorIncrement(job, quoted)
                 local needed = FC.Queue.AcquisitionRemaining(job, requirement)
                 entry.quantity = math.min(entry.quantity,
                     restockOrderSize(entry, needed, "vendor", bundle))
             end
             if entry.quantity > 0 then rows[#rows + 1] = entry end
         elseif entry.kind == "auction" and owner and currentEntry(entry) then
-            local alternative = vendorAlternativeRow(entry, owner, blockedItems, blockedDemands, allowPendingVendor)
+            local alternative = vendorAlternativeRow(entry, owner, blockedItems, blockedDemands, allowPendingVendor,
+                staged, offerCache)
             if alternative then alternatives[#alternatives + 1] = alternative end
         end
     end
@@ -2511,13 +5537,13 @@ end
 
 local function vendorPassEntries(pass)
     local rows = {}
-    for _, row in ipairs(vendorRequirements(true)) do
+    for _, row in ipairs(vendorRequirements(true, true)) do
         local entry = row.entry or row
         local permission = pass.requirements and pass.requirements[entry.requirement]
         if currentEntry(entry) and not entry.requirement.autoBuyBlocked
             and (not pass.requirements or permission and permission.job == entry.job
                 and permission.revision == entry.job.planRevision)
-            and not pass.declined[entry.requirement]
+            and not vendorDeclined(pass.declined[entry.requirement])
             and (not pass.automatic or acceptedVendor(entry.job, entry.requirement)) then
             rows[#rows + 1] = row
         end
@@ -2537,21 +5563,34 @@ function runVendorPass(pass, retries)
     if vendorWorkflowBlocked(retries, true) then return true, FC.L.workflowBusy end
     pass.running = true
     local rows = vendorPassEntries(pass)
-    local started, reason
+    if not pass.phaseChecked then
+        local planned, evaluated = stageVendorEntries(rows, owner, pass.automatic, true)
+        if evaluated then pass.stage = planned end
+        pass.phaseChecked = true
+    end
+    local started, reason, deferredByCraft
     for _, row in ipairs(rows) do
         local entry = row.entry or row
         local items, demands = vendorReceiptBlocks(true)
         if not items or vendorPass ~= pass then break end
-        if canIssueVendor(entry, true) and not row.pending and not items[entry.itemID]
+        local staged = vendorStageForJob(pass.stage, entry.job)
+        local approved = not pass.stage or staged and (staged.remaining[entry.itemID] or 0) > 0
+        if approved and canIssueVendor(entry, true) and not row.pending and not items[entry.itemID]
             and not demands[entry.job.goal and entry.job.goal.demandId] then
-            local ok, feedback, attempted = Logistics.Acquire(entry, pass.automatic, rows, pass, row.entry and row)
-            if ok then started = true
-            elseif feedback then reason = feedback end
-            if attempted and not ok then pass.declined[entry.requirement] = true end
-            if pass.automatic and not ok and (attempted or feedback == FC.L.offerChanged)
-                and not reportedVendor[entry.requirement] then
-                reportedVendor[entry.requirement] = true
-                FC:Emit("ACQUISITION_CHANGED", "blocked", entry, 0, feedback)
+            if craftBlocksPurchase(entry.itemID) then
+                deferredByCraft = true
+            else
+                local ok, feedback, attempted, ownerBusy = Logistics.Acquire(entry, pass.automatic, rows, pass, row.entry and row)
+                if ok then started = true
+                elseif feedback then reason = feedback end
+                if attempted and not ok then
+                    rememberVendorDecline(pass.declined, entry.requirement, pass.automatic and ownerBusy)
+                end
+                if pass.automatic and not ok and (attempted or feedback == FC.L.offerChanged)
+                    and not reportedVendor[entry.requirement] then
+                    reportedVendor[entry.requirement] = true
+                    FC:Emit("ACQUISITION_CHANGED", "blocked", entry, 0, feedback)
+                end
             end
         end
     end
@@ -2559,17 +5598,30 @@ function runVendorPass(pass, retries)
     local _, _, waiting = vendorReceiptBlocks(true)
     if started or waiting then
         if not waiting then scheduleVendor() end
-        return true, FC.L.acquisitionPending
+        return true, waiting and FC.L.acquisitionPending or FC.L.acquisitionConfirmed
     end
-    if vendorPass == pass then vendorPass = nil end
+    if deferredByCraft then return true, FC.L.workflowBusy end
+    if vendorPass == pass then
+        vendorPass = nil
+        -- A settled wave may have used its last authorized purchase before
+        -- the craft opened more room. Quote once from the newer bag snapshot.
+        if pass.automatic and pass.bags ~= vendorBags and sameVendorInventory(pass.bags, vendorBags) then
+            scheduleVendor()
+        end
+    end
     return false, reason or FC.L.offerUnavailable
 end
 
-startVendorPass = function(automatic, retries)
+startVendorPass = function(automatic, retries, intent)
     if not merchantOpen() then return false, FC.L.offerUnavailable end
     local owner = policy()
     if not owner or not owner.ExecuteAcquisition or not owner.GetAcquisitions then return false, FC.L.ownerUnavailable end
-    if vendorPass and (automatic == true or not vendorPass.automatic) then return runVendorPass(vendorPass, retries) end
+    if vendorPass and (automatic == true or not vendorPass.automatic) then
+        local activeStage = vendorPass.stage
+        if intent and (not activeStage or intent.job ~= activeStage.job or intent.task ~= activeStage.task
+            or intent.revision ~= activeStage.revision or intent.key ~= activeStage.key) then return false, FC.L.offerChanged end
+        return runVendorPass(vendorPass, retries)
+    end
     if automatic then
         if Logistics.GetSettings().autoBuyVendor == false
             or owner.AllowsAutomaticVendorPurchase and not owner.AllowsAutomaticVendorPurchase() then
@@ -2580,7 +5632,7 @@ startVendorPass = function(automatic, retries)
     local money = GetMoney and GetMoney()
     if not validCount(money) then return false, FC.L.loading end
     -- The wallet can still show its previous value while merchant receipts land.
-    for _, job in ipairs(FC.Queue.GetJobs()) do
+    for _, job in ipairs(FC.Queue.GetAcquisitionJobs()) do
         for _, action in ipairs(FC.Queue.Acquisitions(job)) do
             if action.kind == "vendor" and action.status == "issued" then
                 if not validCount(action.totalCopper) then return false, FC.L.acquisitionPending end
@@ -2589,11 +5641,12 @@ startVendorPass = function(automatic, retries)
         end
     end
     if vendorPass then money = math.min(money, vendorPass.funds) end
-    local pass = {automatic = automatic == true, funds = money,
-        declined = automatic == true and declinedVendor or {}}
+    observeVendorBags()
+    local pass = {automatic = automatic == true, funds = money, bags = vendorBags,
+        declined = automatic == true and declinedVendor or {}, stage = intent, phaseChecked = intent ~= nil}
     if not pass.automatic then
         pass.requirements = {}
-        for _, row in ipairs(vendorRequirements(true)) do
+        for _, row in ipairs(vendorRequirements(true, true)) do
             local entry = row.entry or row
             if currentEntry(entry) then
                 pass.requirements[entry.requirement] = {job = entry.job, revision = entry.job.planRevision}
@@ -2606,19 +5659,167 @@ startVendorPass = function(automatic, retries)
 end
 
 function Logistics.BuyVendorRequirements(automatic)
-    return startVendorPass(automatic, VENDOR_RETRIES)
+    local started, reason = startVendorPass(automatic, VENDOR_RETRIES)
+    local remote = FC.ProcurementVendor
+    if not automatic and remote and remote.BuyRequirements then
+        local buying, message = remote.BuyRequirements()
+        if buying then return buying, message end
+    end
+    return started, reason
 end
 
-local function vendorStage()
+local vendorPhaseCache, vendorPoolProof = {}, {}
+
+function Logistics.GetPlannedVendorMaterial(job)
+    local cached = vendorPhaseCache[job]
+    if not cached or not cached.plan or cached.revision ~= mailPlanRevision() then return end
+    local amounts = cached.plan.quantities
+    if not next(amounts) then return end
+    for _, entry in ipairs(FC.Queue.GetRequirements(job)) do
+        if amounts[entry.itemID] then return entry.itemID, amounts[entry.itemID] end
+    end
+end
+
+local function vendorStageKey(group, reserve, finalReserve, observed, revision)
+    if not revision then return end
+    local key = {tostring(group.job.id), tostring(group.job.planRevision), revision,
+        tostring(reserve), tostring(finalReserve)}
+    local itemIDs = {}
+    for itemID in pairs(group.vendors) do itemIDs[#itemIDs + 1] = itemID end
+    for itemID in pairs(observed) do
+        if not group.vendors[itemID] then itemIDs[#itemIDs + 1] = itemID end
+    end
+    table.sort(itemIDs)
+    for _, itemID in ipairs(itemIDs) do
+        local stage = group.vendors[itemID]
+        local live = stage and stage.live or {}
+        key[#key + 1] = ("%d/%s/%s/%q/%q/%q/%s/%s/%s"):format(itemID, tostring(stage and stage.demand),
+            tostring(stage and stage.increment), tostring(live.offerId), tostring(live.revision),
+            tostring(live.marketContext), tostring(live.bundlePrice), tostring(live.availableUnits), tostring(observed[itemID]))
+    end
+    return table.concat(key, "|")
+end
+
+stageVendorEntries = function(rows, owner, automatic, fresh)
+    local groups, sequence = {}, {}
+    for _, row in ipairs(rows) do
+        local entry = row.entry or row
+        local job = entry.job
+        local quoted = row.offer or entry.requirement.offer or entry.requirement.quote or entry.requirement
+        local offer, amount
+        if owner then
+            local offers = row.offer and {row.offer} or owner.GetAcquisitions(entry.itemID, job.characterKey) or {}
+            local share = vendorShare(entry, offers, automatic, nil, row.entry ~= nil, true, true)
+            if share then offer, amount = share.offer, share.quantity end
+        else
+            amount = row.quantity
+        end
+        if amount and amount > 0 or stagedVendorRoot(job) then
+            local group = groups[job]
+            if not group then
+                group = {job = job, entries = {}, vendors = {}, offers = {}, count = 0}
+                sequence[#sequence + 1], groups[job] = group, group
+            end
+            if amount and amount > 0 then
+                local stage = group.vendors[entry.itemID]
+                if not stage then
+                    local increment = offer and FC.Pricing.VendorIncrement(offer) or FC.Queue.VendorIncrement(job, quoted)
+                    stage = {demand = 0, increment = increment, live = offer}
+                    group.vendors[entry.itemID], group.count = stage, group.count + 1
+                end
+                stage.demand = stage.demand + amount
+                group.entries[#group.entries + 1] = entry
+                group.offers[entry.requirement] = offer
+            end
+        end
+    end
+
+    local previousCache, previousProof = vendorPhaseCache, vendorPoolProof
+    vendorPhaseCache, vendorPoolProof = {}, {}
+    local order, plans, keys = {}, {}, {}
+    local reserveForPool, reused = 0, not fresh
+    local passive
+    local bagReserve, mailReserve = Logistics.GetCraftRestockBagReserve()
+    local finalReserve = math.max(1, mailReserve or 0)
+    local revision = mailPlanRevision()
+    for _, group in ipairs(sequence) do
+        local reserve = math.max(math.min(2, group.count), bagReserve)
+        local observed = Logistics.GetObservedCraftMail and Logistics.GetObservedCraftMail(group.job) or {}
+        if type(observed) ~= "table" then observed = {} end
+        local key = vendorStageKey(group, reserve, finalReserve, observed, revision)
+        local plan, evaluated
+        local cached = previousCache[group.job]
+        if not fresh and key and cached and key == cached.key then
+            plan, evaluated = cached.plan, cached.evaluated
+        else
+            plan, evaluated = Logistics.PlanCraftAcquisition(group.entries, nil, {
+                surface = "vendor", vendorByItem = group.vendors, reserveSlots = reserve,
+                finalVendorReserve = finalReserve, job = group.job, observedByItem = observed,
+            })
+            reused = false
+        end
+        if key and evaluated then
+            vendorPhaseCache[group.job] = {key = key, plan = plan, evaluated = evaluated, revision = revision}
+        end
+        if evaluated or stagedVendorRoot(group.job) then
+            reserve = plan and plan.reserveSlots or reserve
+            local remaining = {}
+            for itemID, quantity in pairs(plan and plan.quantities or {}) do remaining[itemID] = quantity end
+            local stage = {job = group.job, task = plan and plan.task, revision = group.job.planRevision,
+                reserve = reserve, remaining = remaining, offers = group.offers, plan = plan, key = key}
+            if not next(remaining) then
+                passive = passive or stage
+            else
+                local trialReserve = math.max(reserveForPool, reserve)
+                if #order > 0 and not (plan and plan.fullIntake) then break end
+                keys[#keys + 1] = ("%q"):format(key or (tostring(group.job.id) .. "/" .. tostring(group.job.planRevision)))
+                if #order > 0 then
+                    plans[#plans + 1] = plan
+                    local proofKey = table.concat(keys, "|")
+                    local fits
+                    if reused then fits = previousProof[proofKey] end
+                    if fits == nil then fits = Logistics.CanFitQueuedCraftIntake(plans, trialReserve) end
+                    vendorPoolProof[proofKey] = fits
+                    if not fits then
+                        keys[#keys] = nil
+                        break
+                    end
+                elseif plan then
+                    plans[1] = plan
+                end
+                reserveForPool = trialReserve
+                order[#order + 1] = stage
+                if not plan or not plan.fullIntake then break end
+            end
+        end
+    end
+    local first = order[1] or passive
+    if not first then return end
+    if #order < 2 then return first, true end
+
+    local pooled = {job = first.job, task = first.task, revision = first.revision, plan = first.plan,
+        reserve = reserveForPool, key = table.concat(keys, "|"), byJob = {}, remaining = {}}
+    for _, stage in ipairs(order) do
+        stage.reserve = reserveForPool
+        pooled.byJob[stage.job] = stage
+        for itemID, quantity in pairs(stage.remaining) do
+            pooled.remaining[itemID] = (pooled.remaining[itemID] or 0) + quantity
+        end
+    end
+    return pooled, true
+end
+
+local function vendorStage(fresh)
     local items, revisions, candidates = {}, {}, {}
     local blockedItems, blockedDemands = vendorReceiptBlocks()
     local owner = merchantOpen() and policy()
     local reliable = FC.InventoryAdapter.GetStatus().reliable
-    local canBuy = reliable and blockedItems and owner and owner.GetAcquisitions and owner.ExecuteAcquisition
-        and not Logistics.IsWorkflowBusy() and not (FC.Execution.IsBusy and FC.Execution.IsBusy())
+    local craftBusy = craftBlocksPurchase()
+    local canQuote = reliable and blockedItems and owner and owner.GetAcquisitions and owner.ExecuteAcquisition
+    local canBuy = canQuote and not craftBusy and not Logistics.IsWorkflowBusy()
         and not (InCombatLockdown and InCombatLockdown()) and not (GetCursorInfo and GetCursorInfo())
-    local selected, selectedOffer, selectedShares, ordered
-    for _, row in ipairs(vendorRequirements()) do
+    local planWithMerchant = canBuy or canQuote and craftBusy
+    for _, row in ipairs(vendorRequirements(nil, true)) do
         local entry = row.entry or row
         local demandID = entry.job.goal and entry.job.goal.demandId
         if not entry.job.acquisition and not row.pending and currentEntry(entry)
@@ -2626,41 +5827,113 @@ local function vendorStage()
             items[row.itemID] = (items[row.itemID] or 0) + row.quantity
             revisions[#revisions + 1] = ("%d/%d/%q/%d"):format(entry.job.id, entry.id, tostring(entry.job.planRevision), row.quantity)
             candidates[#candidates + 1] = row
-            if canBuy and not selected then
-                local share
-                if row.entry then
-                    selected, selectedOffer, ordered = row, row.offer, row.quantity
+        end
+    end
+    if not next(items) then return end
+
+    local stage, evaluated = stageVendorEntries(candidates, planWithMerchant and owner, false, fresh)
+    local selected, selectedOffer, ordered
+    local waiting = {}
+    if stage then
+        items = stage.remaining
+        local identifiers = {}
+        for itemID in pairs(items) do identifiers[#identifiers + 1] = itemID end
+        table.sort(identifiers)
+        for _, itemID in ipairs(identifiers) do
+            revisions[#revisions + 1] = ("%d=%d"):format(itemID, items[itemID])
+        end
+        if stage.key then revisions[#revisions + 1] = stage.key end
+        if planWithMerchant then
+            for _, row in ipairs(candidates) do
+                local entry = row.entry or row
+                local component = vendorStageForJob(stage, entry.job)
+                local offer = component and component.offers[entry.requirement]
+                local quantity = component and component.remaining[row.itemID]
+                if offer then
+                    if craftBusy or craftBlocksPurchase(row.itemID) then
+                        -- The planner admits a new craft wave only after this job settles.
+                        if quantity then
+                            waiting[row.itemID] = items[row.itemID]
+                        elseif entry.job.status == "running" then
+                            waiting[row.itemID] = (waiting[row.itemID] or 0) + row.quantity
+                        end
+                    elseif quantity and quantity > 0 then
+                        selected, selectedOffer, ordered = row, offer, quantity
+                        break
+                    end
+                end
+            end
+        end
+    elseif planWithMerchant and not evaluated then
+        for _, row in ipairs(candidates) do
+            local entry = row.entry or row
+            local share = vendorShare(entry, owner.GetAcquisitions(row.itemID, row.job.characterKey) or {},
+                false, nil, row.entry ~= nil)
+            local offer = share and share.offer or row.entry and row.offer
+            if offer then
+                if craftBusy or craftBlocksPurchase(row.itemID) then
+                    waiting[row.itemID] = (waiting[row.itemID] or 0) + (share and share.quantity or row.quantity)
                 else
-                    share = vendorShare(row, owner.GetAcquisitions(row.itemID, row.job.characterKey) or {})
-                    if share then selected, selectedOffer, ordered = row, share.offer, share.quantity end
+                    selected, selectedOffer, ordered = row, offer, share and share.quantity or row.quantity
+                    break
+                end
+            end
+        end
+        if selected then
+            local shares, quantity = quoteVendorGroup(selected.entry or selected, candidates, owner, nil, nil, selected.entry ~= nil)
+            if shares then
+                ordered = quantity
+                for _, share in ipairs(shares) do
+                    revisions[#revisions + 1] = ("%d/%d/%d/%q"):format(share.entry.job.id, share.entry.id, share.quantity, tostring(share.budget))
                 end
             end
         end
     end
-    if not next(items) then return end
-    if selected then
-        local shares, quantity = quoteVendorGroup(selected.entry or selected, candidates, owner, nil, nil, selected.entry ~= nil)
-        if shares then selectedShares, ordered = shares, quantity end
-    end
+    local waitingForCraft = not selected and next(waiting) ~= nil
     if selected then
         revisions[#revisions + 1] = ("%d/%q/%q/%d/%d"):format(selected.itemID, tostring(selectedOffer.offerId),
             tostring(selectedOffer.revision), selectedOffer.bundlePrice, ordered)
-        for _, share in ipairs(selectedShares or {}) do
-            revisions[#revisions + 1] = ("%d/%d/%d/%q"):format(share.entry.job.id, share.entry.id, share.quantity, tostring(share.budget))
+    elseif waitingForCraft then
+        items = waiting
+    end
+    local beforeMail = stage ~= nil and next(items) ~= nil
+    if beforeMail and not selected then
+        local modern, legacy = _G.AuctionHouseFrame, _G.AuctionFrame
+        if modern and modern.IsShown and modern:IsShown() or legacy and legacy.IsShown and legacy:IsShown() then
+            beforeMail = false
         end
     end
-    return {items = items, key = table.concat(revisions, "|"), canBuy = selected ~= nil}, selected, candidates
+    return {items = items, key = table.concat(revisions, "|"), canBuy = selected ~= nil,
+        waitingForCraft = waitingForCraft,
+        beforeMail = beforeMail, pendingQuantities = stage and stage.plan and stage.plan.pendingQuantities,
+        futureQuantities = stage and stage.plan and stage.plan.futureQuantities}, selected, candidates, stage
 end
 
 function Logistics.GetVendorStage()
     local stage = vendorStage()
+    local procurementVendor = FC.ProcurementVendor
+    if stage and (stage.canBuy or stage.waitingForCraft) then return stage end
+    local remote = procurementVendor and procurementVendor.GetStage and procurementVendor.GetStage()
+    if not stage or remote and (remote.canBuy or remote.beforeNetworkMail) then return remote end
+    if remote then
+        for itemID, quantity in pairs(remote.items) do
+            stage.items[itemID] = (stage.items[itemID] or 0) + quantity
+        end
+        stage.key = stage.key .. "|" .. remote.key
+    end
     return stage
 end
 
 function Logistics.BuyVendorStage(key)
-    local stage, row, candidates = vendorStage()
-    if not stage or not stage.canBuy or stage.key ~= key then return false, FC.L.offerChanged end
+    local stage, row, candidates, intent = vendorStage(true)
+    if not stage or not stage.canBuy or stage.key ~= key then
+        local procurementVendor = FC.ProcurementVendor
+        if procurementVendor and procurementVendor.BuyStage then return procurementVendor.BuyStage(key) end
+        return false, FC.L.offerChanged
+    end
+    if intent then return startVendorPass(false, VENDOR_RETRIES, intent) end
     local owner, vendor = policy(), _G.FluxVendorAuto
+    if FC.Execution.IsBusy and FC.Execution.IsBusy() then return Logistics.BuyVendorRequirements(false) end
     if owner and type(owner.BuyVendorRequirements) == "function"
         and vendor and type(vendor.DoRestockManual) == "function" then
         return vendor.DoRestockManual()
@@ -2722,16 +5995,17 @@ local function acceptRestockPlan(args, demand, context)
     return true, FC.L.queueAccepted:format(job.id), job
 end
 
+local function restockJob(demand)
+    for _, job in ipairs(FC.Queue.GetOpenJobs()) do
+        if job.goal and job.goal.demandId == demand.id and (not demand.actorKey or job.characterKey == demand.actorKey)
+            and FC.Queue.OutstandingOutput(job) > 0 then return job end
+    end
+end
+
 local function request(demand, action, context)
+    local existing = restockJob(demand)
     if action == "view" then
-        local job
-        for _, current in ipairs(FC.Queue.GetJobs()) do
-            if current.goal and current.goal.demandId == demand.id and FC.Queue.OutstandingOutput(current) > 0 then
-                job = current
-                break
-            end
-        end
-        FC:Emit("RESTOCK_VIEW", demand, job)
+        FC:Emit("RESTOCK_VIEW", demand, existing)
         return true, FC.L.openProfession
     end
     if demand.units and demand.units ~= "item" and demand.units ~= "items" then
@@ -2739,6 +6013,7 @@ local function request(demand, action, context)
     end
     if (tonumber(demand.uncovered) or 0) <= 0 then return false, FC.L.alreadyCovered end
     if not demand.itemID then return false, FC.L.noKnownCraft end
+    if action ~= "craft" and action ~= "restock" then return false, FC.L.noKnownCraft end
     local args = {quantity = demand.uncovered, itemID = demand.itemID, intent = "supply", demand = demand}
     if action == "craft" then
         args.choices = {[demand.itemID] = {source = "Make"}}
@@ -2766,44 +6041,212 @@ local function request(demand, action, context)
     return acceptRestockPlan(args, demand, context)
 end
 
-local function readyRestockCraft()
+local function shoppingAuctionHouse()
+    local modern, legacy = _G.AuctionHouseFrame, _G.AuctionFrame
+    if modern and modern.IsVisible and modern:IsVisible() then return modern end
+    if legacy and legacy.IsVisible and legacy:IsVisible() then return legacy end
+end
+
+local auctionWaveCache = setmetatable({}, {__mode = "k"})
+
+local function shoppingRestockAction(fresh)
+    local ui = FC.UI
+    if not ui or not ui.OpenAuctionShopping then return end
+    local house = shoppingAuctionHouse()
+    local entries, needs = Logistics.GetAuctionShoppingEntries()
+    local groups, sequence = {}, {}
+    for _, entry in ipairs(entries) do
+        local job, need, itemID = entry.job, needs[entry], entry.itemID
+        if not entry.procurementKey and job.rootRecipeId and not job.acquisition and currentEntry(entry)
+            and need and need.mailUsable and not need.lotBlocked and (need.toBuy or 0) > 0 then
+            local group = groups[job]
+            if not group then
+                group = {job = job, entries = {}, offered = {}, pending = {}, keys = {},
+                    observed = Logistics.GetObservedCraftMail(job, true)}
+                groups[job], sequence[#sequence + 1] = group, group
+            end
+            local pending = math.max(need.pendingIncoming or 0, group.observed[itemID] or 0)
+            local shortage = math.min(need.toBuy, math.max(0, need.remaining - pending))
+            if shortage > 0 then
+                group.entries[#group.entries + 1] = entry
+                group.offered[itemID] = (group.offered[itemID] or 0) + shortage
+            end
+            if pending > 0 then group.pending[itemID] = math.max(group.pending[itemID] or 0, pending) end
+            group.keys[#group.keys + 1] = ("%d/%d/%d/%d"):format(entry.id, itemID, shortage, pending)
+        end
+    end
+    local reserve = Logistics.GetCraftRestockBagReserve()
+    local mail = Flux and Flux.Mail
+    if mail and mail.GetSetting then
+        local keepFree = tonumber(mail.GetSetting("OpenAll", "KeepFreeSpace"))
+        if validCount(keepFree) then reserve = math.max(reserve, keepFree) end
+    end
+    local revision = mailPlanRevision()
+    for _, group in ipairs(sequence) do
+        local job = group.job
+        if next(group.offered) then
+            local key = revision and table.concat(group.keys, ":") .. "/" .. revision .. "/" .. reserve
+            local cached = auctionWaveCache[job]
+            local plan, evaluated
+            if not fresh and key and cached and cached.key == key then
+                plan, evaluated = cached.plan, cached.evaluated
+            else
+                local vendors = {}
+                for _, requirement in ipairs(FC.Queue.GetRequirements(job)) do
+                    local itemID = requirement.itemID
+                    if requirement.kind == "vendor" and not group.offered[itemID] then
+                        local vendor = vendors[itemID] or {demand = 0,
+                            increment = FC.Queue.VendorIncrement(job, requirement.requirement.offer
+                                or requirement.requirement.quote or requirement.requirement)}
+                        vendor.demand = vendor.demand + requirement.quantity
+                        vendors[itemID] = vendor
+                    end
+                end
+                plan, evaluated = Logistics.PlanCraftAcquisition(group.entries, group.offered, {
+                    surface = "review", job = job, vendorByItem = vendors, pendingByJob = {[job.id] = group.pending},
+                    reserveSlots = reserve,
+                })
+                if key then auctionWaveCache[job] = {key = key, plan = plan, evaluated = evaluated} end
+            end
+            if plan and (house or not next(plan.pendingQuantities)) or house and not evaluated then
+                local fallback, fallbackID
+                for _, entry in ipairs(group.entries) do
+                    local need, itemID = needs[entry], entry.itemID
+                    local quantity = plan and plan.futureQuantities[itemID] or not evaluated and group.offered[itemID]
+                    local task = plan and plan.task
+                    if not task and not evaluated then
+                        for _, candidate in ipairs(job.tasks) do
+                            if candidate.status == "pending" then task = candidate; break end
+                        end
+                    end
+                    if task and quantity and quantity > 0 then
+                        quantity = math.min(quantity, need.toBuy)
+                        if quantity >= (need.stackSize or need.minQuantity or 1) then
+                            local action = {jobId = job.id, taskId = task.taskId, planRevision = job.planRevision,
+                                itemID = itemID, quantity = quantity, review = "shopping:" .. entry.id,
+                                batch = evaluated and true or nil}
+                            if entry.kind ~= "vendor" then return action, entry.id end
+                            if not fallback then fallback, fallbackID = action, entry.id end
+                        end
+                    end
+                end
+                if fallback then return fallback, fallbackID end
+            end
+        end
+    end
+end
+
+function Logistics.IsAuctionBatchCurrent(entry, quantity)
+    local action, requirementID = shoppingRestockAction(true)
+    return action and action.batch and entry.job.id == action.jobId and entry.job.planRevision == action.planRevision
+        and entry.itemID == action.itemID and entry.id == requirementID and quantity <= action.quantity
+end
+
+local function openShoppingRestock(selection)
+    local current, id = shoppingRestockAction(true)
+    if not current or not selection then return false end
+    for key, value in pairs(current) do
+        if key ~= "batch" and selection[key] ~= value then return false end
+    end
+    local selection = {jobId = current.jobId, id = id, itemID = current.itemID,
+        planRevision = current.planRevision, quantity = current.quantity, batch = current.batch}
+    local house = shoppingAuctionHouse()
+    if house then return FC.UI.OpenAuctionShopping(house, selection) end
+    local auction = _G.FluxAuctionRestock
+    if auction and auction.PrepareLogisticsSearch then
+        local ok, message = auction.PrepareLogisticsSearch(current.itemID)
+        if not ok and message then (Flux and Flux.Print or print)(message) end
+        return ok, message
+    end
+    return FC.UI.OpenAuctionShopping(UIParent, selection)
+end
+
+local function hasCollectibleCraftMail()
+    local mail = Flux and Flux.Mail
+    if not (mail and mail.IsRestockContextOpen and mail.IsRestockContextOpen()
+        and mail.GetLogisticsRestockStage) then return false end
+    local stage = mail.GetLogisticsRestockStage()
+    return type(stage) == "table" and next(stage) ~= nil
+end
+
+local function readyRestockCraft(makeSpace)
     local execution = FC.Execution
     if not execution or not execution.GetReadyRestockCraft then return end
+    if makeSpace and hasCollectibleCraftMail() then return end
+    if not makeSpace and shoppingAuctionHouse() and shoppingRestockAction() then return end
     local ui = FC.UI
     local retryNative = execution.HasNativeCraftPending and execution.HasNativeCraftPending()
         and ui and ui.GetPreparedNativeCraft and not ui.GetPreparedNativeCraft()
-    local task, batch, job, direct, reprepareNative = execution.GetReadyRestockCraft(nil, retryNative)
+    local task, batch, job, direct, reprepareNative, freeSlots = execution.GetReadyRestockCraft(nil, retryNative, makeSpace)
     if task then
+        if not makeSpace and not reprepareNative and merchantOpen() then
+            -- Restock before crafting when the purchase preserves or enlarges this batch.
+            local vendor, _, _, stage = vendorStage()
+            local component = vendorStageForJob(stage, job)
+            local plan = component and component.plan
+            if vendor and vendor.canBuy and plan and next(component.remaining) then
+                if plan.task == task and plan.stageExecutions >= batch then return end
+                if plan.intakeQuantities and not next(plan.pendingQuantities) and not next(plan.futureQuantities) then
+                    for _, pending in ipairs(plan.stages) do
+                        if pending.task == task and pending.executions > batch then return end
+                    end
+                end
+            end
+        end
+        local essence = task.kind == "essence-conversion" and FC.Essences.FromOutput(task.outputItemID)
         return {jobId = job.id, planRevision = job.planRevision, taskId = task.taskId,
             itemID = task.outputItemID, quantity = batch, outputQuantity = batch * task.yield,
-            direct = direct == true or nil}, job, task, nil, reprepareNative
+            prerequisite = execution.IsPrerequisiteCraft and execution.IsPrerequisiteCraft(job, task) or nil,
+            essenceAction = essence and essence.action or nil, essenceInputItemID = essence and essence.input or nil,
+            essenceInputQuantity = essence and essence.count or nil,
+            essenceBlocked = essence and not FC.Essences.CanUse() or nil,
+            direct = direct == true or nil, makeSpace = makeSpace and true or nil,
+            freeSlots = freeSlots}, job, task, nil, reprepareNative
     end
+    if makeSpace then return end
     if not execution.GetCarriedOutputRecovery or not execution.ResumeWithCarriedOutput then return end
-    job, task = FC.Queue.NextTask()
-    if not task or task.status ~= "uncertain" then return end
-    local recovery = execution.GetCarriedOutputRecovery(job)
-    if not recovery or recovery.taskId ~= task.taskId then return end
-    local remaining = recovery.remainingExecutions * task.yield
-    return {
-        jobId = job.id, planRevision = job.planRevision, taskId = task.taskId, itemID = task.outputItemID,
-        quantity = math.max(1, recovery.remainingExecutions),
-        outputQuantity = remaining > 0 and remaining or recovery.quantity,
-        resume = tostring(recovery.evidence) .. ":" .. tostring(recovery.outputCount),
-        carriedOutput = recovery.quantity, remainingOutput = remaining,
-    }, job, task, recovery
+    for _, candidate in ipairs(FC.Queue.GetOpenJobs()) do
+        if candidate.status == "uncertain" then
+            local recovery = execution.GetCarriedOutputRecovery(candidate)
+            if recovery then
+                job, task = FC.Queue.NextTask(nil, candidate)
+                if task and task.status == "uncertain" and recovery.taskId == task.taskId then
+                    local remaining = recovery.remainingExecutions * task.yield
+                    return {
+                        jobId = job.id, planRevision = job.planRevision, taskId = task.taskId, itemID = task.outputItemID,
+                        quantity = math.max(1, recovery.remainingExecutions),
+                        outputQuantity = remaining > 0 and remaining or recovery.quantity,
+                        prerequisite = execution.IsPrerequisiteCraft and execution.IsPrerequisiteCraft(job, task) or nil,
+                        resume = tostring(recovery.evidence) .. ":" .. tostring(recovery.outputCount),
+                        carriedOutput = recovery.quantity, remainingOutput = remaining,
+                    }, job, task, recovery
+                end
+            end
+        end
+    end
 end
 
-local function processRestockCraft(selection)
-    local current, job, task, recovery, reprepareNative = readyRestockCraft()
+local function processRestockCraft(selection, prepareEssence)
+    local current, job, task, recovery, reprepareNative = readyRestockCraft(selection and selection.makeSpace == true)
     if not current or not selection or current.jobId ~= selection.jobId
         or current.planRevision ~= selection.planRevision or current.taskId ~= selection.taskId
         or current.quantity ~= selection.quantity or current.itemID ~= selection.itemID
         or current.outputQuantity ~= selection.outputQuantity or current.resume ~= selection.resume
         or current.carriedOutput ~= selection.carriedOutput or current.remainingOutput ~= selection.remainingOutput
+        or current.freeSlots ~= selection.freeSlots or current.makeSpace ~= selection.makeSpace
+        or selection.essenceAction and (current.essenceAction ~= selection.essenceAction
+            or current.essenceInputItemID ~= selection.essenceInputItemID
+            or current.essenceInputQuantity ~= selection.essenceInputQuantity)
         or selection.direct == true and current.direct ~= true then
         return false, FC.L.offerChanged
     end
+    if current.essenceBlocked then return false, FC.L.essenceCloseInteraction end
     local execution = FC.Execution
+    if prepareEssence then
+        local step = current.essenceAction and execution.GetQueuedEssence(job, task, true)
+        if step then return execution.PrepareEssenceClick(step) end
+        return false, FC.L.offerChanged
+    end
     if recovery then
         local ok, message, resumed = execution.ResumeWithCarriedOutput(job, recovery)
         if not ok or current.remainingOutput == 0 then return ok, message, job end
@@ -2813,9 +6256,10 @@ local function processRestockCraft(selection)
         task = nextTask
     end
     -- Older FluxUI builds advertise the native handoff and omit the direct mode.
-    local dispatch = (reprepareNative or current.direct and selection.direct ~= true)
+    local dispatch = not current.makeSpace and (reprepareNative or current.direct and selection.direct ~= true)
         and execution.ProcessNext or execution.ProcessClick
-    local ok, message, acceptedJob, phase = dispatch(job, task, true)
+    local exactBatch = current.direct and selection.direct == true and current.quantity or nil
+    local ok, message, acceptedJob, phase = dispatch(job, task, true, current.makeSpace, exactBatch)
     if phase == "native_click" and FC.UI and FC.UI.ShowNativeCraft then
         message = FC.UI.ShowNativeCraft(message, acceptedJob or job) or message
     end
@@ -2831,22 +6275,110 @@ local function getPreparedNativeCraft()
     if FC.UI and FC.UI.GetPreparedNativeCraft then return FC.UI.GetPreparedNativeCraft() end
 end
 
-local function getRestockProfession()
-    local selection = FC.Execution.GetRestockProfession()
-    if selection and FC.target == "forever" and C_TradeSkillUI and type(C_TradeSkillUI.OpenTradeSkill) == "function" then
+local function getRestockProfession(makeSpace)
+    if makeSpace and hasCollectibleCraftMail() then return end
+    local selection = FC.Execution.GetRestockProfession(makeSpace)
+    local clients = FC.Clients
+    if selection and clients and clients.UsesNativeCraftHandoff and clients.UsesNativeCraftHandoff()
+        and C_TradeSkillUI and type(C_TradeSkillUI.OpenTradeSkill) == "function" then
         selection.queueSwitch = true
     end
     return selection
 end
 
+local function openRestockProfession(selection)
+    local process = type(selection) == "table" and selection.processOnOpen
+    local ok, message, job, phase, task = FC.Execution.OpenRestockProfession(selection,
+        not (issecretvalue and issecretvalue(process)) and process == true)
+    if phase == "native_click" and FC.UI and FC.UI.ShowNativeCraft then
+        message = FC.UI.ShowNativeCraft(message, job) or message
+    end
+    return ok, message, job, phase, task
+end
+
+local function restockEnchant()
+    local ui, mode, execution = FC.UI, FC.Enchanting, FC.Execution
+    if not (ui and ui.ProcessEnchantOrder and mode and FC.InventoryAdapter)
+        or mode.IsApplying and mode.IsApplying()
+        or execution and execution.IsBusy and execution.IsBusy()
+        or InCombatLockdown and InCombatLockdown() then return end
+    local recipes
+    local counts = {}
+    local function count(itemID)
+        if counts[itemID] == nil then counts[itemID] = FC.InventoryAdapter.Count(itemID) or false end
+        return counts[itemID] or nil
+    end
+    for _, job in ipairs(FC.Queue.GetOpenJobs()) do
+        if job.outputKind == "enchant" then
+            local task = FC.Queue.GetReadyEnchant(job, count)
+            if task then
+                recipes = recipes or FC.Catalog.Snapshot().recipesById
+                local recipe = recipes[task.recipeId]
+                if recipe and recipe.learned and recipe.outputKind == "enchant" then
+                    local selection = {jobId = job.id, taskId = task.taskId, planRevision = job.planRevision,
+                        recipeId = tostring(recipe.id), recipeName = recipe.name, icon = recipe.icon,
+                        quantity = task.remainingExecutions}
+                    local target = ui.GetEnchantOrderTarget and ui.GetEnchantOrderTarget(job)
+                    if target and mode.MatchesTarget(recipe, target) then
+                        selection.targetKey = target.key
+                        selection.targetName = mode.TargetLabel(target)
+                        selection.targetItemID = target.itemID
+                    end
+                    return selection, job
+                end
+            end
+        end
+    end
+end
+
+local function sameRestockSelection(current, selection)
+    if not current or type(selection) ~= "table" then return false end
+    for key, value in pairs(current) do
+        if selection[key] ~= value then return false end
+    end
+    for key in pairs(selection) do
+        if current[key] == nil then return false end
+    end
+    return true
+end
+
+local function processRestockEnchant(selection)
+    local exact, job = restockEnchant()
+    if not sameRestockSelection(exact, selection) then return false, FC.L.offerChanged end
+    return FC.UI.ProcessEnchantOrder(job, exact)
+end
+
+local function restockCharacter()
+    local ui = FC.NetworkUI
+    if ui and ui.GetCharacterAction and ui.OpenCharacterAction then return ui.GetCharacterAction() end
+end
+
+local function restockCharacterActions()
+    local ui = FC.NetworkUI
+    if ui and ui.GetCharacterActions then return ui.GetCharacterActions() end
+    local action = restockCharacter()
+    return action and {action} or {}
+end
+
+local function openRestockCharacter(selection)
+    local ui = FC.NetworkUI
+    if ui and ui.GetCharacterActions and ui.OpenCharacterAction then
+        return ui.OpenCharacterAction(selection)
+    end
+    if not sameRestockSelection(restockCharacter(), selection) then return false, FC.L.offerChanged end
+    return ui.OpenCharacterAction(selection)
+end
+
 local function isNativeCraftBusy()
-    local execution = FC.target == "forever" and FC.Execution
+    local clients = FC.Clients
+    local execution = clients and clients.UsesNativeCraftHandoff and clients.UsesNativeCraftHandoff() and FC.Execution
     return execution and ((execution.IsBusy and execution.IsBusy())
         or (execution.HasNativeCraftPending and execution.HasNativeCraftPending())) or false
 end
 
 if FC.disabled then return end
 FC:On("READY", function()
+    Logistics.ScheduleVendorStockRefresh()
     local events = Flux and Flux.Events
     if events and events.Register then
         events.Register("MERCHANT_SHOW", function() scheduleVendor(0, nil, true) end)
@@ -2858,21 +6390,39 @@ FC:On("READY", function()
     local auction = _G.FluxAuctionRestock
     local followup = auction and auction.Followup
     local execution = FC.Execution
+    local activeCraft = execution and execution.GetActiveRestockCraft
+    local mail = Flux and Flux.Mail
+    if mail and mail.RegisterLogisticsCollector then
+        mail.RegisterLogisticsCollector({GetWanted = getWantedCraftMail, GetPlanRevision = mailCollectionRevision,
+            PlanMail = planAuctionMail, CanTakeMail = canTakeAuctionMail})
+    end
     local registeredCraft = followup and followup.RegisterLogisticsCraft and followup.Refresh
         and followup.RegisterLogisticsCraft({
-            GetReady = readyRestockCraft, Process = processRestockCraft, GetIncoming = restockIncoming,
+            GetReady = readyRestockCraft, GetActiveCraft = activeCraft, GetIncoming = restockIncoming,
+            GetObservedMail = function() return Logistics.GetObservedCraftMail(nil, true) end,
+            GetMailPlanRevision = mailCollectionRevision,
+            Process = function(selection) return processRestockCraft(selection) end,
+            PrepareEssence = function(selection) return processRestockCraft(selection, true) end,
+            GetNetworkIncoming = FC.NetworkFollowup and FC.NetworkFollowup.GetIncoming,
             GetProfession = execution and execution.GetRestockProfession and getRestockProfession,
-            OpenProfession = execution and execution.OpenRestockProfession,
+            OpenProfession = execution and execution.OpenRestockProfession and openRestockProfession,
+            GetEnchant = restockEnchant, ProcessEnchant = processRestockEnchant,
+            GetCharacter = restockCharacter, OpenCharacter = openRestockCharacter,
+            GetCharacterActions = restockCharacterActions,
             RevealNativeCraft = revealNativeCraft, IsNativeCraftBusy = isNativeCraftBusy,
             GetPreparedNativeCraft = getPreparedNativeCraft,
-            GetVendorStage = Logistics.GetVendorStage, BuyVendorStage = Logistics.BuyVendorStage,
+            GetVendorStage = function()
+                if not (activeCraft and activeCraft()) then return Logistics.GetVendorStage() end
+            end,
+            BuyVendorStage = Logistics.BuyVendorStage,
+            GetReview = shoppingRestockAction, OpenReview = openShoppingRestock,
         })
     local registeredRows = auction and auction.RegisterLogisticsRows and auction.RefreshLogisticsRows
         and auction.RegisterLogisticsRows({GetRows = restockAuctionRows, Select = function(row)
             if FC.UI and FC.UI.OpenAuctionShopping then return FC.UI.OpenAuctionShopping(nil, row) end
         end})
     if registeredCraft or registeredRows then
-        local pending, incomingChanged
+        local pending, incomingChanged, progressPending
         local function refresh()
             local refreshIncoming = incomingChanged
             pending, incomingChanged = nil, nil
@@ -2888,11 +6438,33 @@ FC:On("READY", function()
             pending = true
             if C_Timer and C_Timer.After then C_Timer.After(0, refresh) else refresh() end
         end
+        if registeredCraft then
+            function Logistics.MergePendingFollowupRefresh(owner)
+                if not pending or owner ~= followup or not followup.IsContextOpen then return false end
+                -- Native actions can run during Refresh while one of their panels is open.
+                if followup.IsContextOpen("mail") or followup.IsContextOpen("bank") or followup.IsContextOpen("vendor") then
+                    return false
+                end
+                return true
+            end
+            local function updateProgress()
+                progressPending = nil
+                if pending then return end
+                if followup.RefreshCraftProgress then followup.RefreshCraftProgress()
+                else followup.Refresh() end
+            end
+            refreshAuctionCraftProgress = function()
+                if pending or progressPending then return end
+                progressPending = true
+                if C_Timer and C_Timer.After then C_Timer.After(0, updateProgress) else updateProgress() end
+            end
+        end
         refreshAuctionRestock(true)
     end
     local owner = policy()
     if owner and owner.RegisterPlanner then
         owner.RegisterPlanner({
+            IsAuctionCheaperForVendor = Logistics.IsAuctionCheaperForVendor,
             GetCoverage = coverageWithOwner,
             Request = request,
             GetRequirements = FC.Queue.GetRequirements,
@@ -2912,7 +6484,10 @@ FC:On("READY", function()
                 local coverage = FC.Queue.Coverage(demand)
                 if coverage[1] then return FC.L.restockProgress:format(demand.covered, demand.uncovered) end
             end,
-            IsWorkflowBusy = function() return priceScan ~= nil or acquiring() or FC.Execution.IsBusy and FC.Execution.IsBusy() end,
+            IsWorkflowBusy = function()
+                return priceScan ~= nil or acquiring() or hasRemoteVendorPurchase()
+                    or FC.Execution.IsBusy and FC.Execution.IsBusy()
+            end,
         })
         if owner.Subscribe then
             owner.Subscribe("FluxLogistics.Workbench", function(_, reason)
@@ -2931,42 +6506,87 @@ FC:On("READY", function()
     end
 end)
 FC:On("QUEUE_CHANGED", function()
+    mailScopeCache, observedCraftMailCache = nil, nil
     local owner = policy()
     if owner and owner.NotifyCoverageChanged then owner.NotifyCoverageChanged() end
     scheduleVendor()
     if refreshAuctionRestock then refreshAuctionRestock(true) end
 end)
 FC:On("ACQUISITION_CHANGED", function(_, state, entry, quantity, message, groupRevision)
-    if refreshAuctionRestock and (entry or groupRevision) then refreshAuctionRestock() end
+    if entry or groupRevision then
+        mailScopeCache, observedCraftMailCache = nil, nil
+        if refreshAuctionRestock then refreshAuctionRestock() end
+    end
 end)
-FC:On("PROFESSION_CHANGED", function() if refreshAuctionRestock then refreshAuctionRestock() end end)
+FC:On("PROFESSION_CHANGED", function()
+    Logistics.ScheduleVendorStockRefresh()
+    if refreshAuctionRestock then refreshAuctionRestock() end
+end)
 FC:On("CRAFT_REQUIREMENT_CHANGED", function() if refreshAuctionRestock then refreshAuctionRestock() end end)
+FC:On("CRAFT_PROGRESS", function() if refreshAuctionCraftProgress then refreshAuctionCraftProgress() end end)
 FC:On("EXECUTION_CHANGED", function()
-    if not (FC.Execution.IsBusy and FC.Execution.IsBusy()) then scheduleVendor() end
+    scheduleVendor()
     if refreshAuctionRestock then refreshAuctionRestock() end
 end)
 FC:On("NATIVE_CRAFT_PREPARED_CHANGED", function() if refreshAuctionRestock then refreshAuctionRestock() end end)
-FC:On("INVENTORY_CHANGED", function(_, status, context)
-    local regions = context and context.regions
-    if regions and regions.mail then
-        local owner = policy()
-        if owner and owner.NotifyCoverageChanged then owner.NotifyCoverageChanged() end
-    end
-    for _, job in ipairs(FC.Queue.GetJobs()) do
-        for _, action in ipairs(FC.Queue.Acquisitions(job)) do
-            if action.kind ~= "auction" and (action.status == "issued" or action.status == "uncertain") then
-                if status and status.handover then
-                    action.baselineInvalid = true
-                    markUncertain(job, action)
-                elseif not regions or regions.bags then
-                    inspectAcquisition(job, action)
+FC:On("ENCHANT_TARGET_CHANGED", function() if refreshAuctionRestock then refreshAuctionRestock() end end)
+FC:On("ENCHANT_ORDER_TARGET_CHANGED", function() if refreshAuctionRestock then refreshAuctionRestock() end end)
+FC:On("ENCHANT_APPLICATION_CHANGED", function() if refreshAuctionRestock then refreshAuctionRestock() end end)
+FC:On("NETWORK_ORDERS_CHANGED", function()
+    mailScopeCache, observedCraftMailCache = nil, nil
+    if refreshAuctionRestock then refreshAuctionRestock(true) end
+end)
+FC:On("PROCUREMENT_CHANGED", function()
+    mailScopeCache, observedCraftMailCache = nil, nil
+    if refreshAuctionRestock then refreshAuctionRestock(true) end
+    FC:Emit("ACQUISITION_CHANGED")
+end)
+do
+    local lastBagSync
+    FC:On("INVENTORY_CHANGED", function(_, status, context)
+        local regions = context and context.regions
+        local bagsChanged, handover = not regions or regions.bags, status and status.handover
+        local queue = FC.Queue
+        local bagGeneration = status and status.reliable and status.bagGeneration
+        local tracked = regions and bagsChanged and not handover and validCount(bagGeneration)
+            and bagGeneration > 0 and queue.GetRevision
+        local sameBags = tracked and lastBagSync and lastBagSync.generation == bagGeneration
+            and lastBagSync.source == status.source and lastBagSync.sourceGeneration == status.sourceGeneration
+            and lastBagSync.revision == queue.GetRevision()
+        if sameBags and not regions.mail and not regions.bank and not regions.warband and not regions.professions then
+            return
+        end
+        Logistics.ScheduleVendorStockRefresh()
+        if regions and regions.mail then
+            local owner = policy()
+            if owner and owner.NotifyCoverageChanged then owner.NotifyCoverageChanged() end
+        end
+        if handover or bagsChanged and not sameBags then
+            for _, job in ipairs(queue.GetAcquisitionJobs()) do
+                if job.acquisition or job.vendorAcquisitions then
+                    for _, action in ipairs(queue.Acquisitions(job)) do
+                        if action.kind ~= "auction" and (action.status == "issued" or action.status == "uncertain") then
+                            if handover then
+                                action.baselineInvalid = true
+                                markUncertain(job, action)
+                            else
+                                inspectAcquisition(job, action)
+                            end
+                        end
+                    end
                 end
             end
         end
-    end
-    if not (status and status.handover) and (not regions or regions.bags) then creditCarriedRequirements() end
-    scheduleVendor()
-    if refreshAuctionRestock and (not regions or regions.bags or regions.mail) then
-        refreshAuctionRestock(not regions or regions.bags)
-    end
-end)
+        if bagsChanged and not handover and not sameBags then creditCarriedRequirements() end
+        if tracked then
+            lastBagSync = {generation = bagGeneration, source = status.source, sourceGeneration = status.sourceGeneration,
+                revision = queue.GetRevision()}
+        elseif bagsChanged or handover or not (status and status.reliable) then
+            lastBagSync = nil
+        end
+        scheduleVendor()
+        if refreshAuctionRestock and (not regions or bagsChanged and not sameBags or regions.mail) then
+            refreshAuctionRestock(not regions or bagsChanged and not sameBags)
+        end
+    end)
+end

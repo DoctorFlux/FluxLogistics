@@ -1,5 +1,140 @@
 # Implementation and validation
 
+## Bag-limited crafting and restock
+
+The 5 December 2026 update plans each stage from carried stacks, accepted recipe dependencies, vendor quantities and paid mail. The planner tests output room before each cast and counts verified reagent slots as they empty. A carried craft can precede intake when it creates room for a larger final batch. Pending uses the result to size merchant purchases, whole mail attachments, and Auction House offers. The explicit Shopping List still covers the full queue.
+
+The Lua fixtures cover one, eight and 59 free slots, a 100-potion batch from an eight-slot starting state, replanning after the craft, and rejection of a stale purchase after bag space changes. Live client acceptance remains pending.
+
+## Pending profession and Auction House steps
+
+3 December 2026. FluxUI's shared pending reminder uses the open profession's crafting position for FluxLogistics steps, including material searches and character handoffs. **Find at Auction House** checks the queued shortage and fills the item name in the native Buy or Browse pane. Open an auctioneer first and use Search in that pane. The existing Shopping List remains available for planning and purchases.
+
+The material and character handoff fixtures passed. Runtime files match Retail, Forever, Classic progression, Era and Anniversary. Native layout, Auction House interaction, logout and taint checks are pending. [Client evidence](../../_FluxUI/docs/CLIENT_VALIDATION.md#restock-and-logistics-pending-actions)
+
+## Current status
+
+Audit of the `0.2.248-dev` working tree on 2 December 2026. The Git base is `5b3f87a` with pre-existing local changes and new modules. The original fresh-start brief describes the local crafting workflow. The November requirements and later backlog add Retail and account logistics while keeping the local planner scoped to one character. [Requirements](REQUIREMENTS.md) · [Later milestones](BACKLOG.md)
+
+The local Flowcraft workflow is implemented from recipe selection through material planning, acceptance, procurement and craft receipts. Earlier Forever sessions show a completed same-profession potion chain with vendor and auction purchases and a completed Tailoring → Alchemy → Tailoring bag order. The current build still needs native qualification by workflow and client. Account inventory, on-demand production and tracked deliveries have loaded entry points. Sustained account restock remains future work.
+
+| Requirements | Loaded implementation | Remaining acceptance or scope |
+| --- | --- | --- |
+| REQ-01 | `Init.lua` copies the legacy account and character roots when the new roots are absent. Both manifests retain the legacy names. | Confirm upgrade and rollback on a copied player save. The integration doc retains the restore instructions. |
+| REQ-02 | `Target.lua`, both TOCs and `Package.ps1` qualify five release flavors. Retail recognizes 12.1.5 and 12.1.7 and uses the native Recipes page. | Complete live layout, craft, native-only handoff and controller checks for applicable clients and builds. The source loader exercises two exact historical Wrath builds through the Classic adapter. Wrath Anniversary still needs a qualified release target and a compatible FluxUI dependency. |
+| REQ-03–04 | `AdaptersInventory.lua`, `Catalog.lua` and `NetworkInventory.lua` read the required FluxUI facade. Readiness, observation generations and count reliability flow into planning and action checks. | Repeat live handover with built-in inventory and Syndicator during open crafting and procurement. |
+| REQ-05–06, 27 | `UI.lua`, `Graph.lua`, `RecipeList.lua` and `RecipeProfit.lua` wire the embedded Forever view, source cards, native filter, groups, notes, cooldowns and remembered sizing. | Verify current layouts, long names, native input/focus and custom controller reachability. |
+| REQ-07–08 | `Catalog.lua`, `Clients.lua` and `Book.lua` keep owned recipe identities and memory across professions. Transient or foreign books cannot erase owned recipes. The book and planner expose undiscovered profession prompts. | Recipe discovery depends on an eligible owned observation. Where authoritative removal is unavailable, stored observations need a fresh scan. |
+| REQ-09–12 | `Planner.lua`, `Comparison.lua` and `Graph.lua` project integer make, buy, mixed and carried routes from the same plan. Alternatives, explicit choices, bounded search and cycle handling are wired. | Finish native mixed-depth procurement. Shared cooldown limits rely on qualified evidence. |
+| REQ-13–14 | `Queue.lua` and `Logistics.lua` validate plan revisions and exact accepted work, reserve inputs, keep receipts and support additional output, stock targets and delivery. | Verify replacement and reservation behavior after real partial craft and procurement receipts on each applicable client. |
+| REQ-15–16 | `Clients.lua`, `Execution.lua`, `Enchanting.lua` and `CraftBatchNative.lua` resolve live recipes and gate actions and progress on exact context. Retail prepares native Create. Classic supports separate CraftFrame and targeting paths. | Recheck interruptions, unresolved outcomes and exact native dispatch in the game client. |
+| REQ-17–20 | `Pricing.lua`, `AdaptersAuctionator.lua` and `RecipeProfit.lua` implement full input value, additional spending, estimates, quantity-weighted and variant-qualified quotes, and the specified 5% sale estimate. | Verify live provider and variant cases. Auction receipts can report a sale payout. End-to-end realized manufacturing profit remains outside the current estimate UI. |
+| REQ-21–22 | The test runner, package fixture and client ledger record verification at the relevant build and environment. | Complete the native gaps below. Historical results cover the versions and scenarios that were exercised. |
+| REQ-23–24, 28 | `Logistics.lua` registers the versioned FluxUI planner with shared coverage, reservations, target rules and temporary acquisition rows. FluxUI owns activity mode, preset and counting policy. | Verify current owner surfaces, live bank withdrawals and provider handover. |
+| REQ-25–26 | Superseded by Flowcraft's own estimates and graph. The old `AuctionatorDisplay.lua` remains in the comparison fixture and is absent from both manifests. | The embedded replacement is covered by REQ-17–20 and REQ-27. |
+| REQ-29–30, 33–34 | `UI.lua`, `Logistics.lua`, `Procurement.lua` and `ProcurementVendor.lua` wire Shopping, per-material and grouped quotes, observed depth, bank and vendor acquisition, and bag receipt credit. | Verify current live mixed-price buys, grouped receipts, partial Create and vendor timing. |
+| REQ-31–32 | `ClassicProfessions.lua` and the Classic view modules supply the movable shared shell, learned profession tabs, linked books, grouped list, filters, favorites and tracked recipes. | Verify click, switch, close, tracker and controller interactions on MoP Classic, TBC Anniversary and Classic Era/SoD. |
+| REQ-35 | `NetworkInventory.lua`, `NetworkRecipes.lua`, `NetworkCrafting.lua`, `NetworkOrders.lua` and `NetworkUI.lua` expose account stock, recorded recipes, priorities, cooldowns, assigned work and procurement. | Verify an end-to-end live route across characters and inventory providers. Full route economics and recurring policies remain in the backlog. |
+| REQ-36 | `CraftOutput*.lua`, `Catalog.lua` and `Graph.lua` separate guaranteed, possible and observed yield and retain evidence by recipe, item variant, crafter and build. | Recheck exact live results and specialization refresh. Unsupported recipes, unqualified variants and unknown bonuses retain their native or evidence-limited paths. |
+
+### Additional loaded behavior
+
+- **Auction sale summaries.** `AuctionSales.lua` batches notices for 60 seconds and updates matching totals with seller invoice evidence. `auction_sales_test.lua` exercises both full and partial stacks. Live delivery and invoice timing remain open. [Auction sale evidence](CLIENT_EVIDENCE.md#auction-sale-chat)
+- **Account stock and mail.** `NetworkFollowup.lua` and `NetworkOrders.lua` track staged, sent, delivered and unresolved work. They support exact attachment handling and compatible material batches through FluxUI. [Account milestone status](BACKLOG.md)
+- **Mailbox storage.** `MailStorage.lua` tracks account parcels and expiration, `MailStorageTransfer.lua` assembles renewals, and `MailStorageUI.lua` provides the bank grid. The 100-parcel desktop fixture bounds a cold scan to four parcels per slice. Twenty consecutive inbox events produce one 100-header pass with zero attachment rereads. Idle mailboxes perform zero inbox scans. Live checks are pending for deposit, pickup, interrupted renewal, crafting delivery, ordinary mail alongside storage, controller navigation and frame time. [Client evidence](CLIENT_EVIDENCE.md#mailbox-storage)
+- **Input and language.** Flowcraft settings use in-context controls and saved preferences. The load fixture expects no separate Blizzard Settings category. Addon-owned text uses the English catalog, with client-localized labels where available. Custom controller input, complete translations and localized layout still need qualification.
+- **Earlier brief acceptance.** Local craft plans exclude unqualified alt stock. Account requests use their own eligible routing path. The workbench detects Skillet, Skillet-Classic and Advanced Trade Skill Window and offers a manual Flowcraft entry. Live coexistence and layout still need qualification. The current requirements specify embedded estimates and a 5% modeled cut. [Requirements](REQUIREMENTS.md)
+
+### Current desktop and package checks
+
+- Lua 5.1.5 parsed every production and fixture Lua file through `Tools/Test.ps1`. All 81 addon suites and the separate catalog adapter fixture passed. The source and test hashes held steady during the final run.
+- The standalone scale fixture passed on Lua 5.4.6. It exercised 1,636 learned recipes, a 121-card plan and a 2,500-job history. A modeled 30-minute idle sequence with 360 notifications triggered zero draft rebuilds and zero graph paints. The fixture uses Lua's `utf8` library and needs Lua 5.3 or later.
+- Five archives were built in a temporary directory. Each contained its TOC and 70 declared Lua files. All five passed the packaged client-gate and simulated-load fixture.
+
+### FluxUI integration checks
+
+The addon suite passed its installed-owner integration fixture. Eleven of twelve separate FluxUI fixtures passed, covering policy, the membership UI, junk protection, auction stacks, temporary auction rows, auction depth, vendor dispatch and tracked mail. The owner follow-up fixture failed at its secure-click exact-conversion assertion. That check remains open.
+
+### Native acceptance
+
+This audit used source, desktop fixtures and existing client observations. The recorded Forever craft, procurement and input observations and the logged Era tool checks are scoped to their observed versions. Native acceptance of the current build remains open for Retail Create, Classic craft lifecycle, controller input, bank withdrawals, newer purchase and recovery paths, and an account request through final delivery. [Client evidence](CLIENT_EVIDENCE.md)
+
+## Character-specific craft output
+
+Account crafting tests compare a preferred route that needs an unpriced purchase with a specialist who can complete the chain from shared stock. The preview and account order both use the fully stocked route where it is available. Tests cover nested alternatives, known quotes, and release of stock reserved by rejected routes. Optional alternatives have a separate search budget so the chosen route and the next requirement retain their normal limits.
+
+Account crafting tests also reuse a guaranteed intermediate surplus across two branches of the same queue. They check the combined delivery, separate displayed requirements and release of tentative allocations from a cyclic branch. A queued intermediate can draw on carried items and craft the remainder. When two different recipes supply the same item, the queue can use both supported recipes for the planned casts.
+
+The recipe catalog stores the native range, the crafter's guaranteed minimum and any verified upper limit. It updates saved specializations for the current character after relevant spell, quest and trait changes. The stock icon and tooltip use the same resolver as Flowcraft and Account stock. Queue validation checks the current recipe's output before submission. Profit and material requirements use the minimum, following Auctionator's installed Retail and Classic price calculations. The installed Skillet reference uses the recipe range midpoint for its generic quantity and supports manual adjustments.
+
+The Season of Discovery fixtures cover Mixology and Master of Transmutation, including generic consumable items and Ahn'Qiraj flasks. Other fixtures cover Burning Crusade spellbook specializations, Forever Master Chef, modern Multicraft with the active reagent allocation and bonus quantities with no published cap. Retail's Flowcraft overlay uses the selected native recipe and shows verified per-craft output for native-only item previews. See [craft output source evidence](CLIENT_EVIDENCE.md#character-specific-craft-output) for scope and remaining in-game verification.
+
+The quality preview fixture changes the live native outcome, displays its exact hyperlink, prices the guaranteed amount and clears the previous link when the transaction closes. It exercises missing allocations, inexact quotes and a predicted tier with no guaranteed quality. The existing native and Account stock paths retain their ownership and context checks.
+
+Claimed Retail order fixtures cover the exact order, spell, selected quality and Concentration context. Missing order links leave the quantity display available. The linkless transmutation fixtures cover all five original recipe eras, Alchemy opener ranks, recipe and output mismatches, alternate Living Steel recipes and shared outputs from Mining and Jewelcrafting.
+
+The queue hover uses the current character's verified recipe yield and the remaining casts for the finished item. Intermediate casts stay in cast progress. The tooltip flags a difference from the accepted plan and shows an alt's last recorded per-craft yield when available.
+
+Native, Flowcraft and Account stock output tooltips list the last matching main output and captured supplemental items or currency. First-craft rewards have their own label. The receipt test covers both arrival orders, operation-ID isolation, duplicate packets and two identical immediate crafts. Receipt updates leave the planning catalog revision intact.
+
+Personal rank history matches the selected recipe, typed rank and exact item link. The fixtures cover a shared item ID across ranks, different modifiers at one rank, late byproducts and native batches with one or several exact variants. The salvage fixtures cover a native result icon without a stock tooltip, the exact selected input, the learned Retail refinement and Hearty Cooking recipes, and the five-input Classic bag actions.
+
+Recipe-priority tooltips show guaranteed output and verified active or inactive mastery. An alt's specialization is labeled as last recorded. When manual priority and readiness are equal, comparable recipes prefer fewer casts and a stronger guaranteed yield. A verified specialization can break a further tie when the tied crafters have comparable evidence. Saved reagent-specific Multicraft chances remain informational.
+
+A matched single-craft receipt adds a separate observed quantity to Native Professions, Flowcraft and Account stock. The desktop fixture tests player and recipe identity, modern quality variants, legacy chat, deduplication, interruptions, batches and foreign books. Prices and planning guarantees come from the recipe profile and remain independent of the recorded receipt.
+
+Retail's native claimed order uses the local crafter's order operation. The order and customer views stay separate from personal observations. Personal salvage samples use the selected input and retain grouped item and currency receipts. The Retail archive includes the workbench, guaranteed-yield queue, and native Create handoff. A recipe with an unknown Multicraft maximum uses one execution at a time and waits for Blizzard's main result and a matching bag count. Quality-dependent Account stock requests use the established native confirmation. Live acceptance is pending.
+
+Classic output rules use the profession skill line while catalog and queue IDs continue to use the original identity. The SoD regression replays the saved Artisan Alchemy record for Flask of Ancient Knowledge. With Mixology active, the recipe shows `2–5` per cast, and Flowcraft charts and queued orders use two guaranteed flasks per cast.
+
+## Account inventory and enchant follow-up
+
+**All Characters** opens from the bag header. **Account stock** searches eligible holdings and can split a request across characters, starting with the smallest holdings. Baganator exposes Account stock in its character picker. These views read the current FluxUI inventory provider and report stock location and freshness. FluxUI's pending button shows the next pickup or delivery step. The Blizzard UI source mirror is a development reference.
+
+Flowcraft uses recorded recipes to discover alternate crafters. Crafter ordering considers direct reagent coverage, output yield and cooldown. Account stock excludes expired or unverified shipments.
+
+Build 0.2.136-dev adds an item and craft filter, an account-wide tradeskill list, and a saved priority number for each character. The craft preview shows recorded materials, intermediate crafts, and estimated purchase costs. Eligible account materials take priority for account craft orders in the Flowcraft queue. The Retail companion records the request and hands off to Blizzard's recipe window for crafting, with a carried-output check and explicit completion. Retail material purchasing still uses the player's normal vendor or Auction House workflow. [Retail professions API](https://raw.githubusercontent.com/Gethe/wow-ui-source/live/Interface/AddOns/Blizzard_APIDocumentationGenerated/TradeSkillUIDocumentation.lua) [Forever professions API](https://raw.githubusercontent.com/Gethe/wow-ui-source/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/TradeSkillUIDocumentation.lua)
+
+Requests retain source and recipient across logins. The assigned source can add an exact local Flowcraft order or prepare its native mail recipient. A linked material request is checked against the live crafting shortage, whose progress continues to depend on observed stock.
+
+The live Forever check confirmed that Process applied an enchant and reduced the queue on 0.2.80-dev. The user also confirmed the ready Enchant reminder in 0.2.81-dev. In 0.2.82-dev, Enchant starts Blizzard's targeting cursor when no target is selected, including when started from the FluxUI reminder.
+
+The 0.2.84-dev account views introduced item grids. The active Blizzard bag exposes All Characters without Baganator. Baganator's character picker can open the exact selected character's recipe view. The selected-provider directory folds proven historical Forever aliases without merging separate worlds.
+
+Reagent planning compares known yields, cooldowns, eligible stock and transfers. A Flowcraft requirement can show linked request status or suggest recorded stock on a qualified character. The pending button distinguishes the local sender or recipient's task from an instruction to switch characters.
+
+At an open mailbox, FluxLogistics prepares eligible whole stacks and sends the draft after verifying the recipient and attachments. Blizzard's acknowledgement advances the request to Sent and routes the pending reminder to the recipient.
+
+FluxUI's built-in tracker resolves Forever's native full recipient names to one account profile. The companion restock display reads unobserved Network deliveries separately from observed inbox stock and its existing item-based mail collection targets.
+
+Mailbox updates reconcile exact tracked envelopes before preparing outgoing mail. A parcel observed on the recipient can recover a missed send acknowledgement, and normal receipt still requires verified inventory evidence.
+
+Auto-send revisits the active sender's eligible work while the mailbox is open when carried stock or the native send form becomes ready. Before submission, FluxUI verifies the exact attachment against the original stack using live carried slots, including clients that keep the original stack locked in its bag slot. A short series of retries handles native mail readiness delays. The pending Send mail action stays on the mailbox during those delays. A saved stage can resume when the original unchanged stack is verified in the sender's bags. Submitted drafts advance on a matching acknowledgement.
+
+FluxLogistics automatically collects verified incoming deliveries while the mailbox is open. The sender's parcel reference, recipient, attachment and live carried increase settle the request and refresh FluxUI's pending button. Native attachment clicks and the Inbox autoloot shortcut share the same receipt checks. Tracked deliveries keep their receipt history.
+
+A confirmed send completes the sender's leg. The pending button shows a 30-second character handoff when the next step belongs to another character. Clicking it revalidates the target, current action and deadline, then opens Blizzard's Game Menu. Choose its Log Out button and select the named character. Pickup and return work stays in the shared request.
+
+Source requests point to the character bank, mailbox, Warband bank or carried bags. The pending button asks for the remaining quantity from storage first. After a live carried count confirms the materials, the existing exact-stack mail procedure can run. Clients that report a dedicated reagent slot include it in carried counts and send verification.
+
+Shift-click an item in Baganator's cached alt backpack or character bank to request a quantity. The quantity picker derives Max from that character and location and checks it again when submitting. The fallback All Characters has a compact roster and an adjoining inventory pane with Bags, Bank and Mail views. It uses the selected inventory provider and shows Warband on clients that report it.
+
+Baganator's backpack toolbar opens a compact Mail view for the character shown in that backpack. It follows character changes and closes with its host. The standalone roster highlights the selected character, reveals off-page selections, and positions the roster and stock panes together beside the bag when screen space allows.
+
+## Client performance audit, 29 November 2026
+
+Build 0.2.72-dev scopes player cast and conversion listeners to the work they handle, skips crafting recovery when there is no unresolved craft, and skips catalog removal scans when there are no recorded removals. Live queue operations reuse ordered job indexes. The saved journals are reindexed when job membership or order changes. Unrelated item loads bypass the workbench, while requested item names and exact output prices still refresh.
+
+| Desktop replay | Before | After |
+| --- | ---: | ---: |
+| Receipt enumeration calls across 24 bag and mail pulses with 2,500 closed jobs | 60,024 | 0 |
+| Flowcraft drafts and graph paints for 12 unrelated item loads | 12 each | 0 each |
+| Craft recovery callbacks across 240 background event batches with 3,000 closed jobs | 240 | 0 |
+| Foreign cast events delivered to the craft handler in the unit-filter fixture | 4,800 | 0 |
+| Timed invoice comparisons for 50 seller invoices and 100 pending sales | 5,000 | 50 |
+
+All 37 desktop suites passed. The five release manifests loaded in the Lua 5.1 and 5.4 fixtures. The installed Forever 1.60.1.71139 client reported zero FluxLogistics ticks above 1 ms and zero above 5 ms in each 30-second idle sample, before and after reloading to 0.2.72-dev. Both samples ran in the background with addon windows closed. Live profiling for Retail, MoP Classic, Anniversary and Era was unavailable because those clients had no active game session.
+
 ## Desktop evidence
 
 Run the `Tests/*_test.lua` scripts with Lua from the addon root. Run `lua FluxCraft/Tests/AdaptersCatalog.lua` for the catalog and inventory fixture. The restock integration fixture expects the owner source in sibling `_FluxUI`, or the absolute path to `FluxRestockPolicy.lua` as its first argument. The declared owner interface is documented in [integration and rollback](INTEGRATION.md).
@@ -40,7 +175,7 @@ The master acceptance examples are exercised in `Tests/comparison_test.lua` for 
 | MoP Classic 5.5.4.70631 | Integrated Classic workbench and live Mists TradeSkillFrame row resolution. | Pending native spell-book switching, window restoration, exact Create, event identity, layout and procurement contexts. |
 | Anniversary 2.5.6.70577 | Integrated Classic workbench and live TBC TradeSkillFrame row resolution. | Same checkpoints on the Anniversary executable. |
 | Classic Era 1.15.9.70576 | Integrated Classic workbench and live Vanilla TradeSkillFrame row resolution. | Same checkpoints on the Era executable. |
-| Retail | Disabled at the target gate even if the source TOC is forced to load. FluxUI remains separately supported. | Desktop forced-load regression. |
+| Retail 12.1.5 and 12.1.7 | Expanded local Recipes page, shared planner and per-character queue, native Create handoff and native-only preview. | Desktop load, exact recipe and native selection, queued result reconciliation, Orders and Specializations isolation, and controller-interface fallback passed. In-game placement, controller and physical Create checks are pending. |
 
 Built-in directional navigation covers the native Forever page. The custom graph and Classic workbench have mouse/cursor controls with visible button highlighting, scroll, pan and zoom buttons, and native escape. Controller cursor reachability, UI scale and localized text layout await client checks. Addon-owned text uses English fallback.
 
@@ -48,7 +183,7 @@ No Witchcraft or UIForever session was available during desktop verification. Ac
 
 For procurement acceptance, queue an inexpensive crafting plan with a vendor and an auction material. Verify that the vendor and bank Restock buttons show the queued material until the bag receipt. Open the Auction House and confirm that **Shopping List** shows the outstanding amount. Verify the actual quote and that the resulting mail reduces the remaining buy quantity before collection. Use `/fluxlogistics status` for the provider, queue revision, most recent craft and last acquisition.
 
-## Checkpoint
+## Historical checkpoints
 
 21 November 2026. Build 0.2.30-dev lets the current recipe use Shopping alongside an existing queue. Draft acceptance prepares the exact selected requirement through FluxUI. The saved Cerulean Dye ×5 plan exercised the installed merchant handler in a desktop replay. One `MERCHANT_SHOW` issued five Empty Vials for 18 copper, the simulated bag gain confirmed the receipt and four `MERCHANT_UPDATE` events issued no duplicate. Its ten Frilled Lichen remained an auction requirement. The earlier White Bandit Mask plan is cancelled with no live receipt. Native cross-profession execution, draft shopping and live purchase confirmation remain pending. See [client evidence](CLIENT_EVIDENCE.md).
 

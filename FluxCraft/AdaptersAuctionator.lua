@@ -10,6 +10,8 @@ ns.AuctionatorAdapter = Adapter
 local revision = 0
 local registered = false
 local onUpdate
+local priceUpdateQueued
+local hookedDatabases = setmetatable({}, {__mode = "k"})
 
 local function PublicAPI()
     local auctionator = rawget(_G, "Auctionator")
@@ -58,8 +60,9 @@ local function DistinctLinkQuote(api, itemID, itemLink, price)
     local baseAge = OptionalNumber(api, "GetAuctionAgeByItemID", itemID)
     if baseAge == nil then return false end
     local linkAge = OptionalNumber(api, "GetAuctionAgeByItemLink", itemLink)
-    return linkAge ~= nil and linkAge ~= baseAge
+    local distinct = linkAge ~= nil and linkAge ~= baseAge
         and baseAge == OptionalNumber(api, "GetAuctionAgeByItemID", itemID)
+    return distinct, linkAge
 end
 
 local function HasOnlyDefaultBonusTree(fields, bonusCount)
@@ -103,19 +106,27 @@ local function VariantItemDataReady(itemID)
     return false
 end
 
-local function marketContext(database)
+local function marketContext(database, batch)
+    local realm, faction, region, build
+    if batch and batch.realm then
+        realm, faction, region, build = batch.realm, batch.faction, batch.region, batch.build
+    else
+        realm = GetRealmName and GetRealmName() or "unknown"
+        faction = UnitFactionGroup and UnitFactionGroup("player") or "unknown"
+        region = GetCurrentRegion and GetCurrentRegion() or nil
+        build = ns.state and ns.state.build or nil
+        if batch then batch.realm, batch.faction, batch.region, batch.build = realm, faction, region, build end
+    end
     return {
-        realm = GetRealmName and GetRealmName() or "unknown",
-        faction = UnitFactionGroup and UnitFactionGroup("player") or "unknown",
-        region = GetCurrentRegion and GetCurrentRegion() or nil,
-        build = ns.state and ns.state.build or nil,
+        realm = realm, faction = faction, region = region, build = build,
         database = database,
     }
 end
 
-local function QuoteRecord(api, itemID, itemLink, price, method, variantKey)
+local function QuoteRecord(api, itemID, itemLink, price, variantKey, exact, age, batch)
+    local method = itemLink and "GetAuctionPriceByItemLink" or "GetAuctionPriceByItemID"
     local ageMethod = itemLink and "GetAuctionAgeByItemLink" or "GetAuctionAgeByItemID"
-    local age = OptionalNumber(api, ageMethod, itemLink or itemID)
+    if age == nil then age = OptionalNumber(api, ageMethod, itemLink or itemID) end
     return {
         itemID = itemID,
         itemLink = itemLink,
@@ -131,13 +142,13 @@ local function QuoteRecord(api, itemID, itemLink, price, method, variantKey)
         ageUnit = "days",
         ageUnknown = age == nil,
         stale = false,
-        variantExact = ExactVariant(api, itemLink), -- Database identity at Auctionator's granularity.
-        marketContext = marketContext("Auctionator local price database"),
+        variantExact = exact, -- Database identity at Auctionator's granularity.
+        marketContext = marketContext("Auctionator local price database", batch),
         revision = revision,
     }
 end
 
-function Adapter.GetQuote(itemID, itemLink, identity)
+function Adapter.GetQuote(itemID, itemLink, identity, batch)
     itemID = tonumber(itemID)
     if not itemID or itemID <= 0 then
         return nil, L.invalidItem
@@ -154,12 +165,11 @@ function Adapter.GetQuote(itemID, itemLink, identity)
     if type(itemLink) == "string" and type(api.GetAuctionPriceByItemLink) == "function" then
         local ok, price = pcall(api.GetAuctionPriceByItemLink, caller, itemLink)
         if ok and ValidPrice(price) then
-            local quote = QuoteRecord(api, itemID, itemLink, price, "GetAuctionPriceByItemLink",
-                identity and identity.variantKey)
-            if requireExact then
-                if quote.variantExact == true and DistinctLinkQuote(api, itemID, itemLink, price) then return quote end
-            elseif quote.variantExact ~= false then
-                return quote
+            local exact = ExactVariant(api, itemLink)
+            local usable, age = not requireExact and exact ~= false, nil
+            if requireExact and exact == true then usable, age = DistinctLinkQuote(api, itemID, itemLink, price) end
+            if usable then
+                return QuoteRecord(api, itemID, itemLink, price, identity and identity.variantKey, exact, age, batch)
             end
         end
     end
@@ -171,7 +181,7 @@ function Adapter.GetQuote(itemID, itemLink, identity)
     if not ok or not ValidPrice(price) then
         return nil, L.auctionatorUnknown
     end
-    local quote = QuoteRecord(api, itemID, nil, price, "GetAuctionPriceByItemID")
+    local quote = QuoteRecord(api, itemID, nil, price, nil, nil, nil, batch)
     if type(itemLink) == "string" then
         quote.requestedItemLink = itemLink
         quote.variantExact = false
@@ -264,29 +274,61 @@ function Adapter.SearchList(items)
     return opened, not not forwarded, skipped
 end
 
--- Version 341's public callback fires after scan price processing. It cannot
--- prove any particular item has a current offer, so existing accepted plans
--- keep their captured quote revision until the user explicitly replans.
+local function publishPriceChange()
+    revision = revision + 1
+    if type(onUpdate) == "function" then onUpdate(revision) end
+end
+
+local function queuePriceChange()
+    if priceUpdateQueued then return end
+    priceUpdateQueued = true
+    C_Timer.After(0.15, function()
+        priceUpdateQueued = nil
+        publishPriceChange()
+    end)
+end
+
+local function hookDatabase(auctionator)
+    local db = auctionator.Database
+    if type(db) ~= "table" or type(db.SetPrice) ~= "function" then return false end
+    if not hookedDatabases[db] then hookedDatabases[db] = pcall(hooksecurefunc, db, "SetPrice", queuePriceChange) end
+    return hookedDatabases[db]
+end
+
+local function startDatabaseObserver()
+    local auctionator = rawget(_G, "Auctionator")
+    if type(hooksecurefunc) ~= "function" or not (C_Timer and type(C_Timer.After) == "function") then return false end
+    -- Auctionator 357 has no public database callback. Its full scans, list
+    -- scans and individual price writes all pass through this database method.
+    local hooked = hookDatabase(auctionator)
+    local variables = auctionator.Variables
+    if type(variables) == "table" and type(variables.InitializeDatabase) == "function" then
+        local listening = pcall(hooksecurefunc, variables, "InitializeDatabase", function()
+            if hookDatabase(auctionator) then queuePriceChange() end
+        end)
+        return listening or hooked
+    end
+    return hooked
+end
+
 function Adapter.Start(callback)
     onUpdate = callback
     if registered then return true end
     local api = PublicAPI()
-    if not (api and type(api.RegisterForDBUpdate) == "function") then
-        return false, L.auctionatorMissingCallback
+    if not api then return false, L.auctionatorMissingCallback end
+    local method = api.RegisterForDBUpdate
+    if type(method) == "function" then
+        registered = pcall(method, caller, publishPriceChange)
     end
-    local ok = pcall(api.RegisterForDBUpdate, caller, function()
-        revision = revision + 1
-        if type(onUpdate) == "function" then onUpdate(revision) end
-    end)
-    registered = ok
-    if ok then return true end
-    return false, L.auctionatorFailedCallback
+    if not registered then registered = startDatabaseObserver() end
+    if registered then return true end
+    return false, type(method) == "function" and L.auctionatorFailedCallback or L.auctionatorMissingCallback
 end
 
 function Adapter.QuoteItems(itemIDs)
-    local quotes, missing = {}, {}
+    local quotes, missing, batch = {}, {}, {}
     for _, itemID in ipairs(itemIDs or {}) do
-        local quote, reason = Adapter.GetQuote(itemID)
+        local quote, reason = Adapter.GetQuote(itemID, nil, nil, batch)
         if quote then
             quotes[tonumber(itemID)] = quote
         else
@@ -296,6 +338,64 @@ function Adapter.QuoteItems(itemIDs)
     return quotes, missing
 end
 
+-- Auctionator owns these pricing rows. Scope the replacement to its item
+-- pricing call so other tooltip lines and multi-item tooltips keep their context.
+local function installEssenceTooltip()
+    local auctionator = rawget(_G, "Auctionator")
+    local tips = auctionator and auctionator.Tooltip
+    local config, essences = auctionator and auctionator.Config, ns.Essences
+    local option = config and config.Options and config.Options.AUCTION_TOOLTIPS
+    if not (option and type(config.Get) == "function" and essences
+        and tips and type(tips.ShowTipWithPricingDBKey) == "function" and type(tips.AddAuctionTip) == "function") then return end
+
+    local showPricing, addPrice = tips.ShowTipWithPricingDBKey, tips.AddAuctionTip
+    local item
+    tips.ShowTipWithPricingDBKey = function(tip, keys, link, count, ...)
+        local itemID = (not issecretvalue or not issecretvalue(link)) and type(link) == "string"
+            and tonumber(link:match("item:(%d+)"))
+        local lesser, greater = essences.GetPair(itemID or nil)
+        if not lesser and not item then return showPricing(tip, keys, link, count, ...) end
+        local previous = item
+        item = lesser and {tip = tip, lesser = lesser, greater = greater, id = itemID, count = count} or nil
+        local ok, result = pcall(showPricing, tip, keys, link, count, ...)
+        item = previous
+        if not ok then error(result, 0) end
+        return result
+    end
+    tips.AddAuctionTip = function(tip, price, countText, cannotAuction, ...)
+        if not item or item.tip ~= tip or cannotAuction or not config.Get(option) or not ns.Pricing then
+            return addPrice(tip, price, countText, cannotAuction, ...)
+        end
+        local hoveredLesser = item.id == item.lesser
+        local other = Adapter.GetQuote(hoveredLesser and item.greater or item.lesser)
+        local count = item.count
+        local multiplier = countText and countText ~= "" and (not issecretvalue or not issecretvalue(count))
+            and type(count) == "number" and count > 0 and count < math.huge and count or 1
+        local hovered = (not issecretvalue or not issecretvalue(price)) and ValidPrice(price) and price / multiplier or nil
+        local counterpart = other and other.unitPrice
+        local greater, lesser
+        if hoveredLesser then
+            greater, lesser = counterpart, hovered
+        else
+            greater, lesser = hovered, counterpart
+        end
+        local function add(label, total, unit)
+            local money = ns.Pricing.FormatCopper
+            local text = ValidPrice(total) and money(total) or ns.L.unknown
+            if unit then text = ns.L.essenceAuctionTotal:format(text, money(unit)) end
+            tip:AddDoubleLine(label, text, 1, 0.82, 0, 1, 1, 1)
+        end
+        add(ns.L.essenceAuctionGreater, greater, hoveredLesser and greater and greater / 3)
+        if hoveredLesser then
+            add(ns.L.essenceAuctionLesser, lesser)
+        else
+            add(ns.L.essenceAuctionLesserBatch, lesser and lesser * 3)
+        end
+    end
+end
+
+if not ns.disabled or ns.enchantingTarget then installEssenceTooltip() end
+
 local Market = {}
 ns.MarketAdapter = Market
 
@@ -304,7 +404,7 @@ local function tsmAPI()
     if type(api) == "table" and type(api.GetCustomPriceValue) == "function" then return api end
 end
 
-local function tsmQuote(itemID, itemLink, identity)
+local function tsmQuote(itemID, itemLink, identity, batch)
     local api = tsmAPI()
     if not api then return nil, L.tsmUnavailable end
     local itemString = "i:" .. tostring(itemID)
@@ -325,10 +425,10 @@ local function tsmQuote(itemID, itemLink, identity)
         estimate = true, actualOffer = false, availability = "unknown", ageUnknown = true,
         variantKey = identity and identity.variantKey,
         variantExact = variantSpecific and true or nil,
-        marketContext = marketContext("TradeSkillMaster realm market estimate")}
+        marketContext = marketContext("TradeSkillMaster realm market estimate", batch)}
 end
 
-function Market.GetQuote(itemID, itemLink, provider, allowFallback)
+function Market.GetQuote(itemID, itemLink, provider, allowFallback, batch)
     local identity
     if type(itemLink) == "table" then
         identity = itemLink
@@ -348,9 +448,9 @@ function Market.GetQuote(itemID, itemLink, provider, allowFallback)
     local primary, alternate = Adapter.GetQuote, tsmQuote
     if provider == "tsm" then primary, alternate = tsmQuote, Adapter.GetQuote
     elseif provider ~= "auto" and provider ~= "auctionator" then return nil, L.unknownProvider end
-    local quote, reason = primary(itemID, itemLink, identity)
+    local quote, reason = primary(itemID, itemLink, identity, batch)
     if quote or (provider ~= "auto" and not allowFallback) then return quote, reason end
-    local fallback, why = alternate(itemID, itemLink, identity)
+    local fallback, why = alternate(itemID, itemLink, identity, batch)
     if fallback then
         fallback.fallbackFrom = provider == "auto" and "auctionator" or provider
         fallback.fallbackReason = reason
@@ -360,10 +460,10 @@ function Market.GetQuote(itemID, itemLink, provider, allowFallback)
 end
 
 function Market.QuoteItems(itemIDs, links, provider, allowFallback)
-    local quotes, missing = {}, {}
+    local quotes, missing, batch = {}, {}, {}
     for _, itemID in ipairs(itemIDs or {}) do
         local link = links and (links[itemID] or links[tostring(itemID)])
-        local quote, reason = Market.GetQuote(itemID, link, provider, allowFallback)
+        local quote, reason = Market.GetQuote(itemID, link, provider, allowFallback, batch)
         if quote then quotes[itemID] = quote else missing[itemID] = reason end
     end
     return quotes, missing

@@ -3,7 +3,7 @@
 -- An optional first argument overlays captured versions of these production modules.
 local originalLoad, captured = loadfile, arg[1]
 if captured then
-    local overlay = {Planner = true, Logistics = true, RecipeList = true, RecipeProfit = true, Graph = true, UI = true}
+    local overlay = {Planner = true, Logistics = true, Queue = true, RecipeList = true, RecipeProfit = true, Graph = true, UI = true}
     loadfile = function(path)
         local module = path:match("^FluxCraft/(%a+)%.lua$")
         if overlay[module] then return originalLoad(captured .. "/" .. module .. ".lua") end
@@ -230,9 +230,11 @@ local rowPreviews, rowMaxMS, rowMaxVisits, rowTotalVisits, rowItems = previews, 
 table.sort(durations)
 local p95 = durations[math.ceil(#durations * 0.95)]
 
-local plan, reason = ns.Logistics.Preview({recipeId = rootID, quantity = 1, intent = "additional", choices = deepChoices}, catalog)
+local plan, reason = ns.Logistics.Preview({recipeId = rootID, quantity = 1, intent = "additional", choices = deepChoices,
+    pauseSearch = true}, catalog)
 assert(plan and not plan.diagnostics.bounded, type(reason) == "string" and reason or "large graph planning bounded")
 assert(#plan.tasks == 40)
+assert(plan.diagnostics.visited >= 96, "the former boolean pause must survive the planner's first checkpoint")
 assert(#maxDepthPlans == 1)
 local maxCards, maxLines = 0, 0
 local stats = {}
@@ -253,9 +255,11 @@ for _, dim in ipairs({{260, 300}, {342, 420}, {460, 560}}) do
     graph:Zoom(0.2)
     graph:Zoom(-0.1)
     graph:Fit(true)
-    graph:Toggle(graph.layout[1].path)
-    assert(#graph.layout == 1)
-    graph:Toggle(graph.layout[1].path)
+    local reagent = graph.layout[2]
+    assert(reagent.parent == graph.layout[1] and reagent.foldable)
+    graph:Toggle(reagent.path)
+    assert(#graph.layout == 82 and graph.layout[2].path == reagent.path)
+    graph:Toggle(reagent.path)
     assert(#graph.layout == 121)
     local elapsed = (os.clock() - started) * 1000
     assert(#graph.cards <= math.ceil(dim[2] / (rowStep * smallestScale)) + 3, "graph allocated offscreen cards")
@@ -415,7 +419,56 @@ if not captured then
         "an unfinished search must yield to a newer recipe selection")
 end
 
+local itemEvent = events.GET_ITEM_INFO_RECEIVED
+local unrelated = measure("unrelated item notifications with workbench open", 12, function(index)
+    itemEvent:Fire("OnEvent", "GET_ITEM_INFO_RECEIVED", 999000 + index, true)
+end)
+assert(captured or unrelated == 0, "an unrelated loot item must not invalidate a recipe estimate")
+local waiting = work.preview.rootItemID
+local getItemInfo, itemLoaded = GetItemInfo, false
+GetItemInfo = function(id)
+    if id == waiting then return itemLoaded and "Loaded recipe output" or nil end
+    return getItemInfo(id)
+end
+work.Layout()
+itemLoaded = true
+itemEvent:Fire("OnEvent", "GET_ITEM_INFO_RECEIVED", waiting, true)
+flushWorkspace()
+assert(work.graph.cards[1].name:GetText() == "Loaded recipe output", "requested item labels must still refresh")
+GetItemInfo = getItemInfo
+
 ProfessionsFrame:Hide()
 flushWorkspace()
 local hiddenDrafts, hiddenPrices, hiddenPaints = measure("hidden window notifications", 12, publishIdle)
 assert(hiddenDrafts == 0 and hiddenPrices == 0 and hiddenPaints == 0, "hidden workbench performed visible work")
+
+local history, build = {}, tostring(ns.state.build)
+for id = 1, 2500 do history[id] = {id = id, status = "complete", tasks = {}, requirements = {}} end
+history[2501] = {id = 2501, status = "queued", tasks = {}, requirements = {}}
+local journal = {jobs = history, build = build, nextId = 2502}
+ns.Queue.Initialize({queueByBuild = {[build] = journal}})
+local persistedJobs = journal.jobs
+assert(ns.Queue.SetPaused(2501, true), "fixture must be able to update the active job")
+local journalRetained = persistedJobs == journal.jobs
+assert(captured or journalRetained, "status changes must preserve the persisted journal lists")
+local acquire, receiptVisits = ns.Queue.Acquisitions, 0
+ns.Queue.Acquisitions = function(...)
+    receiptVisits = receiptVisits + 1
+    return acquire(...)
+end
+for _, region in ipairs({"bags", "mail"}) do
+    measure("hidden " .. region .. " pulses with queue history", 12, function()
+        ns:Emit("INVENTORY_CHANGED", ns.InventoryAdapter.GetStatus(), {regions = {[region] = true}})
+    end)
+end
+local lastQueuePaints = queuePaints
+ns:Emit("ACQUISITION_CHANGED", "blocked")
+print(("history 2500 closed jobs: receipt enumeration calls=%d, journal retained=%s, hidden acquisition paints=%d")
+    :format(receiptVisits, tostring(journalRetained), queuePaints - lastQueuePaints))
+assert(captured or receiptVisits == 0 and queuePaints == lastQueuePaints,
+    "bag and mail events must skip closed work and avoid painting the hidden queue")
+if not captured then
+    assert(#ns.Queue.GetOpenJobs() == 1 and #journal.jobs == 2501)
+    assert(ns.Queue.Cancel(2501) and #ns.Queue.GetOpenJobs() == 0 and #journal.jobs == 2501,
+        "closing the final job must refresh the active index while retaining history")
+end

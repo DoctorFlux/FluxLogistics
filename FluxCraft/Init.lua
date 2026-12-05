@@ -1,7 +1,7 @@
 local addonName, FC = ...
 
 FC.name = addonName
-FC.version = "0.2.71-dev"
+FC.version = "0.2.248-dev"
 FC.state = FC.state or { ready = false }
 FC.listeners = FC.listeners or {}
 

@@ -174,6 +174,13 @@ local function selectItem(ctx, pane, itemID)
     error("could not select shopping item " .. itemID)
 end
 
+local function openDraftShopping(ctx)
+    local ui = ctx.ui
+    ui.graphShoppingButton:Fire("OnClick", "RightButton")
+    assert(not ui.menu:IsShown(), "draft Shopping opens directly")
+    return assert(ui.auctionShopping)
+end
+
 local function startQuote(ctx, pane, jobID, quantity)
     if not ctx.quote then rowAction(pane):Fire("OnClick"); ctx.flush() end
     local quote = assert(ctx.quote, "the purchase control must prepare an exact offer")
@@ -194,6 +201,35 @@ local function buy(ctx, pane, jobID, quoteQuantity, purchasedQuantity)
         "each native Buy press may make exactly one authorized purchase")
 end
 
+local function runDuringCraft(target, ownerName, professionName)
+    local ctx = fixture(target, ownerName, professionName)
+    local job = ctx:accept(601, 2)
+    job.status = "running"
+    local exclusive = true
+    ctx.ns.Execution.IsBusy = function() return true end
+    ctx.ns.Execution.BlocksPurchase = function() return exclusive end
+    local pane = assert(ctx:open(false))
+    local action = rowAction(pane, 601)
+    assert(not action.enabled and #ctx.requests == 0)
+    exclusive = false
+    ctx.ns:Emit("EXECUTION_CHANGED")
+    assert(action.enabled and action:GetText() == ctx.ns.L.shoppingFindOffer)
+    action:Fire("OnClick")
+    ctx.flush()
+    assert(startQuote(ctx, pane, job.id, 2) and #ctx.requests == 1 and #ctx.purchases == 0)
+    ctx.liveOffer = {quantity = target == "classic" and 1 or 2, totalCopper = 2}
+    ctx:settleQuote("ready")
+    action:Fire("OnClick")
+    ctx.flush()
+    assert(#ctx.purchases == 1 and job.requirements[1].auctionAwaiting == ctx.liveOffer.quantity
+        and job.status == "running" and ctx.ns.Execution.IsBusy(),
+        "an explicit Buy advances mail coverage during a cast without settling the running job")
+    ctx:close()
+end
+
+runDuringCraft("forever", "AuctionHouseFrame", "ProfessionsFrame")
+runDuringCraft("classic", "AuctionFrame", "TradeSkillFrame")
+
 local function runFallback(target, ownerName, professionName)
     local ctx = fixture(target, ownerName, professionName)
     local job
@@ -201,6 +237,12 @@ local function runFallback(target, ownerName, professionName)
     -- Purchases already acknowledged by the owner remain in transit during a cold inbox.
     job.requirements[1].auctionAwaiting = 3
     ctx.mailKnown = false
+    local nativeItems, nativeFailure = {}
+    FluxAuctionRestock.PrepareLogisticsSearch = function(itemID)
+        nativeItems[#nativeItems + 1] = itemID
+        if nativeFailure then return false, "otherSearch" end
+        return true, "Fixture item " .. itemID
+    end
     local pane = assert(ctx:open(false), "opening the Auction House should show the queue without a profession")
     assert(pane:IsVisible() and pane.parent == UIParent and pane.anchor == ctx.house and not ctx.ui.window:IsVisible()
         and #pane.entries == 9 and not pane.empty:IsShown())
@@ -222,22 +264,46 @@ local function runFallback(target, ownerName, professionName)
     assert(counts["Fixture item 601"] == 8 and counts["Fixture item 609"] == 5,
         "search list must forward all pages with the queue's quantities and leave spending to Auctionator")
     assert(pane:IsVisible() and ctx.house:IsVisible(), "the shopping quantities should stay beside Auctionator results")
-    local openedNative
-    FluxAuctionRestock.PrepareLogisticsSearch = function(itemID)
-        openedNative = itemID
-        return true, "Fixture item " .. itemID
-    end
     rowAction(pane, 609):Fire("OnClick")
-    local one = assert(ctx.searches[2])
-    assert(#one == 1 and one[1].searchString == "Fixture item 609" and one[1].quantity == 5
-        and #ctx.purchases == 0 and #ctx.requests == 0 and not openedNative,
-        "a row forwards its exact amount to Auctionator even when FluxUI also supports native search")
-    Auctionator.API.v1.MultiSearchAdvanced = function() error("Search unavailable") end
+    assert(#nativeItems == 1 and nativeItems[1] == 609 and #ctx.searches == 1
+        and #ctx.purchases == 0 and #ctx.requests == 0,
+        "an individual search uses the native Auction House when Auctionator is installed")
+    nativeFailure = true
     rowAction(pane, 609):Fire("OnClick")
-    assert(openedNative == 609 and #ctx.purchases == 0 and #ctx.requests == 0,
-        "if Auctionator cannot search, that row still prefills the native Auction House search")
+    assert(#nativeItems == 2 and nativeItems[2] == 609 and #ctx.searches == 1
+        and #ctx.purchases == 0 and #ctx.requests == 0 and pane:IsVisible(),
+        "a failed native search keeps the list open without invoking Auctionator")
     ctx:close()
     assert(not pane:IsVisible(), "closing the Auction House must close its shopping list")
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local job = ctx:accept(300, 2)
+    job.requirements[1].estimate = false
+    local nativeSearches = 0
+    FluxAuctionRestock.PrepareLogisticsSearch = function()
+        nativeSearches = nativeSearches + 1
+        return true, "Fixture item 300"
+    end
+    local pane = assert(ctx:open(false))
+    local control = rowAction(pane, 300)
+    assert(startQuote(ctx, pane, job.id, 2))
+    ctx:settleQuote(nil, "noOffer")
+    assert(control.enabled and control:GetText() == ctx.ns.L.shoppingFindOffer)
+    control:Fire("OnClick")
+    assert(ctx.quote and ctx.quote.explicit and ctx.quote.request.maxUnitPrice == 10
+        and #ctx.searches == 0 and nativeSearches == 0 and #ctx.purchases == 0,
+        "a strict capped offer failure retries the managed quote without opening either search view")
+    ctx:settleQuote("ready")
+    control:Fire("OnMouseDown", "LeftButton")
+    ctx:settleQuote(nil, "overCap")
+    control:Fire("OnClick")
+    assert(#ctx.purchases == 0 and #ctx.searches == 0 and nativeSearches == 0,
+        "an invalidated Buy press cannot change the auction tab or spend")
+    buy(ctx, pane, job.id, 2, 2)
+    assert(#ctx.searches == 0 and nativeSearches == 0 and job.requirements[1].auctionAwaiting == 2)
+    ctx:close()
 end
 
 do
@@ -344,7 +410,7 @@ local function runWhileCrafting(target, ownerName, professionName)
     assert(not ui.recipeAuctionator:IsShown(), "recipe search belongs to the Auction House context")
     ui.graphShoppingButton:Fire("OnClick")
     local pane = assert(ui.auctionShopping)
-    assert(pane:IsVisible() and (pane.anchor == _G[professionName] or pane.anchor == ui.classic))
+    assert(pane:IsVisible() and (pane.anchor == _G[professionName] or pane.anchor == ui.classicDock))
     ctx.mail[300] = 1
     assert(ctx:open(true) == pane, "the same shopping window follows the Auction House")
     assert(pane:IsVisible() and ui.graph.frame:IsVisible()
@@ -595,8 +661,7 @@ do
     assert(not ctx:open(true), "a preview without accepted work must not auto-open the detached list")
     ctx.house.left = 240
     ctx.house:SetWidth(1120)
-    ui.graphShoppingButton:Fire("OnClick")
-    local pane = assert(ui.auctionShopping)
+    local pane = openDraftShopping(ctx)
     assert(pane:IsVisible() and #pane.entries == 1 and findItem(pane, 300).quantity == 6
         and rowAction(pane, 300):GetText() == ctx.ns.L.queuePlan and not findItem(pane, 500),
         "a manually opened preview lists the requested non-vendor shortage without accepting jobs")
@@ -658,13 +723,7 @@ local function runDraftPurchase(target, ownerName, professionName)
     local pane = assert(ctx:open(true))
     assert(findItem(pane, 300).quantity == 2 and findItem(pane, 300).entry.job == older)
 
-    ui.graph.cards[1]:Fire("OnClick", "LeftButton")
-    local action
-    for _, control in ipairs(ui.menu.actions) do
-        if control:IsShown() and control:GetText() == ctx.ns.L.shoppingThisCraft then action = control; break end
-    end
-    assert(action, "the selected recipe's output card must offer its own shopping list")
-    action:Fire("OnClick")
+    assert(openDraftShopping(ctx) == pane)
     assert(pane.previewOnly and findItem(pane, 300).quantity == 6 and #ctx.requests == 0,
         "the current recipe must use incoming stock only after existing queue coverage")
     assert(rowAction(pane, 300).enabled and rowAction(pane, 300):GetText() == ctx.ns.L.queuePlan)
@@ -713,6 +772,88 @@ end
 
 runDraftPurchase("forever", "AuctionHouseFrame", "ProfessionsFrame")
 runDraftPurchase("classic", "AuctionFrame", "TradeSkillFrame")
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local ns, jobs = ctx.ns, {}
+    local previousAH, previousTime = C_AuctionHouse, GetTime
+    local books, now = {}, 100
+    for _, id in ipairs({300, 301, 302}) do
+        jobs[id] = ctx:accept(id, 5)
+        books[id] = {complete = true, {itemID = id, quantity = 2, unitPrice = 5},
+            {itemID = id, quantity = 3, unitPrice = 7}}
+    end
+    GetTime = function() return now end
+    C_AuctionHouse = {
+        GetNumCommoditySearchResults = function(itemID) return #books[itemID] end,
+        GetCommoditySearchResultInfo = function(itemID, index) return books[itemID][index] end,
+        HasFullCommoditySearchResults = function(itemID) return books[itemID].complete end,
+    }
+    local pane = assert(ctx:open())
+    local counting, reads = false, {}
+    local directCost, observedPrice = ns.Planner.DirectCost, ns.Logistics.GetObservedAuctionPrice
+    ns.Planner.DirectCost = function(quotes, itemID, ...)
+        if counting then reads[itemID] = (reads[itemID] or 0) + 1 end
+        return directCost(quotes, itemID, ...)
+    end
+    ns.Logistics.GetObservedAuctionPrice = function(itemID, quantity)
+        counting = true
+        local price, seen = observedPrice(itemID, quantity)
+        counting = false
+        return price, seen
+    end
+    local function receive(event, itemID)
+        ctx.events[event]:Fire("OnEvent", event, itemID)
+        ctx.flush()
+    end
+    for _, id in ipairs({300, 301, 302}) do receive("COMMODITY_SEARCH_RESULTS_UPDATED", id) end
+    local function price(id)
+        return assert(findItem(pane, id)).marketPrice
+    end
+    assert(price(300).totalCopper == 31 and price(301).totalCopper == 31 and price(302).totalCopper == 31)
+    local cap = jobs[300].requirements[1].maxTotalPrice
+    reads = {}
+    books[300].complete, books[300][2].unitPrice = false, 9
+    receive("COMMODITY_SEARCH_RESULTS_ADDED", 300)
+    assert(reads[300] == 1 and not reads[301] and not reads[302]
+        and price(300).totalCopper == 37 and not price(300).complete
+        and price(301).totalCopper == 31 and price(302).totalCopper == 31,
+        "repricing the incomplete changed book leaves unchanged Shopping quotes intact")
+    books[300][2].quantity = 1
+    receive("COMMODITY_SEARCH_RESULTS_UPDATED", 300)
+    local unavailable, seen = ns.Logistics.GetObservedAuctionPrice(300, 5)
+    assert(not price(300) and not unavailable and seen and reads[300] == 2,
+        "an observed shortage cannot quote unseen units and can reuse the same missing result")
+    local smaller = assert(ns.Logistics.GetObservedAuctionPrice(300, 2))
+    assert(smaller.totalCopper == 10 and not smaller.complete and reads[300] == 3,
+        "a quantity change reads the same book with the newly requested amount")
+    smaller.totalCopper = -1
+    assert(ns.Logistics.GetObservedAuctionPrice(300, 2).totalCopper == 10,
+        "a returned display quote is separate from cached values")
+    local beyondCap, observed = ns.Logistics.GetProcurementAuctionPrice(301, 5, 6)
+    assert(not beyondCap and observed and price(301).totalCopper == 31 and jobs[300].requirements[1].maxTotalPrice == cap,
+        "an uncapped display quote cannot authorize a capped procurement or change the accepted limit")
+    receive("COMMODITY_PURCHASED", 301)
+    assert(not price(301) and price(302).totalCopper == 31 and #ctx.purchases == 0,
+        "a purchase event invalidates only the matching display book")
+    local scanned = {itemID = 302, commodity = false, offers = {{quantity = 5, total = 47}}, complete = true}
+    FluxAuctionRestock.ScanLogisticsBooks = function(items, complete)
+        assert(#items == 1 and items[1] == 302)
+        complete({[302] = scanned})
+        return true
+    end
+    assert(ns.Logistics.ScanAuctionPrices({itemID = 302, finishedOnly = true}, function(found)
+        assert(found)
+    end))
+    assert(ns.Logistics.GetObservedAuctionPrice(302, 5).totalCopper == 47)
+    scanned.offers[1].total = 49
+    assert(ns.Logistics.GetObservedAuctionPrice(302, 5).totalCopper == 49,
+        "an external scan owner's book keeps its original live-read semantics")
+    now = 221
+    assert(not ns.Logistics.GetObservedAuctionPrice(302, 5), "stale books cannot supply cached display quotes")
+    ctx:close()
+    C_AuctionHouse, GetTime = previousAH, previousTime
+end
 
 do
     local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
@@ -802,8 +943,8 @@ do
     FluxAuctionRestock.ScanLogisticsBooks = function(items, callback)
         local ids = {}
         for _, itemID in ipairs(items) do ids[itemID] = true end
-        assert(ids[200] and ids[300] and not ids[100],
-            "price comparison must scan both an intermediate and the materials to make it")
+        assert(ids[100] and ids[200] and ids[300],
+            "price comparison scans the finished item, the intermediate, and its materials")
         receiveBooks = callback
         return true, "searching"
     end
@@ -815,6 +956,7 @@ do
     ui.auctionPriceButton:Fire("OnClick")
     assert(receiveBooks and not ui.queuePlan.enabled and #ctx.purchases == 0 and #ctx.ns.Queue.GetJobs() == 0)
     receiveBooks({
+        [100] = {itemID = 100, complete = true, commodity = true, offers = {{quantity = 5, unitPrice = 80}}},
         [200] = {itemID = 200, complete = true, commodity = true, offers = {{quantity = 6, unitPrice = 10}}},
         [300] = {itemID = 300, complete = true, commodity = true,
             offers = {{quantity = 1, unitPrice = 2}, {quantity = 20, unitPrice = 40}}},
@@ -854,9 +996,29 @@ do
     assert(ctx.ns.Logistics.ScanAuctionPrices({recipeId = 11, quantity = 2, choices = {[200] = {source = "Buy"}}},
         function(found, incomplete) completed = found and not incomplete end))
     ctx.flush()
-    assert(completed and #batches == 2 and batches[1] == 24 and batches[2] == 6
-        and checked[200] and checked[300] and checked[500] and checked[826] and #ctx.purchases == 0,
-        "a wide live scan prices all reachable materials including the make route for a buy-selected intermediate")
+    assert(completed and #batches == 2 and batches[1] == 24 and batches[2] == 7
+        and checked[100] and checked[200] and checked[300] and checked[500] and checked[826] and #ctx.purchases == 0,
+        "a wide live scan prices the finished output and all reachable materials")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("classic", "AuctionFrame", "TradeSkillFrame")
+    ctx:open(false)
+    local logistics = ctx.ns.Logistics
+    ctx.ns.Network = ctx.ns.Network or {}
+    ctx.ns.Network.CanAuctionItem = function(itemID) return itemID == 610 end
+    local checked, scans
+    FluxAuctionRestock.ScanLogisticsBooks = function(items, callback)
+        assert(#items == 1 and items[1] == 610)
+        scans = (scans or 0) + 1
+        callback({[610] = {itemID = 610, complete = true, commodity = false,
+            offers = {{quantity = 5, total = 20}}}})
+        return true
+    end
+    assert(logistics.ScanFinishedPurchasePrice(610, nil, function(found) checked = found end))
+    assert(checked and scans == 1 and logistics.GetObservedAuctionBook(610).offers[1].quantity == 5)
+    assert(not logistics.ScanFinishedPurchasePrice(610, nil, function() error("a fresh book should be reused") end))
     ctx:close()
 end
 
@@ -973,6 +1135,137 @@ do
     control:Fire("OnClick")
     assert(#ctx.purchases == 1 and ctx.purchases[1].totalCopper == 9 and job.requirements[1].maxTotalPrice == 6,
         "a second deliberate click buys only the displayed live price, leaving the original estimate intact")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local first, second = ctx:accept(610, 1200), ctx:accept(611, 3)
+    local pane = assert(ctx:open(false))
+    local control = pane.primary.action
+    control:Fire("OnClick")
+    local request = startQuote(ctx, pane, first.id, 1200).request
+    assert(request.minQuantity == 1 and request.maxTotalPrice == 12000,
+        "the full shortage uses an aggregate budget when the native owner builds a commodity quote")
+    ctx.liveOffer, ctx.deferConfirmation = {quantity = 650, totalCopper = 5200}, true
+    ctx:settleQuote("ready")
+    control:Fire("OnClick")
+    assert(#ctx.purchases == 1 and pane.itemID == 610 and not ctx.quote,
+        "a submitted partial order cannot prepare a different SKU before confirmation")
+    ctx.confirmPurchase()
+    ctx.flush()
+    assert(startQuote(ctx, pane, first.id, 550) and findItem(pane, 610).incoming == 650)
+    ctx:settleQuote(nil, "noOffer")
+    assert(pane.itemID == 610 and findItem(pane, 610).quantity == 550 and control.enabled
+        and #ctx.purchases == 1 and not ctx.quote,
+        "zero available stock leaves the same button ready to retry the unpaid balance")
+    control:Fire("OnClick")
+    assert(startQuote(ctx, pane, first.id, 550))
+    ctx.liveOffer, ctx.deferConfirmation = {quantity = 550, totalCopper = 5500}, false
+    ctx:settleQuote("ready")
+    control:Fire("OnClick")
+    assert(#ctx.purchases == 2 and findItem(pane, 610).incoming == 1200 and pane.itemID == 611
+        and startQuote(ctx, pane, second.id, 3),
+        "only a confirmed full incoming quantity advances the shared button, with no automatic purchase")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local first, second = ctx:accept(610, 2), ctx:accept(611, 3)
+    local pane = assert(ctx:open(false))
+    startQuote(ctx, pane, first.id, 2)
+    ctx:settleQuote("ready")
+    local misses, retries, oldAfter = 0, {}, C_Timer.After
+    C_Timer.After = function(delay, callback)
+        if delay > 0 then retries[#retries + 1] = callback else oldAfter(delay, callback) end
+    end
+    local prepare = FluxAuctionRestock.PrepareLogistics
+    FluxAuctionRestock.PrepareLogistics = function(request, ...)
+        if request.itemID == 611 and misses < 2 then
+            misses = misses + 1
+            return false, misses == 1 and "otherSearch" or "loading"
+        end
+        return prepare(request, ...)
+    end
+    pane.primary.action:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and pane.itemID == 611 and #ctx.purchases == 1 and not ctx.quote
+        and #retries == 1, "a temporary native auction owner leaves the next lookup pending")
+    for _ = 1, 2 do
+        assert(#retries == 1, "only one retry per visible selection is scheduled")
+        table.remove(retries, 1)()
+        ctx.flush()
+    end
+    assert(pane:IsVisible() and ctx.quote and ctx.quote.request.jobId == second.id and #ctx.purchases == 1,
+        "the next exact offer loads after both transient refusals without another click")
+    ctx:settleQuote("idle", "otherSearch")
+    assert(pane:IsVisible() and not ctx.quote and #retries == 1, "an interrupted lookup also gets a retry")
+    table.remove(retries, 1)()
+    ctx:settleQuote("ready")
+    assert(pane:IsVisible() and pane.primary.action.enabled and #ctx.purchases == 1
+        and pane.primary.action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(3),
+        "the live offer becomes available after an asynchronous interruption")
+    C_Timer.After = oldAfter
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local first, second = ctx:accept(610, 2), ctx:accept(611, 3)
+    local pane = assert(ctx:open(false))
+    startQuote(ctx, pane, first.id, 2)
+    ctx:settleQuote("ready")
+    ctx.deferConfirmation = true
+    pane.primary.action:Fire("OnClick")
+    ctx.flush()
+    ctx.mailKnown = false
+    ctx.confirmPurchase()
+    ctx.flush()
+    assert(pane:IsVisible() and not ctx.quote and #ctx.purchases == 1)
+    ctx.mailKnown = true
+    ctx:inventoryChanged()
+    assert(pane:IsVisible() and pane.itemID == 611 and ctx.quote and ctx.quote.request.jobId == second.id
+        and #ctx.purchases == 1, "the next offer resumes when inventory coverage becomes available again")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local first, second = ctx:accept(610, 2), ctx:accept(611, 3)
+    second.requirements[1].estimate = true
+    second.requirements[1].maxUnitPrice, second.requirements[1].maxTotalPrice = nil, nil
+    local pane = assert(ctx:open(false))
+    startQuote(ctx, pane, first.id, 2)
+    ctx:settleQuote("ready")
+    pane.primary.action:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and pane.itemID == 611 and ctx.quote and ctx.quote.request.jobId == second.id
+        and #ctx.purchases == 1, "the next material with no stored price gets a read-only live offer")
+    ctx.liveOffer = {quantity = 3, totalCopper = 35}
+    ctx:settleQuote("ready")
+    assert(pane.primary.action.enabled and pane.primary.action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(3)
+        and #ctx.purchases == 1, "the unpriced material still needs its own click at the displayed live price")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local recipe = ctx.ns.Catalog.Get(11)
+    recipe.reagents = {{itemID = 4306, quantity = 50}}
+    local function preview() return ctx.ns.Logistics.Preview({recipeId = 11, quantity = 1}) end
+    local first = assert(ctx.ns.Queue.Accept(preview(), preview))
+    local second = assert(ctx.ns.Queue.Accept(preview(), preview))
+    first.requirements[1].maxUnitPrice, second.requirements[1].maxUnitPrice = 12, 12
+    local pane = assert(ctx:open(false))
+    selectItem(ctx, pane, 4306)
+    local request = startQuote(ctx, pane, first.id, 100).request
+    assert(request.groupRevision and request.maxUnitPrice == 12 and request.maxTotalPrice == 1000,
+        "an average budget of 10 can still cover 50 at 8 plus 50 at 12")
+    ctx.liveOffer = {quantity = 100, totalCopper = 1000}
+    buy(ctx, pane, first.id, 100, 100)
+    assert(#ctx.purchases == 1 and first.requirements[1].auctionAwaiting == 50
+        and second.requirements[1].auctionAwaiting == 50)
     ctx:close()
 end
 
@@ -1237,7 +1530,8 @@ do
     ui.Refresh()
     ui.graphShoppingButton:Fire("OnClick")
     local pane = assert(ui.auctionShopping)
-    assert(pane:IsVisible() and findItem(pane, 4306).quantity == 20)
+    assert(pane:IsVisible() and pane.empty:IsVisible() and #pane.entries == 0,
+        "the main Shopping List is empty until the displayed recipe is queued")
     ui.queuePlan:Fire("OnClick")
     ctx.flush()
     assert(ui.auctionShopping == pane and pane:IsVisible() and findItem(pane, 4306).quantity == 20)
@@ -1271,3 +1565,421 @@ runQueue("classic", "AuctionFrame", "TradeSkillFrame", "overCap")
 runQueue("forever", "AuctionHouseFrame", "ProfessionsFrame", "uncertain")
 runQueue("classic", "AuctionFrame", "TradeSkillFrame", "budget")
 print("Queue shopping opens in one window, forwards exact quantities, and limits native purchases to the active plan")
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local ui = ctx.ui
+    ctx.ns.Catalog.Get(11).reagents = {{itemID = 300, quantity = 2}, {itemID = 500, quantity = 1}}
+    ui.quantity:SetText("3")
+    ui.quantity:Fire("OnEnterPressed")
+    ctx.flush()
+    ctx:open(true)
+    local requirementIndex
+    for index, requirement in ipairs(ui.preview.requirements) do
+        if requirement.itemID == 300 then requirementIndex = index; break end
+    end
+    local assignment = {itemID = 300, quantity = 6, covered = 4, remaining = 2}
+    ui.preview.networkSupply = {[assert(requirementIndex)] = assignment}
+    local pane = openDraftShopping(ctx)
+    assert(#pane.entries == 1 and findItem(pane, 300).quantity == 2,
+        "draft shopping offers only the uncovered balance of an alternate-supplied reagent")
+    assignment.covered, assignment.remaining = 6, 0
+    assert(visibleRow(pane, 300)):Fire("OnClick")
+    assert(not findItem(pane, 300),
+        "draft shopping omits materials fully assigned to an alternate")
+    ctx:close()
+end
+
+for _, finish in ipairs({"cancel", "clear", "complete"}) do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local ui = ctx.ui
+    ctx.ns.Catalog.Get(11).reagents = {{itemID = 300, quantity = 2}}
+    ui.quantity:SetText("3")
+    ui.quantity:Fire("OnEnterPressed")
+    ctx.flush()
+    local job = ctx:accept(610, 4)
+    ctx.mail[610] = 1
+    local pane = assert(ctx:open(true))
+    selectItem(ctx, pane, 610)
+    startQuote(ctx, pane, job.id, 3)
+    ctx:settleQuote("ready")
+    local row = assert(visibleRow(pane, 610))
+    assert(row.incoming:GetText() == "1 incoming" and pane.budgetText:GetText() ~= ""
+        and pane.primary.action.enabled and not findItem(pane, 300))
+
+    if finish == "complete" then
+        ctx.mail[610], ctx.stock[610] = 0, 4
+        ctx:inventoryChanged()
+        assert(job.status == "complete")
+    elseif finish == "clear" then
+        assert(ctx.ns.Queue.Clear())
+    else
+        assert(ctx.ns.Queue.Cancel(job.id))
+    end
+    ctx.flush()
+    assert(#ctx.ns.Queue.GetOpenJobs() == 0 and ui.preview and ui.window:IsVisible(),
+        "finishing the last job leaves the recipe preview selected")
+    assert(pane:IsVisible() and pane.empty:IsVisible() and #pane.entries == 0
+        and not row:IsVisible() and not row.entry
+        and pane.budgetText:GetText() == "" and pane.status:GetText() == ""
+        and not pane.primary.action:IsShown() and not pane.primary.action.enabled and not pane.search:IsShown(),
+        "the empty queue clears materials, incoming, budget, quote feedback, and buying controls")
+    assert(openDraftShopping(ctx) == pane and pane.previewOnly and findItem(pane, 300).quantity == 6,
+        "the recipe remains available through its explicit shopping action")
+    ctx:close()
+end
+
+local function runAlternateShopping(target, auctionName, professionName)
+    local ctx = fixture(target, auctionName, professionName)
+    _G[professionName]:Hide()
+    AuctionHouseFrame, AuctionFrame = nil, nil
+
+    local function material(key, recipient, jobID, itemID, quantity, kind)
+        return {itemID = itemID, id = 1, quantity = quantity, kind = kind,
+            requirement = {itemID = itemID, kind = kind}, job = {status = "queued", id = jobID, planRevision = 1},
+            procurementKey = key, procurementRecipient = recipient}
+    end
+    local first = material("first", "Field Tailor", 800, 300, 7, "auction")
+    local second = material("second", "Camp Tailor", 801, 300, 9, "auction")
+    local vendor = material("vendor", "Camp Tailor", 801, 500, 2, "vendor")
+    local otherVendor = material("other-vendor", "Camp Tailor", 802, 500, 2, "vendor")
+    ctx.ns.Logistics.GetAuctionShoppingEntries = function(_, compareVendors)
+        local entries = {first, second}
+        local needs = {}
+        if compareVendors then
+            entries[#entries + 1], entries[#entries + 2] = vendor, otherVendor
+            for _, entry in ipairs({vendor, otherVendor}) do
+                needs[entry] = {toBuy = 2, vendorPreferred = true, vendorCost = 8,
+                    vendorBundleSize = 1, vendorBundlePrice = 4, vendorExactQuantity = true}
+            end
+        end
+        return entries, needs
+    end
+    ctx.ns.Logistics.IsAuctionShoppingEntry = function(entry) return entry.kind == "auction" end
+    ctx.ns.Logistics.GetAuctionNeed = function() end
+    ctx.ns.Procurement = {GetNeed = function(entry) return {toBuy = entry.quantity} end}
+
+    SlashCmdList.FLUXLOGISTICS("shopping")
+    local pane = assert(ctx.ui.auctionShopping)
+    assert(pane:IsVisible() and pane.anchor == UIParent and #pane.entries == 3)
+    assert(pane.rows[1].entry.quantity == 7 and pane.rows[1].recipient:GetText() == "To Field Tailor")
+    assert(pane.rows[2].entry.quantity == 9 and pane.rows[2].recipient:GetText() == "To Camp Tailor")
+    local vendorGroup = pane.rows[3].entry
+    assert(vendorGroup.quantity == 4 and #vendorGroup.members == 2 and vendorGroup.need.vendorCost == 16
+        and pane.rows[3].action:GetText() == "Vendor" and pane.rows[3].recipient:GetText() == "To Camp Tailor",
+        "same-crafter vendor shortages share a shopping row and retain the individual requirements")
+
+    pane.rows[2]:Fire("OnClick")
+    ctx:inventoryChanged()
+    assert(pane.group.key == "second" and pane.entry.job == second.job,
+        "selecting and refreshing a material shared across alts keeps the chosen recipient")
+    SlashCmdList.FLUXLOGISTICS("shopping")
+    assert(not pane:IsVisible())
+    assert(ctx:open(false) == pane and pane:IsVisible() and #pane.entries == 2 and pane.anchor == _G[auctionName])
+    assert(ctx.ui.OpenAuctionShopping(nil, {jobId = second.job.id, id = second.id,
+        itemID = second.itemID, planRevision = second.job.planRevision}))
+    assert(pane.group.key == "second", "the auction entry point can focus a specific alt's requirement")
+    ctx:close()
+end
+
+runAlternateShopping("forever", "AuctionHouseFrame", "ProfessionsFrame")
+runAlternateShopping("classic", "AuctionFrame", "TradeSkillFrame")
+
+
+local function runEmbeddedShopping(target, auctionName, professionName)
+    local secure = hooksecurefunc
+    hooksecurefunc = function(owner, method, callback)
+        if type(owner) == "string" then owner, method, callback = _G, owner, method end
+        local original = assert(owner[method])
+        owner[method] = function(...)
+            original(...)
+            callback(...)
+        end
+    end
+    AuctionHouseFrame, AuctionFrame = nil, nil
+    local ctx = fixture(target, auctionName, professionName)
+    ctx:accept(300, 6)
+    local nextMaterial = ctx:accept(301, 2)
+    _G[professionName]:Hide()
+    local house = CreateFrame("Frame", nil, UIParent)
+    local browse = CreateFrame("Frame", nil, house)
+    local search = CreateFrame("EditBox", nil, house)
+    house.CloseButton = CreateFrame("Button", nil, house)
+    local legacy = auctionName == "AuctionFrame"
+    local resets, listResets, queries = 0, 0, 0
+    if legacy then
+        AuctionFrameBrowse, BrowseName = browse, search
+        BrowseQualitySort, BrowseScrollFrame = CreateFrame("Button", nil, browse), CreateFrame("Frame", nil, browse)
+        BrowseQualitySort:SetHeight(19)
+        BrowseScrollFrame:SetHeight(300)
+        AuctionFrameTab1, BrowseResetButton = CreateFrame("Button", nil, house), CreateFrame("Button", nil, browse)
+        function AuctionFrameTab1:Click() browse:Show() end
+        AuctionFrameBrowse_Search = function() queries = queries + 1 end
+        AuctionFrameBrowse_Reset = function(control)
+            assert(control == BrowseResetButton, "legacy reset needs the native Reset control")
+            resets = resets + 1
+            search:SetText("")
+        end
+    else
+        house.BrowseResultsFrame = browse
+        house.ItemBuyFrame = CreateFrame("Frame", nil, house)
+        house.ItemBuyFrame:Hide()
+        house.BuyTab = {displayMode = {}}
+        function house:SetDisplayMode(mode)
+            browse:SetShown(mode == self.BuyTab.displayMode)
+            self.ItemBuyFrame:SetShown(mode == "item")
+        end
+        local filter = CreateFrame("Button", nil, house)
+        search.left, filter.left = 240, 578
+        search:SetWidth(240)
+        house.SearchBar = {SearchBox = search, FilterButton = filter}
+        browse.searchStarted, house.isDisplayingFavorites = true, true
+        function house:SendBrowseQuery()
+            queries = queries + 1
+            browse.searchStarted, self.isDisplayingFavorites = true, false
+        end
+        function browse:Reset()
+            resets = resets + 1
+            self.searchStarted = false
+        end
+        browse.ItemList = CreateFrame("Frame", nil, browse)
+        browse.ItemList:SetHeight(340)
+        function browse.ItemList:Reset() listResets = listResets + 1 end
+        function house.SearchBar:StartFavoritesSearch()
+            browse.searchStarted, house.isDisplayingFavorites = true, true
+        end
+    end
+    _G[auctionName], ctx.house = house, house
+    ctx.events.AUCTION_HOUSE_SHOW:Fire("OnEvent", "AUCTION_HOUSE_SHOW")
+    ctx.flush()
+    local pane = assert(ctx.ui.auctionShopping)
+    local toggle = assert(ctx.ui.GetNativeAuctionShoppingHost(house).toggle)
+    local anchor = legacy and house.CloseButton or house.SearchBar.FilterButton
+    assert(toggle:GetParent() == house and toggle.points.RIGHT[1] == anchor
+        and toggle:GetText() == ctx.ns.L.closeAuctionShopping and toggle.strata == "DIALOG"
+        and toggle:GetFrameLevel() > anchor:GetFrameLevel(), "the visible toggle sits above native artwork")
+    if not legacy then
+        assert(toggle:GetWidth() == 90, "the toggle fits inside Forever's search strip")
+        search:SetWidth(270)
+        ctx.flush()
+        assert(toggle.points.RIGHT[1] == house.CloseButton, "a narrow search strip uses the title fallback")
+        search:SetWidth(240)
+        ctx.flush()
+        assert(toggle.points.RIGHT[1] == anchor)
+    end
+    assert(pane:IsVisible() and pane:GetParent() == browse and pane.anchor == house
+        and pane.points.TOPLEFT[1] == (legacy and BrowseQualitySort or browse.ItemList)
+        and pane.points.BOTTOMRIGHT[1] == (legacy and BrowseScrollFrame or browse.ItemList),
+        "embedded Shopping List anchors follow the native results columns and list")
+    assert(pane.shoppingStyle == (legacy and "legacy" or "modern") and not pane.close:IsShown()
+        and not pane.header:IsShown() and pane.auctionColumns:IsShown(),
+        "the embedded list uses Auction House styling and the native window toggle")
+
+    local calls, getShoppingEntries = 0, ctx.ns.Logistics.GetAuctionShoppingEntries
+    ctx.ns.Logistics.GetAuctionShoppingEntries = function(...)
+        calls = calls + 1
+        return getShoppingEntries(...)
+    end
+    local width, height = UIParent:GetSize()
+    local previousSelection, previousRowCount = pane.selectionKey, pane.rowCount
+    local purchaseRequests = #ctx.requests
+    for step = 1, 12 do
+        UIParent:SetSize(width - step * 4, height)
+        ctx.events.DISPLAY_SIZE_CHANGED:Fire("OnEvent", "DISPLAY_SIZE_CHANGED")
+        ctx.events.UI_SCALE_CHANGED:Fire("OnEvent", "UI_SCALE_CHANGED")
+        ctx.flush()
+    end
+    assert(calls == 0 and pane.rowCount == previousRowCount and pane.selectionKey == previousSelection
+        and #ctx.requests == purchaseRequests, "width-only viewport changes keep Shopping entries, selection and requests")
+    UIParent:SetSize(width, height)
+    local list = legacy and BrowseScrollFrame or browse.ItemList
+    local originalHeight = list:GetHeight()
+    list:SetHeight(70)
+    ctx.events.DISPLAY_SIZE_CHANGED:Fire("OnEvent", "DISPLAY_SIZE_CHANGED")
+    ctx.flush()
+    assert(calls == 1 and pane.rowCount == 1 and pane.selectionKey == previousSelection,
+        "shrinking the viewport to one visible Shopping row updates pagination")
+    list:SetHeight(originalHeight)
+    ctx.events.UI_SCALE_CHANGED:Fire("OnEvent", "UI_SCALE_CHANGED")
+    ctx.flush()
+    assert(calls == 2 and pane.rowCount == previousRowCount and pane.selectionKey == previousSelection,
+        "restoring the viewport restores Shopping row capacity and keeps the selected item")
+    ctx.ns.Logistics.GetAuctionShoppingEntries = getShoppingEntries
+
+    pane.rows[1]:Fire("OnClick")
+    ctx.flush()
+    ctx.liveOffer = {quantity = 6, totalCopper = 6}
+    ctx:settleQuote("ready")
+    assert(pane:IsVisible() and pane.selectionKey == 300,
+        "managed offer queries must leave the embedded shopping list visible")
+
+    local prepare = FluxAuctionRestock.PrepareLogistics
+    FluxAuctionRestock.PrepareLogistics = function(request, ...)
+        if request.itemID == 301 then
+            -- The native results can update while Shopping prepares the next offer.
+            search:SetText("managed lookup")
+            if legacy then AuctionFrameBrowse_Search()
+            else house:SendBrowseQuery(search:GetText()) end
+            if legacy then browse.isSearching = true
+            else browse.searchStarted, house.isDisplayingFavorites = true, false end
+            browse:Fire("OnSizeChanged")
+        end
+        return prepare(request, ...)
+    end
+    pane.primary.action:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and pane:GetParent() == browse and pane.selectionKey == 301
+        and ctx.quote and ctx.quote.request.jobId == nextMaterial.id
+        and toggle:GetText() == ctx.ns.L.closeAuctionShopping and #ctx.purchases == 1,
+        "native results updates during the next managed offer keep the embedded list open")
+    FluxAuctionRestock.PrepareLogistics = prepare
+    browse.isSearching, ctx.liveOffer = nil, nil
+    ctx:settleQuote("ready")
+    assert(pane:IsVisible() and pane.primary.action.enabled and #ctx.purchases == 1
+        and pane.primary.action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(legacy and 1 or 2),
+        "the next offer remains available for a separate Buy click")
+
+    browse:Hide()
+    ctx.flush()
+    assert(not pane:IsVisible(), "changing tabs must yield to the native tab")
+    browse:Show()
+    ctx.flush()
+    assert(pane:IsVisible() and pane.selectionKey == 301 and pane.detail,
+        "returning to an idle Buy tab must preserve the selected materials")
+
+    ctx.mailKnown = false
+    FluxAuctionRestock.PrepareLogisticsSearch = function(itemID)
+        assert(itemID == 301)
+        search:SetText("cloth")
+        return true, "cloth"
+    end
+    ctx:inventoryChanged()
+    rowAction(pane, 301):Fire("OnClick")
+    ctx.flush()
+    assert(search:GetText() == "cloth" and pane:IsVisible() and pane:GetParent() == browse
+        and pane.selectionKey == 301 and pane.status:IsVisible(),
+        "preparing a native search from a Shopping row keeps the same material selected in the embedded list")
+    search:SetText("cloth bolt")
+    ctx.flush()
+    assert(pane:IsVisible() and pane:GetParent() == browse, "editing search text keeps the embedded list open")
+    if legacy then
+        house.left, house.top = 320, 820
+        house:SetWidth(960)
+    end
+    if legacy then AuctionFrameBrowse_Search()
+    else house:SendBrowseQuery(search:GetText()) end
+    ctx.flush()
+    assert(pane:IsVisible() and pane:GetParent() == UIParent and pane.selectionKey == 301
+        and pane.anchorSide == (legacy and "below" or "right")
+        and toggle:GetText() == ctx.ns.L.closeAuctionShopping and #ctx.purchases == 1,
+        "a submitted item search reveals native results while keeping the selected Shopping row visible")
+    if not legacy then
+        house:SetDisplayMode("item")
+        ctx.flush()
+        assert(pane:IsVisible(), "opening a result keeps the Shopping List beside the native Buy view")
+        house:SetDisplayMode("sell")
+        ctx.flush()
+        assert(not pane:IsVisible(), "the Sell view yields the Shopping List")
+        house:SetDisplayMode(house.BuyTab.displayMode)
+        ctx.flush()
+        assert(pane:IsVisible() and pane.selectionKey == 301)
+    end
+    search:SetText("")
+    if legacy then AuctionFrameBrowse_Reset(BrowseResetButton)
+    else browse:Reset() end
+    ctx.flush()
+    assert(pane:IsVisible() and pane:GetParent() == browse and pane.selectionKey == 301,
+        "resetting the search returns the list to its embedded layout")
+    ctx.mailKnown = true
+    ctx:inventoryChanged()
+    if legacy then AuctionFrameBrowse_Search()
+    else house:SendBrowseQuery() end
+    ctx.flush()
+    assert(not pane:IsVisible(), "a native category or blank search owns the results even without search text")
+    if legacy then AuctionFrameBrowse_Reset(BrowseResetButton)
+    else browse:Reset() end
+    ctx.flush()
+    assert(pane:IsVisible(), "resetting the native results should restore the shopping list")
+
+    if not legacy then
+        house.SearchBar:StartFavoritesSearch()
+        ctx.flush()
+        assert(not pane:IsVisible(), "explicit native Favorites should take over the results")
+        browse:Reset()
+        ctx.flush()
+        assert(pane:IsVisible())
+    end
+    SlashCmdList.FLUXLOGISTICS("shopping")
+    search:SetText("cloth")
+    search:SetText("")
+    ctx.flush()
+    assert(not pane:IsVisible() and toggle:GetText() == ctx.ns.L.auctionShopping,
+        "a dismissed panel should not reopen on the same visit")
+    search:SetText("previous query")
+    if legacy then AuctionFrameBrowse_Search() else house:SendBrowseQuery() end
+    browse:Hide()
+    ctx.flush()
+    assert(toggle:IsVisible() and not pane:IsVisible(), "the toggle stays available from other auction tabs")
+    local previousResets, previousQueries = resets, queries
+    toggle:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and browse:IsVisible() and search:GetText() == ""
+        and toggle:GetText() == ctx.ns.L.closeAuctionShopping and resets == previousResets + 1
+        and queries == previousQueries and (legacy or listResets == 1),
+        "the toggle clears the native search and returns to Buy without submitting another query")
+    if not legacy then browse.searchStarted = true; browse:Fire("OnSizeChanged"); ctx.flush() end
+    assert(pane:IsVisible(), "a reply to the previous search does not take over the explicitly reopened list")
+    pane.purchaseKey = pane.selectionKey
+    toggle:Fire("OnClick")
+    ctx.flush()
+    assert(not pane:IsVisible() and browse:IsVisible() and toggle:GetText() == ctx.ns.L.auctionShopping)
+    browse:Hide()
+    browse:Show()
+    ctx.flush()
+    assert(not pane:IsVisible(), "closing the list keeps it closed through tab and layout updates")
+    toggle:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and pane.purchaseKey == pane.selectionKey,
+        "opening the list again preserves an unfinished purchase selection")
+    if legacy then AuctionFrameBrowse_Search() else house:SendBrowseQuery() end
+    ctx.flush()
+    assert(not pane:IsVisible() and toggle:GetText() == ctx.ns.L.auctionShopping,
+        "a fresh native search can take over after explicitly reopening Shopping")
+    ctx:close()
+    hooksecurefunc = secure
+    AuctionFrameBrowse, BrowseName, AuctionFrameTab1, BrowseResetButton = nil, nil, nil, nil
+    BrowseQualitySort, BrowseScrollFrame = nil, nil
+    AuctionFrameBrowse_Search, AuctionFrameBrowse_Reset = nil, nil
+end
+
+runEmbeddedShopping("forever", "AuctionHouseFrame", "ProfessionsFrame")
+runEmbeddedShopping("classic", "AuctionFrame", "TradeSkillFrame")
+do
+    AuctionHouseFrame, AuctionFrame = nil, nil
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    _G.ProfessionsFrame:Hide()
+    local house = CreateFrame("Frame", nil, UIParent)
+    house:Hide()
+    house.BrowseResultsFrame = CreateFrame("Frame", nil, house)
+    local search = CreateFrame("EditBox", nil, house)
+    local filter = CreateFrame("Button", nil, house)
+    search.left, filter.left = 240, 578
+    search:SetWidth(240)
+    search:SetText("existing search")
+    house.SearchBar = {SearchBox = search, FilterButton = filter}
+    AuctionHouseFrame, ctx.house = house, house
+    ctx.events.AUCTION_HOUSE_SHOW:Fire("OnEvent", "AUCTION_HOUSE_SHOW")
+    ctx.flush()
+    assert(not ctx.ui.auctionShopping)
+    house:Show()
+    ctx.flush()
+    local toggle = assert(ctx.ui.GetNativeAuctionShoppingHost(house).toggle)
+    assert(toggle:IsVisible() and toggle.points.RIGHT[1] == filter and not ctx.ui.auctionShopping,
+        "a late native show still exposes the toggle during an active search with an empty queue")
+    toggle:Fire("OnClick")
+    ctx.flush()
+    assert(search:GetText() == "" and ctx.ui.auctionShopping:IsVisible() and ctx.ui.auctionShopping.empty:IsVisible())
+    ctx:close()
+end
+
+print("Shopping stays visible during item search and restores its embedded layout after reset")

@@ -49,40 +49,142 @@ end
 assert(compact.cards[1].icon:GetWidth() > compact.cards[2].icon:GetWidth(), "the output icon must remain larger")
 assert(compact.cards[2].cost:GetText() == "coin[1400]  ·  coin[140] ea",
     "manufactured ingredients should show both the route total and its unit cost")
+compact:Zoom(-0.18)
+local graphScale = compact.frame:GetEffectiveScale()
+for index, card in ipairs(compact.cards) do
+    local entry = compact.layout[index]
+    local x, y = card.points.TOPLEFT[3], card.points.TOPLEFT[4]
+    local cardScale = graphScale * compact.zoom
+    assert(card.name:GetEffectiveScale() == cardScale and card.cost:GetEffectiveScale() == cardScale
+        and card.icon:GetEffectiveScale() == cardScale and card:GetHeight() == entry.height
+        and math.abs(x - entry.x) < 0.001 and math.abs(y + entry.y) < 0.001,
+        "zoom must scale the complete card instead of squeezing its text")
+end
+compact:Fit(true)
+assert(compact.cards[2].name:GetEffectiveScale() == graphScale, "resetting zoom must restore the normal card scale")
+
+local deep = {itemID = 1}
+local child = deep
+for index = 2, 24 do
+    child.children = {{itemID = index}}
+    child = child.children[1]
+end
+local deepCards, deepWidth = ns.Graph.Layout(deep, {}, ns.Graph.CompactWidth(176))
+assert(#deepCards == 24 and deepWidth <= 176 and deepCards[24].x + deepCards[24].width <= deepWidth - 12,
+    "deep branches may stop indenting to keep their material cards inside the pane")
+
+local prices = {cost = ("craft cost "):rep(3), compactCost = "Cost 12g", auction = ("auction price "):rep(3),
+    compactAuction = "AH sell ×3 18g"}
+compact:Render(example, {}, {}, nil, nil, nil, "2", prices)
+local compactOutput = compact.cards[1]
+local function measureCaption(text) return #text:GetText() * 6 end
+compactOutput.cost.GetUnboundedStringWidth = measureCaption
+compactOutput.auction.GetUnboundedStringWidth = measureCaption
+compact.frame:SetSize(176, 280)
+assert(compactOutput.cost:GetText() == prices.compactCost and compactOutput.auction:GetText() == prices.compactAuction,
+    "long output captions must preserve totals and sale quantities when the paired price does not fit")
+compact.frame:SetSize(334, 280)
+assert(compactOutput.cost:GetText() == prices.cost and compactOutput.auction:GetText() == prices.auction,
+    "widening the graph must restore both the total and unit price")
+
 Flux = {RestockPolicy = {version = 1, GetVendorPriceEstimate = function(id)
     if id == 300 then return {estimate = true, unitPrice = 2, bundlePrice = 10, bundleSize = 5} end
 end}}
 ns:Emit("RESTOCK_POLICY_CHANGED")
 flush()
-local tooltipLines = {}
-GameTooltip = {
-    SetOwner = function(self, owner) self.owner = owner end,
-    SetItemByID = function() end,
+local graphTooltip = {
+    SetOwner = function(self, owner) self.owner, self.lines = owner, {} end,
+    SetItemByID = function(self, id) self.itemID, self.itemLoads = id, (self.itemLoads or 0) + 1 end,
     IsOwned = function(self, owner) return self.owner == owner end,
-    AddLine = function(_, line) tooltipLines[line] = true end,
+    AddLine = function(self, text) self.lines[#self.lines + 1] = text end,
     Show = function() end,
-    Hide = function() end,
+    Hide = function(self) self.owner = nil end,
 }
-ui.graph.cards[3]:Fire("OnEnter")
-assert(tooltipLines["Vendor est. 5 for coin[10]"] and tooltipLines["From bags"],
-    "vendor pricing and source breakdown must stay accessible on hover")
-local graphTooltip = GameTooltip
-GameTooltip = nil
+local previousShift = IsShiftKeyDown
+GameTooltip = graphTooltip
+for _, shifted in ipairs({false, true}) do
+    IsShiftKeyDown = function() return shifted end
+    for _, card in ipairs(ui.graph.cards) do
+        card:Fire("OnEnter")
+        assert(graphTooltip.owner == card and graphTooltip.itemID == card.entry.node.itemID)
+        local expected = ns.Graph.CraftOutputText(card.entry.node, card.entry.craftOutputs, true)
+        assert(graphTooltip.lines[1] == expected, "only intermediate casts add craft quantities to this tooltip")
+        card:Fire("OnLeave")
+        assert(not graphTooltip.owner)
+    end
+end
+IsShiftKeyDown, GameTooltip = previousShift, nil
 
 do
-    local task = {taskId = "partial", status = "in_flight", executions = 4,
-        completedExecutions = 0, yield = 1, outputQuantity = 4, evidence = {carriedProgress = 2}}
-    local root = {itemID = 100, required = 4, source = "Make", crafts = {{taskId = task.taskId, executions = 4}}}
-    local view = ns.Graph.New(page, GetItemInfo, function() end, function(card)
-        GameTooltip:SetOwner(card)
-    end)
-    view.frame:SetSize(250, 180)
-    view:Render(root, {zoom = 1}, {}, nil, nil, {status = "running", tasks = {task}})
-    GameTooltip, tooltipLines = graphTooltip, {}
-    view:ShowTooltip(view.cards[1])
-    assert(tooltipLines[ns.L.nodeProgress:format(2, 4)] and tooltipLines[ns.L.in_flight],
-        "the graph's tooltip must show two observed outputs while the batch is still settling")
+    local graph, previousStock = ui.graph, stock[300]
+    local card = graph.cards[1]
+    local overCard = true
+    card.IsMouseOver = function() return overCard end
+    GameTooltip = graphTooltip
+    card:Fire("OnEnter")
+    local node, itemLoads = card.entry.node, graphTooltip.itemLoads
+    stock[300] = previousStock + 1
+    ns:Emit("INVENTORY_CHANGED")
+    flush()
+    assert(card.entry.node ~= node and card.entry.node.itemID == node.itemID,
+        "inventory changes rebuild the plan while keeping the same product on the card")
+    assert(graphTooltip.owner == card and graphTooltip.itemLoads == itemLoads,
+        "a stationary hover keeps the same native tooltip without requesting the item again")
+
+    local replacement = {itemID = 601, required = 1, source = "Buy"}
+    graph:Render(replacement, graph.position, graph.collapsed)
+    assert(graphTooltip.owner == card and graphTooltip.itemID == replacement.itemID,
+        "a recycled card under the pointer updates to the newly displayed item")
+    local anotherOwner = {}
+    graphTooltip:SetOwner(anotherOwner)
+    graph:Paint()
+    assert(graphTooltip.owner == anotherOwner and not graph.tooltipCard, "a repaint respects a new tooltip owner")
+
+    card:Fire("OnEnter")
+    overCard = false
+    graph:Paint()
+    assert(not graphTooltip.owner and not graph.tooltipCard, "a moved card closes the tooltip when it leaves the pointer")
+    card.IsMouseOver, GameTooltip, stock[300] = nil, nil, previousStock
+    ui.Refresh()
+end
+
+do
+    local card = ui.graph.cards[1]
+    local node, summary = card.entry.node, ui.preview.summary
+    local context, required = ui.context, node.required
+    local fullValue, optimality, valueKnown = summary.fullValue, summary.optimality, summary.valueKnown
+    local book = {itemID = node.itemID, commodity = true, complete = true,
+        offers = {{quantity = 2, unitPrice = 30}, {quantity = 1, unitPrice = 100}}}
+    local quote = {unitPrice = 30, unit = "item", estimate = true, age = 0}
+    ui.context = {auctionDepth = {[node.itemID] = book}, quotes = {[node.itemID] = quote}}
+    node.required = 2
+    summary.fullValue, summary.optimality, summary.valueKnown = 120, "exact", true
+
+    local lines = {}
+    GameTooltip = setmetatable({AddLine = function(_, ...) lines[#lines + 1] = {...} end}, {__index = graphTooltip})
+    card:Fire("OnEnter")
+    local observedAdvice = ns.L.craftBuyInstead:format("coin[60]", "coin[120]")
+    assert(GameTooltip.itemID == node.itemID and #lines == 1 and lines[1][1] == observedAdvice
+        and lines[1][2] == 1 and lines[1][3] == 0.25 and lines[1][4] == 0.22,
+        "the item tooltip shows the cheaper auction price and craft total in red")
+    card:Fire("OnLeave")
     GameTooltip = nil
+
+    node.required = 3
+    assert(not ui.CraftPurchaseAdvice(node), "the next price tier can make buying more expensive for the full amount")
+    node.required = 2
+    book.complete = false
+    assert(not ui.CraftPurchaseAdvice(node), "incomplete observed depth suppresses cached-price advice")
+    ui.context.auctionDepth = nil
+    assert(ui.CraftPurchaseAdvice(node) == ns.L.craftBuyInsteadEstimate:format("coin[60]", "coin[120]"))
+    quote.ageUnknown = true
+    assert(not ui.CraftPurchaseAdvice(node), "an auction quote of unknown age cannot establish a cheaper purchase")
+    quote.ageUnknown = nil
+    summary.optimality = "bounded"
+    assert(not ui.CraftPurchaseAdvice(node), "a bounded craft plan cannot establish the cheaper route")
+
+    ui.context, node.required = context, required
+    summary.fullValue, summary.optimality, summary.valueKnown = fullValue, optimality, valueKnown
 end
 
 local function pricePair(total, unit)
@@ -94,6 +196,23 @@ local expectedProfit = ns.Pricing.FormatProfit(ui.context.projection.estimatedPr
 assert(ui.planCost:GetText():find("To Craft:", 1, true) and ui.planCost:GetText():find(expectedCost, 1, true))
 assert(ui.planProfit:GetText():find("Profit:", 1, true) and ui.planProfit:GetText():find(expectedProfit, 1, true)
     and ui.planProfit:GetText():find("%%"), "show the after-fee profit and percentage below the material cost")
+do
+    local recipe = ns.Catalog.Get(ui.preview.rootRecipeId)
+    local saved = recipe.outputProfile
+    local count = recipe.yield
+    local plannedOutput = ui.preview.summary.output
+    recipe.outputProfile = {outputMin = count, outputMax = count, possibleOutputMax = count + 1,
+        bonusKnown = true, bonusPossible = true, chance = 0.3, extraMin = 1, extraMax = 1}
+    ui.Refresh()
+    flush()
+    local average = plannedOutput + 0.3 * ui.preview.summary.executions
+    assert(ui.planExpectedDetail and ui.planExpectedDetail:find(ns.L.planExpectedOutput:format(average), 1, true)
+        and ui.preview.summary.output == plannedOutput and ui.planProfit:GetText():find(expectedProfit, 1, true),
+        "the economics tooltip describes the average while the workbench uses the guaranteed profit and plan")
+    recipe.outputProfile = saved
+    ui.Refresh()
+    flush()
+end
 for index = 2, 3 do
     local card = ui.graph.cards[index]
     local node = card.entry.node
@@ -148,7 +267,7 @@ assert(#ui.graph.layout == 1 and ui.graph.cards[1].count:GetText() == "2"
     "a covered stock target must show the item without offering another queue order")
 GameTooltip = graphTooltip
 ui.graph.cards[1]:Fire("OnEnter")
-assert(tooltipLines[ns.L.tooltipStockCoverage:format(2, 0, 0)])
+assert(graphTooltip.itemID == 100)
 GameTooltip = nil
 stock[100] = nil
 ui.quantityType:Fire("OnClick")
@@ -192,9 +311,15 @@ flush()
 assert(ui.window:GetFrameLevel() >= 550, "Auctionator can paint through the workbench")
 assert(AuctionatorCraftingInfoProfessionsFrame:GetAlpha() == 1)
 
+assert(not ui.graph.cards[2].fold, "material cards have no extra button")
+ui.graph.cards[2]:Fire("OnClick", "RightButton")
+assert(#ui.graph.layout == 2 and not ui.menu:IsVisible(), "right-click folds a branch directly")
+ui.graph.cards[2]:Fire("OnClick", "RightButton")
+assert(#ui.graph.layout == 3)
+ui.graph.cards[1]:Fire("OnClick", "LeftButton")
+assert(ui.selectedRecipeId == 11 and not ui.menu:IsVisible())
 ui.graph.cards[2]:Fire("OnClick", "LeftButton")
-assert(ui.menu:IsVisible() and ui.graph.frame:IsVisible(), "source actions should stay on the graph")
-chooseMenu(ns.L.inspectRecipe, true)
+assert(not ui.menu:IsVisible() and ui.graph.frame:IsVisible(), "a producer opens directly without a card menu")
 assert(ui.selectedRecipeId == 22 and ui.preview == nil and page.SchematicForm.selectedID == 11)
 ui.craftOne:Fire("OnClick")
 assert(not ns.directCraft, "a stale click must not craft a different profession's recipe")
@@ -226,7 +351,6 @@ page.SelectRecipe = function(_, info)
     events["Professions.RecipeSelected"](page, visibleNode)
 end
 ui.graph.cards[2]:Fire("OnClick", "LeftButton")
-chooseMenu(ns.L.navigate, true)
 assert(nativeSelectionCount == 1 and page.SchematicForm.selectedID == 22 and ui.selectedRecipeId == 22)
 flush()
 assert(ui.craftOne.enabled and ui.craftAll.enabled and not ns.directCraft, "navigation must not craft")
@@ -239,7 +363,6 @@ events["Professions.RecipeSelected"](page, {recipeID = 11})
 flush()
 visibleNode = nil
 ui.graph.cards[2]:Fire("OnClick", "LeftButton")
-chooseMenu(ns.L.navigate, true)
 assert(nativeSelectionCount == 1 and page.SchematicForm.selectedID == 11 and ui.selectedRecipeId == 22)
 flush()
 assert(not ui.craftOne.enabled and not ui.craftAll.enabled, "a filtered producer remains an inspection")
@@ -248,9 +371,12 @@ Professions = nil
 events["Professions.RecipeSelected"](page, {recipeID = 11})
 flush()
 
-ui.graph:Zoom(0.2)
-assert(ui.graph.zoom > 1)
-ui.fit:Fire("OnClick", "RightButton")
+local previousCtrl, initialZoom = IsControlKeyDown, ui.graph.zoom
+IsControlKeyDown = function() return true end
+ui.graph.frame:Fire("OnMouseWheel", 1)
+IsControlKeyDown = previousCtrl
+assert(ui.graph.zoom > initialZoom, "Ctrl+wheel still zooms the graph")
+ui.graph:Fit(true)
 assert(ui.graph.zoom == 1 and ui.graph.position.zoom == 1)
 ui.graph.cards[2]:Fire("OnClick", "LeftButton")
 ui.queueToggle:Fire("OnClick")
@@ -275,6 +401,7 @@ ns.Catalog.Refresh = function()
     ns.Catalog.Get(33).constraints = {cooldownCharges = 1, maxCooldownCharges = 2, maxExecutions = 1,
         cooldownRechargeAt = 161}
 end
+ui.saved.graphs["33"] = {position = {}, collapsed = {["110"] = true}}
 page.SchematicForm.selectedID = 33
 events["Professions.RecipeSelected"](page, {recipeID = 9999})
 assert(ui.selectedRecipeId == 33 and ui.preview == nil and ui.context == nil,
@@ -282,7 +409,11 @@ assert(ui.selectedRecipeId == 33 and ui.preview == nil and ui.context == nil,
 flush()
 assert(ui.graph.frame:IsVisible() and not ui.listPane)
 assert(ui.preview.rootRecipeId == 33 and ui.preview.inspectionOnly and #ui.graph.layout == 2,
-    "cooling Mooncloth should keep the materials graph")
+    "cooling Mooncloth should show materials even if an older session saved the output as folded")
+local material = ui.graph.cards[2]
+assert(material:IsVisible() and material.entry.node.itemID == 300 and material.count:GetText() == "1",
+    "the Mooncloth graph should show the required reagent and quantity")
+assert(not ui.graph.cards[1].fold, "the output card has no fold button")
 assert(not ui.queuePlan.enabled and not ui.craftOne.enabled and not ui.graph.nextTask,
     "a cooled recipe is inspectable only")
 assert(#wakes == 1 and wakes[1].delay >= 50 and wakes[1].delay < 51,
@@ -352,6 +483,14 @@ page.SchematicForm.selectedID = 11
 events["Professions.RecipeSelected"](page, {recipeID = 11})
 flush()
 assert(ui.graph.cards[1].count:GetText() == "2" and ui.graph.cards[1].count.points.BOTTOMRIGHT[1] == ui.graph.cards[1].icon)
+recipe.outputProfile = {source = "skill", materialSkill = {rank = 42, maxRank = 100}}
+GameTooltip = graphTooltip
+ui.graph.cards[1]:Fire("OnEnter")
+assert(graphTooltip.lines[1]:find(ns.L.craftOutputDraenorRank:format(42, 100), 1, true),
+    "the ordinary FlowCraft record shows the current character's verified production skill")
+ui.graph.cards[1]:Fire("OnLeave")
+GameTooltip = nil
+recipe.outputProfile = nil
 ui.quantity:SetText("10")
 ui.quantity:Fire("OnEnterPressed")
 assert(ui.graph.cards[1].count:GetText() == "10", "the icon must show the full planned output")
@@ -359,11 +498,39 @@ total = ui.preview.summary.fullValue
 assert(ui.graph.cards[1].cost:GetText() == ns.L.outputCost:format(pricePair(total, total / 10)))
 assert(ui.graph.cards[1].auction:GetText() == ns.L.outputAuction:format(pricePair(1000, 100)))
 recipe.yieldMax = 5
+ns.Catalog.Snapshot().revision = ns.Catalog.Snapshot().revision + 1
+ui.quantity:SetText("9")
+ui.quantity:Fire("OnEnterPressed")
+ui.quantity:SetText("10")
+ui.quantity:Fire("OnEnterPressed")
+assert(ui.quantityType:GetText() == ns.L.orderItems and ui.preview.summary.executions == 5
+    and not ui.preview.goal.requestedCasts, "an item order can be fulfilled with five guaranteed casts")
+ui.quantityType:Fire("OnClick")
+assert(ui.menu.actions[2]:GetText() == ns.L.orderCasts)
+ui.menu.actions[2]:Fire("OnClick")
+flush()
+assert(ui.quantityType:GetText() == ns.L.orderCasts and ui.preview.summary.executions == 10
+    and ui.preview.summary.output == 20 and ui.preview.goal.requestedCasts == 10,
+    "the same entry in Casts mode orders ten casts and keeps the selected units")
+ui.quantityType:Fire("OnClick")
+ui.menu.actions[7]:Fire("OnClick")
+flush()
+assert(ui.preview.goal.bonusPolicy == "minimum" and ui.preview.summary.executions == 10,
+    "the bonus preference changes the queue policy without changing the requested count")
+ui.quantityType:Fire("OnClick")
+ui.menu.actions[1]:Fire("OnClick")
+flush()
+ui.quantity:SetText("2")
+ui.quantity:Fire("OnEnterPressed")
+assert(ui.graph.cards[1].count:GetText() == "2–5" and ui.preview.summary.output == 2
+    and ui.preview.summary.executions == 1, "one cast shows its full output range directly on the finished item icon")
 ui.quantity:SetText("5")
 ui.quantity:Fire("OnEnterPressed")
 assert(ui.graph.cards[1].count:GetText() == "6–15" and ui.preview.summary.executions == 3
     and ui.preview.summary.output == 6 and ui.planSummary:find(ns.L.variableYieldPlan, 1, true),
-    "the range must be visible while planning against guaranteed output")
+    "the icon shows the whole batch range while the plan guarantees only the minimum")
+assert(ui.graph.cards[1].craftOutput:IsShown() and ui.graph.cards[1].craftOutput:GetText():find("2–5", 1, true),
+    "the live graph shows the possible amount per cast without changing the guaranteed icon total")
 total = ui.preview.summary.fullValue
 local guaranteedCost = ns.L.outputCost:format(pricePair(total, total / 6))
 local plannedSale = ns.L.outputAuctionQuantity:format(5, pricePair(500, 100))
@@ -371,21 +538,37 @@ assert(ui.graph.cards[1].cost:GetText() == guaranteedCost, "cost per item must u
 assert(ui.graph.cards[1].auction:GetText() == plannedSale, "mark the sale quantity when it differs from output")
 assert(ui.planSaleDetail:find("sale of 5", 1, true) and ui.planSurplusDetail == ns.L.planSurplusValue:format(1),
     "explain which units fund the sale estimate and what the full batch costs cover")
-ui.queuePlan:Fire("OnClick")
-assert(ui.job and ui.graph.cards[1].count:GetText() == "6–15")
-GameTooltip, tooltipLines = graphTooltip, {}
-local acceptedOutput = ui.graph.cards[1].entry.node
-ui.graph.cards[1]:Fire("OnEnter")
-assert(tooltipLines[ns.L.tooltipAcceptedQuantities:format(acceptedOutput.required, acceptedOutput.ownedUsed or 0)],
-    "an accepted graph must show original allocations as plan data")
-for line in pairs(tooltipLines) do
-    assert(not line:find("still to source", 1, true), "accepted tooltips cannot show the original deficit as current")
+GameTooltip = graphTooltip
+ns.Catalog.GetLastNativeCraftBatch = function(id, itemID)
+    if id == recipe.id and itemID == 100 then return {quantity = 8, casts = 2} end
 end
+ui.graph.cards[1]:Fire("OnEnter")
+assert(graphTooltip.lines[1] == ns.L.recipeOutputRange:format("2–5") .. "\n"
+    .. ns.L.craftOutputLastNativeBatch:format(8, 2), "actual native batch output appears below the per-cast forecast")
+ns.Catalog.GetLastNativeCraftBatch = nil
+ui.graph.cards[1]:Fire("OnLeave")
+GameTooltip = nil
+ui.queuePlan:Fire("OnClick")
+assert(ui.job and ui.job.goal.bonusPolicy == "minimum" and ui.job.summary.output == 6
+    and ui.graph.cards[1].count:GetText() == "6–15")
+assert(ui.queueRows[1].line.job == ui.job)
+ui.queueRows[1]:Fire("OnClick", "RightButton")
+assert(ui.menu.actions[2]:GetText():find(ns.L.orderKeepMinimum, 1, true))
+ui.menu.actions[1]:Fire("OnClick")
+assert(ui.job.goal.bonusPolicy ~= "minimum", "an unstarted order can switch to verified bonus output directly in its queue row")
+assert(ui.graph.cards[1].craftOutput:IsShown()
+    and ui.graph.cards[1].craftOutput:GetText() == ns.L.graphRangePerCast:format("2–5"),
+    "the accepted chart keeps the same forecast as its queue tooltip")
+GameTooltip = graphTooltip
+ui.graph.cards[1]:Fire("OnEnter")
+assert(graphTooltip.itemID == 100 and graphTooltip.lines[1] == ns.L.recipeOutputRange:format("2–5"),
+    "hovering the queued output shows the per-cast range used by the chart")
 GameTooltip = nil
 recipe.yieldMax = 9
 ns.MarketAdapter.QuoteItems = function() return {[100] = {unitPrice = 500, unit = "item"}} end
 ui.Refresh()
-assert(ui.graph.cards[1].count:GetText() == "6–15", "saved jobs keep their accepted total yield range")
+assert(ui.graph.cards[1].count:GetText() == "6–27" and ui.job.summary.output == 6,
+    "the live range can refresh while the accepted guaranteed output stays the same")
 assert(ui.graph.cards[1].cost:GetText() == guaranteedCost, "saved jobs display their accepted cost per output")
 assert(ui.graph.cards[1].auction:GetText() == plannedSale, "saved jobs display their accepted auction prices")
 ns.MarketAdapter.QuoteItems = previousQuotes
@@ -403,24 +586,9 @@ local firstNode = {GetData = function() return {recipeInfo = {recipeID = 11, lea
 local secondNode = {GetData = function() return {recipeInfo = {recipeID = 33, learned = true}} end}
 local activeRow = firstNode
 local nativeRow = {GetElementData = function() return activeRow end}
-local tree = {
-    EnumerateEntireRange = function() return ipairs({firstNode, firstNode, secondNode}) end,
-    FindElementDataByPredicate = function(_, predicate)
-        for _, node in ipairs({firstNode, secondNode}) do if predicate(node) then return node end end
-    end,
-}
-TreeDataProviderConstants = {IncludeCollapsed = true}
-page.RecipeList.FilterDropdown = CreateFrame("Button", nil, page.RecipeList)
 page.RecipeList.ScrollBox = {
     FindFrame = function(_, node) return node == activeRow and nativeRow or nil end,
-    GetDataProvider = function() return tree end,
-    ScrollToElementData = function(_, node) assert(node == firstNode) end,
 }
-local selected
-page.OnRecipeSelected = function(_, info, list)
-    assert(list == page.RecipeList)
-    selected = info.recipeID
-end
 host:Show()
 local function menuDescription()
     local menu = {items = {}}
@@ -450,22 +618,11 @@ ui.menu.editor:SetText("Tailoring stock")
 ui.menu.editor:Fire("OnEnterPressed")
 local meta = ui.saved.recipeMeta["11"]
 assert(meta.note == "Keep a bolt for the next craft" and meta.group == "Tailoring stock")
-local filter = menuDescription()
-filter:CreateButton("Native filters")
-for _, hook in ipairs(nativeMenuHooks.MENU_PROFESSIONS_FILTER) do hook(page.RecipeList.FilterDropdown, filter) end
-local groupMenu = filter.items[#filter.items]
-assert(filter.items[1].caption == "Native filters" and groupMenu.caption == ns.L.customGroups)
-assert(groupMenu.items[1].caption == "Tailoring stock" and #groupMenu.items[1].items == 1,
-    "a native Favorites copy must not duplicate a custom group result")
-groupMenu.items[1].items[1].click()
-assert(selected == 11)
+assert(not nativeMenuHooks.MENU_PROFESSIONS_FILTER, "saved recipe groups do not add a filter menu entry")
 local unrelated = menuDescription()
 for _, hook in ipairs(nativeMenuHooks.MENU_PROFESSIONS_RECIPE_LIST_FAVORITE) do hook({}, unrelated) end
 assert(#unrelated.items == 0, "other profession lists retain their native menus")
 ui.ShowNative()
-local fallback = menuDescription()
-for _, hook in ipairs(nativeMenuHooks.MENU_PROFESSIONS_FILTER) do hook(page.RecipeList.FilterDropdown, fallback) end
-assert(#fallback.items == 0, "Native UI fallback keeps Blizzard's Filter menu by itself")
 
 do
     local setup = dofile("Tests/ui_fixture.lua")
@@ -516,9 +673,6 @@ do
     busy = true
     fixture.Execution.IsBusy = function() return busy end
     workbench.graph.cards[2]:Fire("OnClick", "LeftButton")
-    for _, action in ipairs(workbench.menu.actions) do
-        if action:IsShown() and action:GetText() == fixture.L.navigate then action:Fire("OnClick"); break end
-    end
     assert(workbench.selectedRecipeId == 22 and workbench.preview == nil
         and crafting.SchematicForm.selectedID == 11 and nativeWrites == 0,
         "addon navigation changes the selected preview without disturbing an active native craft")
@@ -547,33 +701,8 @@ do
 end
 
 do
-    local fixture = dofile("Tests/ui_fixture.lua")("classic", nil, function(setup)
-        setup.Catalog.Get(11).reagents[1].quantity = 11
-        setup.Catalog.Get(22).yield = 10
-        setup.MarketAdapter.QuoteItems = function()
-            return {[100] = 150000, [200] = 10000, [300] = 60000}
-        end
-    end)
-    local workbench = fixture.UI
-    GameTooltip, tooltipLines = graphTooltip, {}
-    local intermediate = workbench.graph.cards[2]
-    assert(intermediate.entry.node.source == "Mixed")
-    intermediate:Fire("OnEnter")
-    local format = fixture.Pricing.FormatCopper
-    assert(tooltipLines[fixture.L.savings:format(format(-10000), -100 / 11)]
-        and tooltipLines[fixture.L.mixedSavings:format(format(40000), 400 / 11)],
-        "the mixed plan shows its own savings beside the unchanged pure Make comparison")
-    tooltipLines = {}
-    workbench.graph.cards[1]:Fire("OnEnter")
-    for line in pairs(tooltipLines) do
-        assert(not line:find("Selected savings", 1, true), "pure routes need no duplicate comparison")
-    end
-    GameTooltip = nil
-end
-
-do
     local setup = dofile("Tests/ui_fixture.lua")
-    local createFrame, previousEnum = CreateFrame, Enum
+    local createFrame, previousEnum, previousTradeSkillLine = CreateFrame, Enum, GetTradeSkillLine
     CreateFrame = function(kind, ...)
         local widget = createFrame(kind, ...)
         local createTexture = widget.CreateTexture
@@ -613,6 +742,7 @@ do
                 nativePage.RankBar.Fill, nativePage.RankBar.Border = fill, border
             else
                 recipe.legacy, recipe.legacySpellID = true, spellID
+                GetTradeSkillLine = function() return "Fixture Tailoring", rank, cap end
             end
             config.Clients.CurrentProfessionID = function() return currentProfession end
             config.Clients.GetRecipeSkillProgress = function(selected)
@@ -626,8 +756,8 @@ do
         end)
         local workbench, recipe = fixture.UI, fixture.Catalog.Get(11)
         local bar = assert(workbench.recipeSkill, target .. " workbench is missing the recipe skill strip")
-        local anchor = fill or workbench.classicSkillBar
-        local parent = nativePage or workbench.classic
+        local anchor = fill or workbench.classicRank
+        local parent = nativePage or workbench.classicDock
         assert(bar:GetParent() == parent, target .. " header strip belongs to the profession page")
         assert(bar:GetHeight() == (nativePage and 5 or 3), target .. " the header strip must use the client-specific height")
         assert(bar.progress:GetHeight() == bar:GetHeight() and bar.marker:GetWidth() == 2
@@ -820,7 +950,140 @@ do
                 "Runecloth Bag at the reported Forever rank must paint the real yellow threshold band")
         end
     end
-    CreateFrame, Enum = createFrame, previousEnum
+    CreateFrame, Enum, GetTradeSkillLine = createFrame, previousEnum, previousTradeSkillLine
+end
+
+do
+    local oldFlux = Flux
+    local emptyVial = 3371
+    Flux = {RestockPolicy = {version = 1, GetVendorPriceEstimate = function(itemID)
+        if itemID == emptyVial then
+            return {itemID = itemID, unit = "item", source = "vendor", estimate = true,
+                bundleSize = 5, bundlePrice = 18, unitPrice = 18 / 5, provenance = "fixture"}
+        end
+    end}}
+    local fixture = dofile("Tests/ui_fixture.lua")("forever", nil, function(namespace)
+        namespace.Catalog.Get(22).reagents = {{itemID = emptyVial, quantity = 2}}
+        namespace.MarketAdapter.QuoteItems = function()
+            return {[100] = {unitPrice = 6, unit = "item", estimate = true, age = 0},
+                [200] = 90, [emptyVial] = 7}
+        end
+    end)
+    local workbench = fixture.UI
+    local output, vial = workbench.graph.cards[1], workbench.graph.cards[3]
+    assert(vial.entry.node.itemID == emptyVial and vial.entry.node.source == "Vendor"
+        and vial.cost:GetText() == "coin[7]  ·  coin[4] ea",
+        "the vendor vial card shows merchant valuation and a rounded four-copper unit price")
+    assert(output.entry.node.fullValue == 2 * (18 / 5) and workbench.preview.summary.additionalCash == 18,
+        "the main craft echoes the vendor material value while its bundle budget remains intact")
+    assert(workbench.preview.summary.vendorEstimatedComparison,
+        "known vendor terms keep the value comparison available as an estimate")
+    assert(workbench.CraftPurchaseAdvice(output.entry.node)
+        == fixture.L.craftBuyInsteadEstimate:format("coin[6]", "coin[7]"),
+        "known vendor estimates still support a labeled buy-versus-craft comparison")
+    workbench.context.auctionDepth = {[100] = {itemID = 100, commodity = true, complete = true,
+        offers = {{quantity = 1, unitPrice = 5}}}}
+    assert(workbench.CraftPurchaseAdvice(output.entry.node)
+        == fixture.L.craftBuyInsteadEstimate:format("coin[5]", "coin[7]"),
+        "a live auction offer still compares against the estimated vendor cost")
+
+    Flux.RestockPolicy.SupportsExactVendorQuantities = function() return true end
+    Flux.RestockPolicy.GetVendorPriceEstimate = function(itemID)
+        if itemID == emptyVial then
+            return {itemID = itemID, unit = "item", source = "vendor", estimate = true,
+                bundleSize = 5, bundlePrice = 18, unitPrice = 18 / 5,
+                provenance = "fixture", exactQuantity = true}
+        end
+    end
+    local exact, flush = dofile("Tests/ui_fixture.lua")("forever", nil, function(namespace)
+        namespace.Catalog.Get(11).reagents = {{itemID = emptyVial, quantity = 1}}
+        namespace.MarketAdapter.QuoteItems = function() return {[emptyVial] = 7} end
+    end)
+    workbench = exact.UI
+    assert(workbench.preview.requirements[1].quantity == 1 and workbench.preview.summary.additionalCash == 4,
+        "the one-output preview estimates one vial at the merchant")
+    workbench.queuePlan:Fire("OnClick")
+    flush()
+    assert(workbench.job and exact.Queue.GetRequirements(workbench.job)[1].quantity == 1,
+        "accepting one craft keeps the exact quantity on the pending vendor step")
+    assert(workbench.queueRows[1].message == exact.L.queueMaterialStep:format(exact.L.Vendor, 1, GetItemInfo(emptyVial)),
+        "the queue row displays one vial even when the vendor displays a pack of five")
+    Flux = oldFlux
+end
+
+do
+    local originalItemAPI = C_Item
+    local bind, warbound = 2, false
+    local outputLink = "|Hitem:100|h[Fixture item 100]|h"
+    local fixture, settle, _, nativeEvents = dofile("Tests/ui_fixture.lua")("forever", nil, function(namespace)
+        namespace.Catalog.Get(11).outputLink = outputLink
+        C_Item = {
+            GetItemInfo = function(id)
+                if id == 100 then
+                    return GetItemInfo(id), outputLink, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, bind
+                end
+                return GetItemInfo(id)
+            end,
+            IsItemBindToAccountUntilEquip = function(item) return item == outputLink and warbound end,
+        }
+        assert(loadfile("FluxCraft/Network.lua"))("FluxLogistics", namespace)
+    end)
+    local work = fixture.UI
+    local card = work.graph.cards[1]
+    local saleHeight = card:GetHeight()
+    assert(card.auction:IsVisible() and work.planProfit:GetText() ~= "", "bind-on-equip outputs show sale economics")
+    local function refreshBinding()
+        nativeEvents.ITEM_DATA_LOAD_RESULT:Fire("OnEvent", "ITEM_DATA_LOAD_RESULT", 100, true)
+        settle()
+    end
+    for _, value in ipairs({1, 7, 8, 9}) do
+        bind = value
+        refreshBinding()
+        assert(not card.auction:IsShown() and card.cost:IsVisible() and card:GetHeight() < saleHeight
+            and work.planProfit:GetText() == "" and not work.context.projection.estimatedGrossSaleProceeds,
+            "bound outputs retain their craft cost and omit cached auction prices and profit")
+    end
+    bind = 2
+    refreshBinding()
+    assert(card.auction:IsVisible() and card:GetHeight() == saleHeight, "a pooled output card restores sale pricing for BOE")
+    local recipe = fixture.Catalog.Get(11)
+    local count = recipe.yield
+    recipe.outputProfile = {outputMin = count, outputMax = count, possibleOutputMax = count + 1,
+        bonusKnown = true, bonusPossible = true, chance = 0.3, extraMin = 1, extraMax = 1}
+    refreshBinding()
+    local expectedOutput = assert(work.context.projection.expected).output
+    local guaranteedOutput = work.preview.summary.output
+    work.queuePlan:Fire("OnClick")
+    settle()
+    local job = assert(work.job)
+    assert(job.projection and job.projection.estimatedGrossSaleProceeds, "simulate a queued order with a captured sale estimate")
+    local acceptedExpected = assert(job.projection.expected)
+    assert(acceptedExpected.output == expectedOutput and job.summary.output == guaranteedOutput
+        and work.planExpectedDetail == fixture.L.planExpectedQueued .. "\n"
+            .. fixture.Pricing.ExpectedOutputText(job.projection, true),
+        "accepting a plan retains its full-batch yield and price estimate alongside guaranteed output")
+    local savedDetail = work.planExpectedDetail
+    local _, _, _, _, queuedExpected = work.QueueTooltipEconomics({job = job})
+    assert(queuedExpected == savedDetail, "queue hover must retain the saved full-batch expected estimate")
+    local _, _, _, _, groupExpected = work.QueueTooltipEconomics({job = job, jobs = {job, job}})
+    assert(not groupExpected, "a grouped queue line cannot show one member's estimate for the whole group")
+    recipe.outputProfile.chance = 0.6
+    refreshBinding()
+    assert(work.planExpectedDetail == savedDetail, "a later mastery observation cannot rewrite the accepted batch estimate")
+    job.projection.expected = nil
+    refreshBinding()
+    assert(not work.planExpectedDetail, "a saved job without an accepted estimate cannot use a live recipe forecast")
+    job.projection.expected = acceptedExpected
+    warbound = true
+    refreshBinding()
+    local cost, _, profit, sale, boundExpected = work.QueueTooltipEconomics({job = job})
+    assert(not card.auction:IsShown() and not fixture.Pricing.AcceptedJobProjection(job)
+        and cost ~= nil and not profit and sale == false
+        and boundExpected == work.planExpectedDetail
+        and work.planExpectedDetail == fixture.L.planExpectedQueued .. "\n"
+            .. fixture.Pricing.ExpectedOutputText(job.projection, false),
+        "an account-bound recipe output link suppresses previously saved sale economics")
+    C_Item = originalItemAPI
 end
 
 for _, target in ipairs({"forever", "classic", "anniversary", "era"}) do

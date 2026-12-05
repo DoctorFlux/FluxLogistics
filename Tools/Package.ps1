@@ -41,12 +41,16 @@ foreach ($flavor in $targets) {
         if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
             throw "Missing in $flavor package: $trimmed"
         }
-        Copy-Item -LiteralPath $sourceFile -Destination (Join-Path $packageDir $trimmed)
+        $destination = Join-Path $packageDir $trimmed
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+        Copy-Item -LiteralPath $sourceFile -Destination $destination
     }
-    if ($flavor -ne 'retail') {
-        $targetPath = Join-Path $moduleDir 'Target.lua'
-        [IO.File]::AppendAllText($targetPath, "`nif FC.target ~= '$flavor' then FC.disabled = true end`n")
+    $targetPath = Join-Path $moduleDir 'Target.lua'
+    $clientMismatch = "FC.enchantingTarget ~= '$flavor'"
+    if ($interfaces.ContainsKey($flavor)) {
+        $clientMismatch += " or FC.expectedInterface ~= $($interfaces[$flavor])"
     }
+    [IO.File]::AppendAllText($targetPath, "`nif $clientMismatch then FC.enchantingTarget, FC.disabled = nil, true end`n")
 
     $zipPath = Join-Path $targetRoot "FluxLogistics-$flavor.zip"
     Compress-Archive -LiteralPath $packageDir -DestinationPath $zipPath -Force

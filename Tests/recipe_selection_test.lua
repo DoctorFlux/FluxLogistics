@@ -89,13 +89,7 @@ do
         selectNative(info.recipeID)
     end
     producer:Fire("OnClick", "LeftButton")
-    local navigate
-    for _, control in ipairs(work.menu.actions) do
-        if control:IsVisible() and control:GetText() == addon.L.navigate then navigate = control; break end
-    end
-    assert(navigate, "the Flowcraft card must expose its native recipe action")
-    navigate:Fire("OnClick")
-    assert(nativeSelects == 1 and work.selectedRecipeId == 33 and work.preview == nil
+    assert(not work.menu:IsShown() and nativeSelects == 1 and work.selectedRecipeId == 33 and work.preview == nil
         and #planned == before, "the synchronous Blizzard selection echo must not run planning")
     flush()
     assert(#planned == before + 1 and planned[#planned] == 33 and work.preview.rootRecipeId == 33,
@@ -164,8 +158,8 @@ do
         advance(16)
     end
     assert(#started == 2 and #completed == 1 and work.pendingDraft and work.preview == displayed
-        and work.graph.root == displayed.tree and not work.queuePlan.enabled,
-        "the queued refresh must keep the first graph visible until the fresh estimate can be accepted")
+        and work.graph.root == displayed.tree and work.queuePlan.enabled,
+        "the queued refresh keeps the graph visible while Queue can observe current stock")
     advance(48)
     assert(#completed == 2 and not work.pendingDraft and work.preview ~= displayed
         and work.preview.rootRecipeId == 33 and work.context.inventory[300] == 7 and work.queuePlan.enabled,
@@ -220,4 +214,216 @@ do
         "clicking the same native recipe after a failure must retry the preview")
 end
 
-print("Recipe selection coalesces native events without delaying exact queue intent")
+for _, target in ipairs({"forever", "classic"}) do
+    local addon, flush, stock = dofile("Tests/ui_fixture.lua")(target)
+    local work = addon.UI
+    stock[300] = 100
+    work.Refresh()
+    flush()
+    local advance = useFrameClock()
+    local calls, paints, recipePaints, snapshotReads = {}, 0, 0, 0
+    local run, render, renderRecipes = addon.Logistics.Preview, work.graph.Render, work.RenderRecipes
+    local snapshot = addon.Catalog.Snapshot
+    addon.Logistics.Preview = function(args, ...)
+        calls[#calls + 1] = args.quantity
+        return run(args, ...)
+    end
+    addon.Catalog.Snapshot = function(...)
+        snapshotReads = snapshotReads + 1
+        return snapshot(...)
+    end
+    work.graph.Render = function(...)
+        paints = paints + 1
+        return render(...)
+    end
+    work.RenderRecipes = function(...)
+        recipePaints = recipePaints + 1
+        return renderRecipes(...)
+    end
+
+    work.quantityUp:Fire("OnClick", "LeftButton")
+    advance(20)
+    work.quantity:SetText("12")
+    work.quantity:Fire("OnTextChanged", true)
+    advance(20)
+    work.quantityDown:Fire("OnClick", "LeftButton")
+    work.quantity:Fire("OnEnterPressed")
+    assert(#calls == 0 and paints == 0 and work.quantity:GetText() == "11", target .. " quantity work ran inline")
+    advance(120)
+    assert(#calls == 1 and calls[1] == 11 and paints == 1 and recipePaints == 0 and snapshotReads == 0,
+        target .. " must plan and paint only the latest quantity without rebuilding unrelated UI")
+    work.quantity:Fire("OnEnterPressed")
+    assert(#calls == 1, target .. " Enter must reuse the preview for a settled quantity")
+
+    work.quantityUp:Fire("OnClick", "LeftButton")
+    work.queuePlan:Fire("OnClick")
+    assert(work.job and work.job.goal.quantity == 12, target .. " Queue must use the pending edit")
+    advance(200)
+    assert(#addon.Queue.GetJobs() == 1 and work.job.goal.quantity == 12)
+end
+
+do
+    local addon, flush, stock = dofile("Tests/ui_fixture.lua")("forever")
+    local work = addon.UI
+    stock[300] = 100
+    work.Refresh()
+    flush()
+    local advance = useFrameClock()
+    local previous, run = assert(work.preview), addon.Logistics.Preview
+    addon.Logistics.Preview = function(args, ...)
+        if args.pauseSearch then args.pauseSearch(); args.pauseSearch() end
+        return run(args, ...)
+    end
+    work.quantityLast:Fire("OnClick", "LeftButton")
+    advance(100)
+    assert(work.pendingDraft and work.preview == previous and work.graph.root == previous.tree
+        and work.queuePlan.enabled and work.status:GetText() == addon.L.calculatingPlan,
+        "a yielding quantity preview keeps the old graph visible while Queue can use the current quantity")
+    advance(64)
+    assert(not work.pendingDraft and work.preview.goal.quantity == 11 and work.graph.root == work.preview.tree,
+        "the graph switches directly to the completed quantity preview")
+    work.quantityLast:Fire("OnClick", "LeftButton")
+    advance(100)
+    assert(work.pendingDraft and work.queuePlan.enabled)
+    work.queuePlan:Fire("OnClick")
+    assert(work.job and work.job.goal.quantity == 21, "the first Queue click uses the pending quantity")
+    advance(200)
+    assert(#addon.Queue.GetJobs() == 1, "the background preview cannot resubmit the order")
+end
+
+do
+    local addon, work, _, flush, selectNative, _, stock = setup()
+    selectNative(33)
+    stock[300] = 0
+    local quote, price = addon.MarketAdapter.QuoteItems, 5
+    addon.MarketAdapter.QuoteItems = function(...)
+        local quotes = quote(...)
+        quotes[300] = price
+        return quotes
+    end
+    work.saved.choices["33"] = {[300] = {source = "Buy"}}
+    work.quantity:SetText("3")
+    work.Refresh()
+    flush()
+    local old = work.preview
+    assert(old.requirements[1].maxTotalPrice == 15 and work.queuePlan.enabled)
+    price, stock[300] = 7, 1
+    work.queuePlan:Fire("OnClick")
+    local job = assert(work.job, "an older displayed auction estimate must not swallow the first Queue click")
+    assert(job.planRevision ~= old.revision and job.rootRecipeId == 33 and job.goal.quantity == 3
+        and job.requirements[1].quantity == 2 and job.requirements[1].maxTotalPrice == 14
+        and job.reservations["300"] == 1 and job.goal.auctionOnly[300]
+        and work.status:GetText() == addon.L.queueAccepted:format(job.id),
+        "Queue uses current stock and prices and keeps the selected recipe, quantity, and source override")
+    work.queuePlan:Fire("OnClick")
+    assert(#addon.Queue.GetJobs() == 1, "a second click against the accepted view cannot duplicate the job")
+end
+
+do
+    local addon, flush = dofile("Tests/ui_fixture.lua")("classic")
+    local work = addon.UI
+    flush()
+    local quoted, painted = 0, 0
+    local renderRecipes = work.RenderRecipes
+    work.RenderRecipes = function(...)
+        painted = painted + 1
+        return renderRecipes(...)
+    end
+    addon.RecipeProfit.Quote = function(recipe)
+        quoted = quoted + 1
+        return {text = "fixture price " .. recipe.id}
+    end
+    work.classicProfit = nil
+    work.RenderRecipes()
+    flush()
+    assert(quoted >= 2 and painted == 1, "visible quote updates should paint their own rows")
+    for _, row in ipairs(work.recipeRows) do
+        if row:IsVisible() then assert(row.value:GetText() == "fixture price " .. row.record.recipe.id) end
+    end
+end
+
+do
+    local oldLocale, oldItemInfo = GetLocale, GetItemInfoInstant
+    local oldHead, oldChest, oldWrist = INVTYPE_HEAD, INVTYPE_CHEST, INVTYPE_WRIST
+    local function checkCloth(target, locale, profession, cloth, head, chest, wrist, hoodLabel)
+        GetLocale = function() return locale end
+        INVTYPE_HEAD, INVTYPE_CHEST, INVTYPE_WRIST = head, chest, wrist
+        local items = {
+            [7048] = {"Azure Silk Hood", "INVTYPE_HEAD"},
+            [2568] = {"Brown Linen Vest", "INVTYPE_CHEST"},
+            [6238] = {"Brown Linen Robe", "INVTYPE_ROBE"},
+            [4308] = {"Green Linen Bracers", "INVTYPE_WRIST"},
+            [7050] = {"Silk Headband", "INVTYPE_HEAD", "Fixture Native Subsection"},
+            [2996] = {"Bolt of Linen Cloth", ""},
+        }
+        GetItemInfoInstant = function(id)
+            local item = items[id]
+            if not item then return end
+            if id == 2996 then return id, "Trade Goods", cloth, item[2], nil, 7, 0 end
+            return id, "Armor", cloth, item[2], nil, 4, 1
+        end
+        local parent = #cloth .. ":" .. cloth
+        local addon, flush = dofile("Tests/ui_fixture.lua")(target,
+            {perProfession = {[tostring(profession)] = {category = parent}}}, function(context)
+                context.Clients.CurrentProfessionID = function() return profession end
+                context.Clients.ListProfessions = function()
+                    return {{id = profession, skillLineID = 197, name = "Tailoring", rank = 300}}
+                end
+                local recipes = context.Catalog.Snapshot().recipesById
+                for id, item in pairs(items) do
+                    recipes[id] = {id = id, legacy = true, outputKind = "item", outputItemID = id,
+                        name = item[1], yield = 1, learned = true, completeness = "complete",
+                        characterKey = context.state.characterKey, professionId = profession, professionSkillLineID = 197,
+                        reagents = {}, classicGroup = cloth, classicSubgroup = item[3], classicGroupOrder = 1}
+                end
+            end)
+        local work = addon.UI
+        local function painted()
+            local headers, recipes = {}, {}
+            for _, row in ipairs(work.classicVisible) do
+                if row.header then headers[row.key] = row.name else recipes[row.recipe.id] = true end
+            end
+            return headers, recipes
+        end
+        local headers, recipes = painted()
+        for id in pairs(items) do assert(recipes[id], "the saved native Cloth filter still includes every recipe") end
+        assert(headers[parent] == cloth and headers[parent .. head] == hoodLabel
+            and headers[parent .. chest] == chest and headers[parent .. wrist] == wrist,
+            "native Cloth has localized subgroups for verified cloth armor slots")
+        assert(headers[parent .. "Fixture Native Subsection"] == "Fixture Native Subsection"
+            and select(2, addon.RecipeList.CategoryKeys(addon.Catalog.Get(2996))) == nil,
+            "the original native subsection and material bolt grouping remain intact")
+        work.saved.perProfession[tostring(profession)].category = parent .. chest
+        work.Refresh(true)
+        flush()
+        local _, filtered = painted()
+        assert(filtered[2568] and filtered[6238] and not filtered[7048] and not filtered[2996],
+            "the equipment subgroup filter keeps vests and robes together")
+    end
+
+    checkCloth("era", "enUS", 12180, "Cloth", "Head", "Chest", "Wrist", "Hoods")
+    checkCloth("anniversary", "frFR", 26790, "Tissu", "Tête", "Torse", "Poignets", "Tête")
+    GetLocale, GetItemInfoInstant = oldLocale, oldItemInfo
+    INVTYPE_HEAD, INVTYPE_CHEST, INVTYPE_WRIST = oldHead, oldChest, oldWrist
+end
+
+do
+    local fixture = dofile("Tests/ui_fixture.lua")("classic")
+    local catalog = fixture.Catalog.Snapshot()
+    local reads = {}
+    local function name(recipe)
+        reads[recipe.id] = (reads[recipe.id] or 0) + 1
+        return recipe.name
+    end
+    local metadata = {["33"] = {favorite = true, note = "Weekly material", group = "Cooldowns"}}
+    catalog.recipesById[33].professionId = "5"
+    local rows = fixture.RecipeList.Select(catalog, 5,
+        {search = "MOONCLOTH weekly", filter = "favorites", group = "Cooldowns"}, metadata, name)
+    assert(#rows == 1 and rows[1].recipe.id == 33 and rows[1].name == "Mooncloth",
+        "filtering can match across the recipe name and note with a saved string profession ID")
+    assert(reads[33] == 1 and reads[11] == nil, "only read the matched recipe's name once")
+    rows = fixture.RecipeList.Select(catalog, 5, {search = "MATERIAL cooldowns"}, metadata, name)
+    assert(#rows == 1 and rows[1].recipe.id == 33, "search can cross the note and group boundary")
+end
+
+print("Recipe selection and quantity coalesce without delaying exact queue intent")
