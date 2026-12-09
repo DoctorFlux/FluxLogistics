@@ -414,6 +414,17 @@ do
     assert(#actions == 2 and actions[1].status == "uncertain" and actions[2].status == "uncertain"
         and not actions[2].dispatching and not FC.Queue.HasIssuedAcquisition(reloaded)
         and not FC.Queue.CanReplace(reloaded), "all outstanding receipts survive reload and require observation or review")
+    assert(FC.Queue.CanCraftWithAcquisition(reloaded),
+        "uncertain vendor receipts leave unrelated carried craft steps eligible")
+    actions[2].dispatching = true
+    assert(not FC.Queue.CanCraftWithAcquisition(reloaded), "an active supplemental dispatch blocks the craft")
+    actions[2].dispatching, actions[2].status = nil, "issued"
+    assert(not FC.Queue.CanCraftWithAcquisition(reloaded), "an issued supplemental receipt still blocks the craft")
+    actions[2].status, actions[1].kind = "uncertain", "bank"
+    assert(not FC.Queue.CanCraftWithAcquisition(reloaded), "non-vendor acquisitions remain exclusive")
+    actions[1].kind = "vendor"
+    assert(FC.Queue.CanCraftWithAcquisition(reloaded)
+        and FC.Queue.Acquisitions(reloaded)[2] == actions[2], "receipt order and ownership stay intact")
     assert(not FC.Queue.CloseAcquisition(reloaded, thread), "a superseded receipt cannot affect a reloaded order")
     assert(FC.Queue.CloseAcquisition(reloaded, actions[2]) and FC.Queue.GetAcquisition(reloaded) == actions[1])
     assert(FC.Queue.CloseAcquisition(reloaded) and not FC.Queue.GetAcquisition(reloaded))
@@ -1469,6 +1480,143 @@ do
         and receipt.auctionAwaiting == 0 and next(queue.Reserved()) == nil,
         "settling the final mail closes the queue and frees its reservations")
     FC.InventoryAdapter = priorInventory
+end
+
+do
+    local queue = FC.Queue
+    local oldJobs, oldOrders = queue.GetJobs, FC.NetworkOrders
+    local ownedKey, unrelated = "90001", "90002"
+    local selected = {status = "queued", goal = {networkOrderID = 29}, reservations = {[ownedKey] = 8}}
+    local peer = {status = "running", reservations = {[ownedKey] = 3, [unrelated] = 11, [90001] = 90},
+        producedReservations = {[ownedKey] = 4}}
+    local paused = {status = "paused", reservations = {[ownedKey] = 5}}
+    local retired = {status = "complete", reservations = {[ownedKey] = 600}}
+    queue.GetJobs = function() return {selected, peer, paused, retired} end
+    local networkReads, latestExcept = 0
+    FC.NetworkOrders = {GetCarriedSupplyHolds = function(except)
+        networkReads, latestExcept = networkReads + 1, except
+        return {[90001] = except == 29 and 2 or 3, [unrelated] = 13}
+    end}
+    local scoped = queue.Reserved(selected, nil, nil, ownedKey)
+    assert(scoped[ownedKey] == 14 and scoped[unrelated] == nil and scoped[90001] == nil,
+        "single-item reservation does not materialize unrelated item keys")
+    assert(queue.AvailableCount(90001, 20, selected) == 6 and latestExcept == 29,
+        "single-item availability shares the same job and network exclusions")
+    assert(queue.AvailableCount(ownedKey, 20, selected, 31) == 5 and latestExcept == 31,
+        "an explicit network exclusion takes precedence")
+    peer.reservations[ownedKey] = 6
+    assert(queue.AvailableCount(ownedKey, 20, selected) == 3 and networkReads == 4,
+        "an in-place change is observed without waiting for a queue revision")
+    local bulk = queue.Reserved(selected)
+    assert(bulk[ownedKey] == 17 and bulk[unrelated] == 24 and bulk[90001] == 90,
+        "ordinary bulk reservation retains existing legacy key representation")
+    local batch = queue.Reserved(selected, {[paused] = true}, nil, ownedKey)
+    assert(batch[ownedKey] == 12, "a scoped read preserves batch job exclusion")
+    queue.GetJobs, FC.NetworkOrders = oldJobs, oldOrders
+end
+
+do
+    local queue = FC.Queue
+    local oldJobs, oldOrders, oldProcurement = queue.GetOpenJobs, FC.NetworkOrders, FC.Procurement
+    local routes = {{sourceKey = "alt"}}
+    local job = {id = 210, status = "queued", requirements = {
+        {kind = "bank", itemID = 1101, quantity = 2, remaining = 0},
+        {kind = "manual", itemID = 1102, quantity = 6, remaining = 5},
+        {kind = "vendor", itemID = 1103, quantity = 8, remaining = 7},
+    }, networkSupply = {[2] = {routes = routes}, [3] = {routes = routes}}}
+    local peer = {id = 211, status = "queued", requirements = {
+        {kind = "bank", itemID = 1199, quantity = 1},
+    }}
+    queue.GetOpenJobs = function() return {peer, job} end
+    local calls = {}
+    local pending = 5
+    FC.Procurement = nil
+    FC.NetworkOrders = {GetLinkedSupply = function(jobID, requirementID)
+        assert(jobID == job.id, "only the requested job is projected")
+        calls[#calls + 1] = requirementID
+        return {{quantity = pending}}
+    end}
+    local first = queue.GetFirstRequirement(job)
+    assert(first.id == 2 and first.requirement == job.requirements[2] and first.kind == "auction"
+        and first.quantity == 5 and first.networkSupply.remaining == 0 and first.networkSupply.routes == routes,
+        "the first outstanding requirement preserves its manual kind mapping and full pending supply")
+    assert(#calls == 1 and calls[1] == 2, "the first requirement leaves later supply rows untouched")
+    local all = queue.GetRequirements(job)
+    assert(#all == 2 and all[1].requirement == first.requirement and all[2].id == 3
+        and calls[2] == 2 and calls[3] == 3, "the full buyer projection retains later requirements")
+    job.requirements[2].remaining, pending = 0, 3
+    first = queue.GetFirstRequirement(job)
+    assert(first.id == 3 and first.kind == "vendor" and first.networkSupply.remaining == 4,
+        "an in-place receipt immediately selects the next remaining requirement")
+    job.status = "invalidated"
+    assert(queue.GetFirstRequirement(job) == nil and queue.GetFirstRequirement({status = "queued"}) == nil,
+        "invalidated and nonmember jobs have no visible requirement")
+    queue.GetOpenJobs, FC.NetworkOrders, FC.Procurement = oldJobs, oldOrders, oldProcurement
+end
+
+do
+    local queue = FC.Queue
+    local oldJobs = queue.GetOpenJobs
+    local original = {taskId = "t1", status = "pending", executions = 2, remainingExecutions = 2,
+        yield = 1, outputItemID = 1101, recipeId = "original", professionId = 197, inputs = {}}
+    local replacement = copy(original)
+    replacement.recipeId, replacement.dependencies = "replacement", {}
+    local job = {id = 210, status = "queued", requirements = {}, tasks = {original, replacement}}
+    queue.GetOpenJobs = function() return {job} end
+    local _, selected = queue.NextReadyTask(197)
+    assert(selected == replacement and not queue.CanPrepareCraft(job, original),
+        "the last saved task with a duplicate ID retains task lookup priority")
+    job.tasks[2] = nil
+    _, selected = queue.NextReadyTask(197)
+    assert(selected == original and queue.CraftExecutionLimit(job, replacement) == 0,
+        "an in-place replacement is visible on the next readiness check")
+    original.dependencies = {"t2"}
+    assert(not queue.NextReadyTask(197), "a missing prerequisite blocks the standalone task")
+    job.tasks[2] = {taskId = "t2", status = "complete", recipeId = "prerequisite"}
+    _, selected = queue.NextReadyTask(197)
+    assert(selected == original, "a completed prerequisite permits the task through the dependency owner")
+
+    original.dependencies = nil
+    local equalKeys = {__eq = function() return true end}
+    original.taskId, replacement.taskId = setmetatable({}, equalKeys), setmetatable({}, equalKeys)
+    job.tasks = {original, replacement}
+    _, selected = queue.NextReadyTask(197)
+    assert(selected == original and queue.CraftExecutionLimit(job, replacement) == 2,
+        "table task IDs retain raw key identity")
+    original.taskId, replacement.taskId = 24, 24
+    _, selected = queue.NextReadyTask(197)
+    assert(selected == replacement and queue.CraftExecutionLimit(job, original) == 0,
+        "numeric task IDs retain last-match behavior")
+
+    original.taskId = "t1"
+    for _, malformed in ipairs({{}, {taskId = 0 / 0}}) do
+        job.tasks = {original, malformed}
+        assert(not pcall(queue.CanPrepareCraft, job, original) and not pcall(queue.CraftExecutionLimit, job, original),
+            "a nil or NaN saved task key retains the task-map error")
+    end
+    job.tasks = {original}
+    original.dependencies = "legacy"
+    local iterates = pcall(function() for _ in ipairs(original.dependencies) do end end)
+    local prepared, ready = pcall(queue.CanPrepareCraft, job, original)
+    local checked, limit = pcall(queue.CraftExecutionLimit, job, original)
+    assert(prepared == iterates and checked == iterates and (not checked or ready and limit == 2),
+        "non-table dependencies retain the Lua engine's original iterator behavior")
+    local dependencyReads = 0
+    original.dependencies = setmetatable({}, {__index = function(_, key)
+        if key == 1 then
+            dependencyReads = dependencyReads + 1
+            return "missing"
+        end
+    end})
+    local hasDependency = false
+    for _ in ipairs(original.dependencies) do
+        hasDependency = true
+        break
+    end
+    dependencyReads = 0
+    assert(queue.CanPrepareCraft(job, original) == not hasDependency and dependencyReads == (hasDependency and 2 or 0),
+        "virtual dependency entries follow the original ipairs behavior")
+    queue.GetOpenJobs = oldJobs
 end
 
 print("queue tests passed")

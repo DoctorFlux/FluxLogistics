@@ -1,5 +1,5 @@
 local day = 86400
-local workPlanBuilds
+local workPlanBuilds, failWorkPlan
 local now = 1760000000
 local db, inboxes = {}, { Smith = {}, Banker = {} }
 local character, frame, timers, draft, bags, cursor, failPickup, failSend, returns, sends, overflow
@@ -190,7 +190,11 @@ local function login(name)
     if workPlanBuilds then
         local build = ns.MailStoragePacking.BuildMailboxPlan
         ns.MailStoragePacking.BuildMailboxPlan = function(...)
-            workPlanBuilds = workPlanBuilds + 1
+            if workPlanBuilds then workPlanBuilds = workPlanBuilds + 1 end
+            if failWorkPlan then
+                failWorkPlan = nil
+                error("fixture plan failure")
+            end
             return build(...)
         end
     end
@@ -244,6 +248,38 @@ local firstParcel = banker.View().entries[1].id
 assert(banker.GetParcelTiming(firstParcel).expectedReturnAt == original.expiresAt)
 emit("MAIL_CLOSED")
 assert(not banker.Inventory()[1].live, "closed mail stock remains a cached observation")
+
+-- Native inbox updates can move rows or refresh ordinary mail without changing a storage plan.
+workPlanBuilds = 0
+banker = login("Banker")
+openMailbox()
+local savedEntry = banker.View().entries[1]
+local headerReads, attachmentReads = headers, attachments
+inboxes.Banker[1], inboxes.Banker[2] = inboxes.Banker[2], inboxes.Banker[1]
+emit("MAIL_INBOX_UPDATE")
+pulse()
+assert(headers == headerReads + #inboxes.Banker and attachments == attachmentReads
+    and banker.View().entries[1] == savedEntry and workPlanBuilds == 1,
+    "unchanged storage rows keep the work plan after every native header is rechecked")
+inboxes.Banker[1], inboxes.Banker[2] = inboxes.Banker[2], inboxes.Banker[1]
+original.expiresAt = original.expiresAt - 300
+emit("MAIL_INBOX_UPDATE")
+pulse()
+assert(banker.View().entries[1] ~= savedEntry and workPlanBuilds == 2,
+    "a verified change to a storage row replaces the work plan")
+failWorkPlan = true
+original.expiresAt = original.expiresAt - 300
+emit("MAIL_INBOX_UPDATE")
+local planBuilt, planError = pcall(pulse)
+assert(not planBuilt and planError:find("fixture plan failure", 1, true))
+emit("MAIL_INBOX_UPDATE")
+pulse()
+assert(workPlanBuilds == 4, "a failed rebuild retries the latest rows after the next inbox update")
+emit("MAIL_CLOSED")
+openMailbox()
+assert(workPlanBuilds == 5, "a new mailbox session builds its own work plan")
+emit("MAIL_CLOSED")
+workPlanBuilds = nil
 
 now = original.expiresAt - day - 1
 pulse()

@@ -205,6 +205,17 @@ local function newMailButton(backpack)
     return button
 end
 
+local function anchorMailButton(button, point, relative, opposite, x, y)
+    if frameNumber(button, "GetNumPoints") == 1 and button.GetPoint then
+        local current, parent, relativePoint, offsetX, offsetY = button:GetPoint(1)
+        if not (issecretvalue and (issecretvalue(current) or issecretvalue(parent) or issecretvalue(relativePoint)
+            or issecretvalue(offsetX) or issecretvalue(offsetY))) and current == point and parent == relative
+            and relativePoint == opposite and offsetX == x and offsetY == y then return end
+    end
+    button:ClearAllPoints()
+    button:SetPoint(point, relative, opposite, x, y)
+end
+
 local function positionMailButton(backpack, button)
     local manager = backpack.ButtonsManager
     local left = manager and manager.active and manager.active.topLeft
@@ -217,29 +228,33 @@ local function positionMailButton(backpack, button)
     local title = backpack.TitleContainer and backpack.TitleContainer.TitleText or backpack.TitleText
     local titleWidth = frameNumber(title, "GetStringWidth") or math.min(backpackWidth / 2, 200)
     local titleLeft = (frameNumber(title, "GetCenter") or center) - titleWidth / 2
-    button:ClearAllPoints()
     if edge + width + 4 <= titleLeft then
-        button:SetPoint("LEFT", neighbor, "RIGHT", 2, 0)
+        anchorMailButton(button, "LEFT", neighbor, "RIGHT", 2, 0)
     else
         -- Narrow backpacks can still host an adjacent control without covering the title.
         local leftEdge, rightEdge = frameNumber(backpack, "GetLeft"), frameNumber(backpack, "GetRight")
         local screenLeft, screenRight = frameNumber(UIParent, "GetLeft"), frameNumber(UIParent, "GetRight")
         local scale, screenScale = frameNumber(backpack, "GetEffectiveScale"), frameNumber(UIParent, "GetEffectiveScale")
         if not (leftEdge and rightEdge and screenLeft and screenRight and scale and screenScale and screenScale > 0) then
+            button:ClearAllPoints()
             return false
         end
         local offset = (frameNumber(neighbor, "GetTop") or 0) - (frameNumber(backpack, "GetTop") or 0)
         local ratio = scale / screenScale
         if (rightEdge + width + 2) * ratio <= screenRight then
-            button:SetPoint("TOPLEFT", backpack, "TOPRIGHT", 2, offset)
+            anchorMailButton(button, "TOPLEFT", backpack, "TOPRIGHT", 2, offset)
         elseif (leftEdge - width - 2) * ratio >= screenLeft then
-            button:SetPoint("TOPRIGHT", backpack, "TOPLEFT", -2, offset)
+            anchorMailButton(button, "TOPRIGHT", backpack, "TOPLEFT", -2, offset)
         else
+            button:ClearAllPoints()
             return false
         end
     end
-    button:SetSize(width, size)
-    button:SetFrameLevel((frameNumber(neighbor, "GetFrameLevel") or backpack:GetFrameLevel()) + 1)
+    if frameNumber(button, "GetWidth") ~= width or frameNumber(button, "GetHeight") ~= size then
+        button:SetSize(width, size)
+    end
+    local level = (frameNumber(neighbor, "GetFrameLevel") or backpack:GetFrameLevel()) + 1
+    if frameNumber(button, "GetFrameLevel") ~= level then button:SetFrameLevel(level) end
     return true
 end
 
@@ -475,6 +490,7 @@ end
 
 if not FC.disabled and FC.On then
     FC:On("NETWORK_ORDERS_CHANGED", function(_, id)
+        if not attached then return end
         local orders = FC.NetworkOrders
         local order = id and orders.Get and orders.Get(id)
         refreshBadges(order and order.itemID)

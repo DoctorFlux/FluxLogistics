@@ -2186,4 +2186,72 @@ for _, action in ipairs({"craftOne", "craftAll", "queueAll"}) do
         "the complete chain uses one Supreme Power cast and five Ancient Knowledge casts")
 end
 
+do
+    assert(loadfile("Tests/ui_fixture.lua"))()
+    local now = 100
+    GetTime = function() return now end
+    local batch = {total = 6, completed = 1, name = "Test Elixir", secondsPerCraft = 4,
+        cast = {guid = "craft-bar", startTimeMs = 100000, endTimeMs = 104000}}
+    local ns = {Execution = {GetActiveBatch = function() return batch end}}
+    assert(loadfile("FluxCraft/Locale.lua"))("FluxLogistics", ns)
+    assert(loadfile("FluxCraft/CraftBatch.lua"))("FluxLogistics", ns)
+    local owner = ns.CraftBatch
+    local bar = owner.CreateBar(CreateFrame("Frame"))
+    function bar:GetValue() return self.value end
+    local valueWrites, barVisibilityWrites, sparkVisibilityWrites = 0, 0, 0
+    local writeValue, showBar, showSpark = bar.SetValue, bar.SetShown, bar.spark.SetShown
+    function bar:SetValue(value)
+        valueWrites = valueWrites + 1
+        writeValue(self, value)
+    end
+    function bar:SetShown(shown)
+        barVisibilityWrites = barVisibilityWrites + 1
+        showBar(self, shown)
+    end
+    function bar.spark:SetShown(shown)
+        sparkVisibilityWrites = sparkVisibilityWrites + 1
+        showSpark(self, shown)
+    end
+
+    local snapshot = owner.GetProgress()
+    now = 100.04
+    bar:Fire("OnUpdate", 0.04)
+    assert(valueWrites == 0 and bar.value == 1, "the regular visible bar keeps its original cadence")
+    now = 100.08
+    bar:Fire("OnUpdate", 0.04)
+    assert(valueWrites == 1 and bar.value > 1 and bar.value < 2 and bar.spark:IsShown(),
+        "the regular visible bar paints fractional cast progress")
+    assert(owner.GetProgress() ~= snapshot and snapshot.value == 1,
+        "public progress snapshots remain independent of timer refreshes")
+    local expectedText = ns.L.craftBatchCount:format(1, 6) .. "  Test Elixir"
+    assert(bar.caption:GetText() == expectedText and bar.eta:GetText() == owner.GetTimeText(owner.GetProgress()))
+
+    bar:SetWidth(214)
+    bar:Fire("OnUpdate", 0.08)
+    assert(bar.caption:GetText() == ns.L.craftBatchShortCount:format(1, 6),
+        "crossing the compact bar width still changes the caption")
+    assert(valueWrites == 1 and barVisibilityWrites == 0 and sparkVisibilityWrites == 0,
+        "a stable sample avoids writing unchanged fill and visibility")
+
+    batch.completed, batch.waiting = batch.total, true
+    owner.Refresh()
+    assert(bar.value == batch.total and bar.eta:GetText() == ns.L.craftBatchFinishing
+        and not bar.spark:IsShown() and bar:IsShown(), "the receipt wait remains visible immediately")
+    local waitValueWrites, waitSparkWrites = valueWrites, sparkVisibilityWrites
+    bar:Fire("OnUpdate", 0.08)
+    assert(valueWrites == waitValueWrites and sparkVisibilityWrites == waitSparkWrites and barVisibilityWrites == 0,
+        "the receipt wait avoids duplicate fill and visibility writes")
+
+    bar.value, bar.shown, bar.spark.shown = 0, false, true
+    bar.caption:SetText("changed caption")
+    bar.eta:SetText("changed timer")
+    owner.Refresh()
+    assert(bar.value == batch.total and bar:IsShown() and not bar.spark:IsShown()
+        and bar.caption:GetText() == ns.L.craftBatchShortCount:format(6, 6)
+        and bar.eta:GetText() == ns.L.craftBatchFinishing, "refresh repairs widget state changed externally")
+    batch = nil
+    owner.Refresh()
+    assert(not bar:IsShown(), "finishing the owned batch immediately hides the bar")
+end
+
 print("Aggregate craft progress, ETA, native results and Flowcraft handoffs passed")

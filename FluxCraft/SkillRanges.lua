@@ -14,16 +14,18 @@ if FC.disabled then return end
 -- Only the selected profile is decoded, before the workbench uses the lookup.
 local function DecodeRanges(data)
     local result, digits = {}, {}
-    local byte = string.byte
+    local byte, find = string.byte, string.find
     for value = 0, 9 do digits[48 + value] = value end
     for value = 10, 35 do digits[55 + value] = value end
-    for line in string.gmatch(data, "%S+") do
-        for offset = 1, #line, 9 do
-            local a, b, c, d, e, f, g, h, i = byte(line, offset, offset + 8)
+    local first, last = find(data, "%S+")
+    while first do
+        for offset = first, last, 9 do
+            local a, b, c, d, e, f, g, h, i = byte(data, offset, offset + 8)
             local spellID = ((digits[a] * 36 + digits[b]) * 36 + digits[c]) * 36 + digits[d]
             local packed = (((digits[e] * 36 + digits[f]) * 36 + digits[g]) * 36 + digits[h]) * 36 + digits[i]
             result[spellID] = packed
         end
+        first, last = find(data, "%S+", last + 1)
     end
     return result
 end

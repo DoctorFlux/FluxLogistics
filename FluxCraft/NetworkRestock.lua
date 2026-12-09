@@ -241,9 +241,11 @@ function Restock.GetProfile(actor)
 end
 
 function Restock.Value(profile, row, field)
-    local edit = profile.pending[fieldKey(row, field)]
+    local pending = profile.pending
+    local key = fieldKey(row, field)
+    local edit = pending[key]
     if edit then return edit.value, true end
-    return row[field], false, profile.conflicts[fieldKey(row, field)]
+    return row[field], false, profile.conflicts[key]
 end
 
 function Restock.Edit(actor, rowKeyValue, field, value)
@@ -283,27 +285,28 @@ function Restock.Cells(profile, filter, preset)
     local getName = C_Item and C_Item.GetItemNameByID or GetItemInfo
     filter = filter:lower():match("^%s*(.-)%s*$")
     for _, row in ipairs(profile.rows) do
-        local name = row.name or row.itemID and (getName and text(getName(row.itemID)) or FC.L.item:format(row.itemID))
-            or row.tier or row.preset
-        local source = row.chronoboon and L.restockKinds.reagent
-            or row.preset and L.restockConsumablePreset:format(row.preset) or L.restockKinds[row.kind]
-        if row.enabled == false and not row.chronoboon then source = source .. " · " .. L.restockDisabled end
-        if (not preset or not row.preset or row.chronoboon or row.preset == preset)
-            and (name:lower():find(filter, 1, true) or source:lower():find(filter, 1, true)
-                or row.itemID and filter == tostring(row.itemID)) then
-            cells[#cells + 1] = {row = row, name = name, source = source}
+        if not preset or not row.preset or row.chronoboon or row.preset == preset then
+            local name = row.name or row.itemID and (getName and text(getName(row.itemID)) or FC.L.item:format(row.itemID))
+                or row.tier or row.preset
+            local source = row.chronoboon and L.restockKinds.reagent
+                or row.preset and L.restockConsumablePreset:format(row.preset) or L.restockKinds[row.kind]
+            if row.enabled == false and not row.chronoboon then source = source .. " · " .. L.restockDisabled end
+            if filter == "" or name:lower():find(filter, 1, true) or source:lower():find(filter, 1, true)
+                or row.itemID and filter == tostring(row.itemID) then
+                local group = row.chronoboon and groups.reagent or groups[row.kind] or 4
+                cells[#cells + 1] = {row = row, name = name, source = source, group = group}
+            end
         end
     end
     table.sort(cells, function(a, b)
-        local first = a.row.chronoboon and groups.reagent or groups[a.row.kind] or 4
-        local second = b.row.chronoboon and groups.reagent or groups[b.row.kind] or 4
-        if first ~= second then return first < second end
-        if a.row.preset ~= b.row.preset then return (a.row.preset or "") < (b.row.preset or "") end
-        local orderA = tierOrder[a.row.tier] or a.row.presetIndex or math.huge
-        local orderB = tierOrder[b.row.tier] or b.row.presetIndex or math.huge
+        if a.group ~= b.group then return a.group < b.group end
+        local rowA, rowB = a.row, b.row
+        if rowA.preset ~= rowB.preset then return (rowA.preset or "") < (rowB.preset or "") end
+        local orderA = tierOrder[rowA.tier] or rowA.presetIndex or math.huge
+        local orderB = tierOrder[rowB.tier] or rowB.presetIndex or math.huge
         if orderA ~= orderB then return orderA < orderB end
         if a.name ~= b.name then return a.name < b.name end
-        return a.row.key < b.row.key
+        return rowA.key < rowB.key
     end)
     return cells
 end

@@ -107,6 +107,12 @@ local function context()
     return actor, world, inventory
 end
 
+local function orderStoreAbsent()
+    local state = FC.state
+    local db = state and state.db or rawget(_G, "FluxLogisticsDB")
+    return db == nil or type(db) == "table" and getmetatable(db) == nil and rawget(db, "networkOrders") == nil
+end
+
 local function saved(world, create)
     if not world then return end
     local state = FC.state
@@ -770,16 +776,45 @@ function Orders.CommitJobSupply(job, oldJob)
     return true
 end
 
-function Orders.Get(id)
+local function plainQueuePayload(value)
+    if getmetatable(value) ~= nil then return false end
+    for _, field in next, value do
+        if type(field) == "table" and not plainQueuePayload(field) then return false end
+    end
+    return true
+end
+
+local function getOrder(id, queueGroup)
     local actor, world = context()
     local partition = saved(world)
     local order = partition and partition.orders[id]
-    if availableOrder(order) then return view(order, actor.key, partition) end
+    if not availableOrder(order) then return end
+    if queueGroup and getmetatable(order) == nil and order.accountCraft == true and order.kind == "craft"
+        and order.status == "requested" and order.sourceLocation == "bags" and not order.dependencyIDs
+        and order.mail == nil and not order.deliveryFor and type(order.itemID) == "number"
+        and type(order.quantity) == "number" and type(order.sourceKey) == "string" and type(order.requesterKey) == "string"
+        and (type(order.recipeId) == "number" or type(order.recipeId) == "string")
+        and type(order.pendingCraftTree) == "table" and plainQueuePayload(order) then
+        -- Grouping uses these scalar fields. Full order consumers still use the detached order view.
+        return {kind = order.kind, itemID = order.itemID, quantity = order.quantity,
+            recipeId = order.recipeId, sourceKey = order.sourceKey, requesterKey = order.requesterKey}
+    end
+    return view(order, actor.key, partition)
 end
 
-local function list(actor, world, includeClosed, accept)
-    local partition = saved(world)
-    local rows, grouping = {}, not accept and {} or nil
+local function publicOrder(id)
+    return getOrder(id)
+end
+
+Orders.Get = publicOrder
+
+function Orders.GetQueueGroupOrder(id)
+    if Orders.Get ~= publicOrder then return Orders.Get(id) end
+    return getOrder(id, true)
+end
+
+local function list(actor, partition, includeClosed, accept, groupAll)
+    local rows, grouping = {}, (not accept or groupAll) and {} or nil
     for _, order in pairs(partition and partition.orders or {}) do
         if ((includeClosed and availableOrder(order)) or isOpen(order)) and order.kind ~= "purchase"
             and (not accept or accept(order, actor.key)) then
@@ -790,20 +825,47 @@ local function list(actor, world, includeClosed, accept)
     return rows, partition and partition.revision or 0
 end
 
-function Orders.GetOpen()
+local function canScopeOrderList(partition)
+    if not partition or getmetatable(partition) ~= nil or getmetatable(partition.orders) ~= nil then return end
+    for id, order in pairs(partition.orders) do
+        if type(order) == "table" then
+            -- Keep the original projection for dynamic rows, native Warband probes, and noncanonical sort keys.
+            if getmetatable(order) ~= nil or type(id) ~= "number" or order.id ~= id
+                or order.destinationLocation == nil and order.sourceLocation == "warband"
+                or order.mail and (type(order.mail) ~= "table" or getmetatable(order.mail) ~= nil) then return end
+        end
+    end
+    return true
+end
+
+function Orders.GetOpen(sentToRecipient, matchesRequirement)
     local actor, world = context()
-    return (list(actor, world, false))
+    local partition = saved(world)
+    local accept = sentToRecipient and function(order)
+        return order.status == "sent" and order.requesterKey == sentToRecipient
+    end
+    if not accept and matchesRequirement and canScopeOrderList(partition) then accept = matchesRequirement end
+    return (list(actor, partition, false, accept, not sentToRecipient))
+end
+
+function Orders.GetOpenMailboxOrders(actorKey)
+    local actor, world = context()
+    local partition = saved(world)
+    local accept = canScopeOrderList(partition) and function(order)
+        return order.mail and (order.sourceKey == actorKey or order.requesterKey == actorKey)
+    end
+    return (list(actor, partition, false, accept, true))
 end
 
 function Orders.List()
     local actor, world = context()
-    return (list(actor, world, true))
+    return (list(actor, saved(world), true))
 end
 
 function Orders.GetStorageSupplyCandidates(actor, world)
     local storage = FC.MailStorage
     local hasStock = storage and storage.HasCollectibleStock
-    return list(actor, world, false, function(order, key)
+    return list(actor, saved(world), false, function(order, key)
         return order.kind == "item" and order.sourceKey == key and order.status ~= "sent" and not order.chainStopped
             and (not localRetrieval(order) or order.sourceLocation == "mail")
             and (not hasStock or hasStock(order.itemID))
@@ -864,9 +926,10 @@ local function sameStockScope(left, right)
     return left == right or (left == "bags-bank" or right == "bags-bank") and characterStock[left] and characterStock[right]
 end
 
-local function requestedSourceQuantity(partition, itemID, sourceKey, location)
+local function requestedSourceQuantity(partition, itemID, sourceKey, location, sourceOrders)
     local total = 0
-    for _, order in pairs(partition and partition.orders or {}) do
+    local iterate = sourceOrders and ipairs or pairs
+    for _, order in iterate(sourceOrders or partition and partition.orders or {}) do
         if isOpen(order) and not order.chainStopped and not order.deliveryIDs and order.itemID == itemID
             and sameStockScope(order.sourceLocation, location)
             and not (order.accountCraft and order.sourceKey == order.requesterKey)
@@ -1114,20 +1177,44 @@ end
 local accountLocations = {bags = true, bank = true, mail = true, warband = true}
 local accountAllocationLocations = {"bags-bank", "bank", "mail"}
 
-local function accountSources(partition, actor, inventory, itemID, sourceFilter)
+local noSourceOrders = {}
+
+local function accountOrdersBySource(orders, itemID, sources)
+    if type(orders) ~= "table" or getmetatable(orders) ~= nil then return end
+    local bySource = {}
+    for _, order in pairs(orders) do
+        if type(order) == "table" then
+            -- Keep the original iteration for dynamic rows and native Warband availability reads.
+            if getmetatable(order) ~= nil
+                or order.destinationLocation == nil and order.sourceLocation == "warband" then return end
+            local sourceKey = order.sourceKey
+            if order.itemID == itemID and sources[sourceKey] then
+                local rows = bySource[sourceKey]
+                if not rows then
+                    rows = {}
+                    bySource[sourceKey] = rows
+                end
+                rows[#rows + 1] = order
+            end
+        end
+    end
+    return bySource
+end
+
+local function accountSources(partition, actor, inventory, itemID, sourceFilter, allocate)
     local network = FC.Network
     local data = network and network.Snapshot and network.Snapshot()
     if not (data and network.TransferSources and network.GetStockRequestLimit) then return {}, 0 end
-    local groups, bySource = {}, {}
+    local sources, bySource = {}, {}
     local function add(sourceKey, location, amount)
         if not positiveInteger(amount) then return end
-        local group = bySource[sourceKey]
-        if not group then
-            group = {sourceKey = sourceKey, pools = {}}
-            bySource[sourceKey] = group
-            groups[#groups + 1] = group
+        local pools = bySource[sourceKey]
+        if not pools then
+            pools = {}
+            bySource[sourceKey] = pools
+            sources[#sources + 1] = sourceKey
         end
-        group.pools[location] = (group.pools[location] or 0) + amount
+        pools[location] = (pools[location] or 0) + amount
     end
     local stamped = now()
     local verified = {}
@@ -1152,21 +1239,30 @@ local function accountSources(partition, actor, inventory, itemID, sourceFilter)
         end
     end
 
-    local available = 0
-    for _, group in ipairs(groups) do
-        group.quantity = 0
-        for location, amount in pairs(group.pools) do
-            local free = math.max(0, amount - requestedSourceQuantity(partition, itemID, group.sourceKey, location))
-            group.pools[location] = free
-            group.quantity = group.quantity + free
-        end
-        available = available + group.quantity
+    local ordersBySource
+    if not allocate and sourceFilter ~= "warband" and #sources > 1 and partition then
+        ordersBySource = accountOrdersBySource(partition.orders, itemID, bySource)
     end
-    table.sort(groups, function(left, right)
-        if left.quantity ~= right.quantity then return left.quantity < right.quantity end
-        if (left.sourceKey == actor.key) ~= (right.sourceKey == actor.key) then return left.sourceKey == actor.key end
-        return left.sourceKey < right.sourceKey
-    end)
+
+    local available, groups = 0, allocate and {}
+    for _, sourceKey in ipairs(sources) do
+        local quantity, pools = 0, bySource[sourceKey]
+        local sourceOrders = ordersBySource and (ordersBySource[sourceKey] or noSourceOrders)
+        for location, amount in pairs(pools) do
+            local free = math.max(0, amount - requestedSourceQuantity(partition, itemID, sourceKey, location, sourceOrders))
+            pools[location] = free
+            quantity = quantity + free
+        end
+        available = available + quantity
+        if groups then groups[#groups + 1] = {sourceKey = sourceKey, pools = pools, quantity = quantity} end
+    end
+    if groups then
+        table.sort(groups, function(left, right)
+            if left.quantity ~= right.quantity then return left.quantity < right.quantity end
+            if (left.sourceKey == actor.key) ~= (right.sourceKey == actor.key) then return left.sourceKey == actor.key end
+            return left.sourceKey < right.sourceKey
+        end)
+    end
     return groups, available
 end
 
@@ -1234,7 +1330,7 @@ function Orders.AdjustAccountStockRequest(itemID, quantity, clear, sourceFilter)
     if sourceFilter ~= nil and not accountLocations[sourceFilter] then return nil, "invalid-location" end
     local partition = saved(world)
     if clear then return clearAccountRequest(partition, actor, itemID, sourceFilter) end
-    local groups, available = accountSources(partition, actor, inventory, itemID, sourceFilter)
+    local groups, available = accountSources(partition, actor, inventory, itemID, sourceFilter, true)
     if available == 0 then return nil, "request-stock-unavailable" end
     if quantity > available then return nil, "request-stock-limit" end
     local store
@@ -1371,13 +1467,20 @@ function Orders.GetLinkedSupply(jobID, requirementID, recipientKey)
         if not recipient or recipient.key ~= recipientKey or world ~= scope(recipient) then return rows end
     end
     for _, order in pairs(partition.orders) do
-        local mail = order.mail
-        local inTransit = hasUnsettledShipment(order) and not mail.returnedAt and (mail.sentAt or mail.envelopeObservedAt)
-        if isOpen(order) and (not order.chainStopped or inTransit) and order.requesterKey == recipientKey
-            and order.linkedJobID == jobID and order.linkedRequirementID == requirementID then
-            local row = view(order, actor.key, partition)
-            row.pendingSupplyQuantity = order.chainStopped and mail.quantity or math.max(0, order.quantity - (order.receivedQuantity or 0))
-            rows[#rows + 1] = row
+        -- Warband availability can call the current inventory provider. Keep
+        -- that check ahead of the identity test for those rows.
+        local warband = order.sourceLocation == "warband"
+        if warband or order.requesterKey == recipientKey and order.linkedJobID == jobID
+            and order.linkedRequirementID == requirementID then
+            local mail = order.mail
+            local inTransit = hasUnsettledShipment(order) and not mail.returnedAt and (mail.sentAt or mail.envelopeObservedAt)
+            if isOpen(order) and (not order.chainStopped or inTransit)
+                and (not warband or order.requesterKey == recipientKey and order.linkedJobID == jobID
+                    and order.linkedRequirementID == requirementID) then
+                local row = view(order, actor.key, partition)
+                row.pendingSupplyQuantity = order.chainStopped and mail.quantity or math.max(0, order.quantity - (order.receivedQuantity or 0))
+                rows[#rows + 1] = row
+            end
         end
     end
     table.sort(rows, function(left, right) return left.id < right.id end)
@@ -1431,6 +1534,7 @@ local function unpaidCraftPurchase(order, partition)
 end
 
 function Orders.IsCollectingProcurement(itemID)
+    if not next(mailOperations) then return false end
     local actor = context()
     if not actor then return false end
     for mail, operation in pairs(mailOperations) do
@@ -1860,6 +1964,7 @@ local function localStorageRequests(partition, actorKey)
 end
 
 function Orders.ReconcileStorageRequests(location)
+    if orderStoreAbsent() then return end
     local actor, world, inventory = context()
     local partition = saved(world)
     if not actor or not partition or not (inventory.GetLocalPickupCount or inventory.GetLiveLocationCount) then return end
@@ -1913,6 +2018,7 @@ function Orders.ReconcileWarbandRequests() Orders.ReconcileStorageRequests("warb
 local reconcilingSupply
 local function reconcileSupplyPass()
     if Orders.ReconcileCooldowns then Orders.ReconcileCooldowns() end
+    if orderStoreAbsent() then return end
     local actor, world, inventory = context()
     local partition, store = saved(world)
     local queue = FC.Queue
@@ -2372,6 +2478,7 @@ function Orders.RequestCooldownCraft(itemID, recipeId, sourceKey, quantity, prof
 end
 
 function Orders.ReconcileCooldowns()
+    if orderStoreAbsent() then return end
     local actor, world, inventory = context()
     local partition, store = saved(world)
     if not partition then return end

@@ -101,6 +101,52 @@ end
 drain()
 assert(FC.receiptRefreshes == 1 and next(FC.testRestockCraft.GetIncoming()) == nil)
 do
+    local queue = FC.Queue
+    local getJobs, procurement = queue.GetJobs, FC.Procurement
+    local followupRefreshes, receiptRefreshes = FC.followupRefreshes, FC.receiptRefreshes
+    local merchant, slots, ensure, cursor = Flux.Inventory.IsMerchantOpen, GetMerchantNumItems,
+        FluxVendorAuto.EnsureMerchantIndex, GetCursorInfo
+    local allows = Flux.RestockPolicy.AllowsAutomaticVendorPurchase
+    local coverageReads, indexChecks = 0, 0
+    local jobs = {}
+    for i, goal in ipairs({{}, {autoBuyVendor = true, inventorySource = "none"},
+        {autoBuyVendor = true, inventorySource = "builtin"}}) do
+        jobs[i] = {id = i, characterKey = FC.state.characterKey, build = tostring(FC.state.build),
+            status = "queued", goal = goal, requirements = {{kind = "vendor", itemID = 3300 + i,
+            quantity = 1, autoBuyBlocked = i == 3 or nil}}}
+    end
+    queue.GetJobs = function() return jobs end
+    FC.Procurement = {HasReceipts = function() coverageReads = coverageReads + 1; return false end}
+    Flux.Inventory.IsMerchantOpen = function() return true end
+    Flux.RestockPolicy.AllowsAutomaticVendorPurchase = function() return true end
+    GetMerchantNumItems = function() return 12 end
+    FluxVendorAuto.EnsureMerchantIndex = function() indexChecks = indexChecks + 1 end
+    GetCursorInfo = function() return "item" end
+    local function reopenMerchant()
+        nativeEvents.MERCHANT_SHOW()
+        local scheduled = #timers
+        for _ = 1, scheduled do table.remove(timers, 1)() end
+        nativeEvents.MERCHANT_CLOSED()
+        drain()
+    end
+    reopenMerchant()
+    assert(coverageReads == 0 and indexChecks == 0,
+        "merchant preflight skips lines that cannot buy automatically")
+    jobs[3].requirements[1].autoBuyBlocked = nil
+    reopenMerchant()
+    assert(coverageReads == 1 and indexChecks == 1,
+        "the same line becomes eligible without changing the saved queue revision")
+    coverageReads = 0
+    assert(#queue.GetRequirements() == 3 and coverageReads == 3,
+        "the unfiltered merchant and shopping views retain their requirement rows")
+    GetCursorInfo, GetMerchantNumItems = cursor, slots
+    Flux.Inventory.IsMerchantOpen, FluxVendorAuto.EnsureMerchantIndex = merchant, ensure
+    Flux.RestockPolicy.AllowsAutomaticVendorPurchase = allows
+    queue.GetJobs, FC.Procurement = getJobs, procurement
+    FC.followupRefreshes, FC.receiptRefreshes = followupRefreshes, receiptRefreshes
+end
+
+do
     assert(not FC.testRestockCraft.RevealNativeCraft(22), "an unattached companion has no native presentation")
     FC.UI = {RevealNativeCraft = function(recipeID, batch) return recipeID == 22 and batch == 3, batch end}
     local revealed, batch = FC.testRestockCraft.RevealNativeCraft(22, 3)
@@ -1854,6 +1900,36 @@ do
         "a bank delivery cannot fulfill its acquisition by withdrawing the output from its destination bank")
     stock[501], petBank, FC.MarketAdapter.QuoteItems = previousStock, previousBank, previousQuotes
     assert(FC.Queue.Initialize({}))
+end
+do
+    (function()
+        local savedStock, savedBank, savedOpen = stock[501], petBank, opened
+        stock[501], petBank, opened = 0, 0, true
+        local jobs = {}
+        for index = 1, 4 do
+            jobs[index] = assert(FC.Queue.Accept(recipePreview(), recipePreview))
+            assert(jobs[index].requirements[1].kind == "auction")
+        end
+        local getNeed = FC.Logistics.GetAuctionNeed
+        local quoted = {}
+        FC.Logistics.GetAuctionNeed = function(entry, ...)
+            quoted[#quoted + 1] = entry.job
+            return getNeed(entry, ...)
+        end
+        assert(#policy.GetAcquisitionRequirements("bank") == 0)
+        local missing, first = #quoted, quoted[1]
+
+        -- A new projection must discover bank stock and still quote every auction
+        -- requirement for this item, including those past the available capacity.
+        quoted, petBank, reports = {}, 4, reports + 1
+        local restored = policy.GetAcquisitionRequirements("bank")
+        assert(#restored == 1 and restored[1].itemID == 501 and restored[1].quantity == 4
+            and restored[1].groupCount == 2 and #quoted == #jobs and quoted[1] == first)
+        FC.Logistics.GetAuctionNeed = getNeed
+        assert(first == jobs[1] and missing == 1, "same-item bank misses should not repeat auction quotes")
+        stock[501], petBank, opened = savedStock, savedBank, savedOpen
+        assert(FC.Queue.Initialize({}))
+    end)()
 end
 print("Accepted bank requirements and live alternate stock handoff passed")
 

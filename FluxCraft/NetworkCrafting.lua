@@ -689,7 +689,7 @@ replacementCost = function(context, itemID, quantity, actor, depth)
     if not incomplete then return best end
 end
 
-local function pricingContext(data, itemID, fresh)
+local function pricingCache(data)
     local active = requester(data)
     if not active then return end
     local db = accountDB()
@@ -701,8 +701,17 @@ local function pricingContext(data, itemID, fresh)
             quotes = {values = {}, count = 0}}
         comparisonCache = cache
     end
+    return cache, settings
+end
+
+local function newPricingContext(data, itemID, fresh, cache, settings)
     return {data = data, settings = settings, quotes = fresh and {values = {}, count = 0} or cache.quotes,
-        path = {[itemID] = true}, remaining = 96}, cache
+        path = {[itemID] = true}, remaining = 96}
+end
+
+local function pricingContext(data, itemID, fresh)
+    local cache, settings = pricingCache(data)
+    if cache then return newPricingContext(data, itemID, fresh, cache, settings) end
 end
 
 function Crafting.GetOrderPricingRevision()
@@ -982,11 +991,13 @@ function Crafting.ComparePurchase(data, item, quantity, crafterKey, professionID
     local pricing = FC.Pricing
     if not (data and item and wholeAmount(quantity) and quantity <= Crafting.MaxQuantity and pricing
         and pricing.GetAuctionPurchaseEstimate and pricing.CompareCraftPurchase) then return end
-    local context, cache = pricingContext(data, item.itemID, fresh)
-    if not context then return end
+    local itemID = item.itemID
+    local cache, settings = pricingCache(data)
+    if not cache then return end
     local key = table.concat({item.itemID, quantity, crafterKey or "", professionID or ""}, "\031")
     local cached = cache.results[key]
     if not fresh and cached ~= nil then return cached or nil end
+    local context = newPricingContext(data, itemID, fresh, cache, settings)
     if FC.Network.CanRequestItem(item.itemID, nil, true) == false then return end
     local candidates = Crafting.Candidates(data, item, crafterKey)
     local comparison
@@ -1053,8 +1064,18 @@ end
 
 local function expandMaterials(data, item, route, now, reserved, options)
     if not (route.actor and route.reagents and route.missing > 0) then return end
+    local hasSubcraft
+    for _, line in ipairs(route.reagents) do
+        local ingredient = line.missing > 0 and data.byItem[line.itemID]
+        if ingredient and #ingredient.recipes > 0 then
+            hasSubcraft = true
+            break
+        end
+    end
+    if not hasSubcraft then return end
+
     local network = FC.Network
-    local initial, requirements, hasSubcraft = {}, {}, false
+    local initial, requirements = {}, {}
     for key, count in pairs(reserved or {}) do initial[key] = count end
     for _, line in ipairs(route.reagents) do
         for _, source in ipairs(line.sources) do
@@ -1067,12 +1088,9 @@ local function expandMaterials(data, item, route, now, reserved, options)
             initial[key] = (initial[key] or 0) + source.quantity
         end
         if line.missing > 0 then
-            local ingredient = data.byItem[line.itemID]
-            if ingredient and #ingredient.recipes > 0 then hasSubcraft = true end
             requirements[#requirements + 1] = {id = line.itemID, itemID = line.itemID, quantity = line.missing}
         end
     end
-    if not hasSubcraft then return end
     local plan = network.ResolveSupply(data, route.actor.key, requirements, now, initial, item.itemID, options)
     local purchases, subcrafts = {}, {}
     local function addPurchase(itemID, quantity, actorKey)

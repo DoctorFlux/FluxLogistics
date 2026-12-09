@@ -1086,4 +1086,42 @@ do
     ns.Network.Snapshot, ns.enchantingTarget = previousSnapshot, previousTarget
 end
 
+do
+    local supplies = ns.Network.BuildIndex({characters = {main, alt}, coverage = inventory.coverage, byItem = {
+        [300] = {
+            {characterKey = alt.key, location = "bank", status = "cached", quantity = 5,
+                available = true, transferable = true},
+            {characterKey = alt.key, location = "bags", status = "cached", quantity = 4,
+                available = true, transferable = true},
+            {characterKey = alt.key, location = "mail", status = "cached", quantity = 2, expiresAt = 120,
+                transferable = true},
+        },
+    }}, {byItem = {}})
+    local originalKey, visits = ns.Network.SupplyStockKey, 0
+    ns.Network.SupplyStockKey = function(...)
+        visits = visits + 1
+        return originalKey(...)
+    end
+    local unheld = ns.Network.TransferSources(supplies, 300, main.key, 100, {})
+    ns.Network.SupplyStockKey = originalKey
+    assert(#unheld == 3 and unheld[1].location == "mail" and unheld[2].quantity == 4 and unheld[3].quantity == 5)
+    assert(visits == 0, "an empty supply ledger skips per-source reservation keys")
+    local combined = originalKey(alt.key, "bags-bank", 300)
+    local bank = originalKey(alt.key, "bank", 300)
+    local ownMail = originalKey(alt.key, "mail", 300)
+    local held = {[combined] = 4, [bank] = 2}
+    local remaining = ns.Network.TransferSources(supplies, 300, main.key, 100, held)
+    assert(#remaining == 2 and remaining[1].location == "mail" and remaining[1].quantity == 2
+        and remaining[2].location == "bank" and remaining[2].quantity == 3,
+        "combined holdings deplete bags before bank and keep mailbox-first source order")
+    held[ownMail] = 2
+    remaining = ns.Network.TransferSources(supplies, 300, main.key, 100, held)
+    assert(#remaining == 1 and remaining[1].location == "bank" and remaining[1].quantity == 3,
+        "fully held mail leaves no hole in the transfer list")
+    held = setmetatable({}, {__index = function(_, key) if key == bank then return 5 end end})
+    remaining = ns.Network.TransferSources(supplies, 300, main.key, 120, held)
+    assert(#remaining == 1 and remaining[1].location == "bags" and remaining[1].quantity == 4,
+        "provider-backed holds and exact mailbox expiry still apply")
+end
+
 print("Network craft priorities, quantity-based shopping splits, and exact delivery passed")

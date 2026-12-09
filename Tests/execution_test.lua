@@ -2989,9 +2989,36 @@ do (function()
     different.inputs = {{itemID = 4234, quantity = 40}}
     assert(not FC.Execution.GetCraftCastTiming(different), "an unrelated reagent assignment cannot inherit the timing")
     local clientBuild = FC.state.clientBuild
+    local savedTimings = FC.state.char.craftCastTimings
+    local queuedRecipeReader = FC.Catalog.GetRecipeForQueue
+    local timingRecipeReads = 0
+    FC.Catalog.GetRecipeForQueue = function(...)
+        timingRecipeReads = timingRecipeReads + 1
+        local read = queuedRecipeReader or FC.Catalog.Get
+        if read then return read(...) end
+    end
+    FC.state.char.craftCastTimings = nil
+    assert(not FC.Execution.GetCraftCastTiming(task), "an absent store has no witnessed timing")
+    FC.state.char.craftCastTimings = {version = 1, scope = savedTimings.scope, byRecipe = {}, order = {}}
+    assert(not FC.Execution.GetCraftCastTiming(task), "an empty store has no witnessed timing")
+    FC.state.char.craftCastTimings = {version = 2, scope = savedTimings.scope,
+        byRecipe = savedTimings.byRecipe, order = savedTimings.order}
+    assert(not FC.Execution.GetCraftCastTiming(task), "an unsupported timing store has no witnessed timing")
+    FC.state.char.craftCastTimings = savedTimings
     FC.state.clientBuild = clientBuild + 1
     assert(not FC.Execution.GetCraftCastTiming(task), "another build cannot reuse a saved craft timing")
+    assert(timingRecipeReads == 0, "unmatchable timing stores skip the exact reagent key lookup")
     FC.state.clientBuild = clientBuild
+    assert(FC.Execution.GetCraftCastTiming(task).count == 1 and timingRecipeReads == 1,
+        "an eligible store still reads the exact current recipe")
+    FC.Catalog.GetRecipeForQueue = function(...)
+        FC.state.char.craftCastTimings = nil
+        local read = queuedRecipeReader or FC.Catalog.Get
+        if read then return read(...) end
+    end
+    assert(not FC.Execution.GetCraftCastTiming(task), "a recipe read can retire the timing store before use")
+    FC.state.char.craftCastTimings = savedTimings
+    FC.Catalog.GetRecipeForQueue = queuedRecipeReader
     loadModule("Execution")
     assert(FC.Execution.GetCraftCastTiming(task).count == 1, "witnessed timings survive reload in character settings")
 

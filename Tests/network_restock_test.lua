@@ -198,4 +198,29 @@ local discovered = restarted.Cells(classified, "New reagent")
 assert(#discovered == 1 and discovered[1].row.target == 0 and discovered[1].source == "Preset restock",
     "new zero-target reagents appear as soon as FluxUI finishes scanning")
 
+do
+    local previousItem = C_Item
+    local reads, names = {}, {[501] = "Travel item", [503] = "Chronoboon", [504] = "Global reagent"}
+    C_Item = {GetItemNameByID = function(id)
+        reads[id] = (reads[id] or 0) + 1
+        return names[id]
+    end}
+    local profile = {rows = {
+        {key = "consumable/501/Travel", kind = "consumable", itemID = 501, preset = "Travel"},
+        {key = "consumable/502/Raid", kind = "consumable", itemID = 502, preset = "Raid", enabled = false},
+        {key = "consumable/503/Raid", kind = "consumable", itemID = 503, preset = "Raid", chronoboon = true},
+        {key = "reagent/504", kind = "reagent", itemID = 504},
+    }}
+    local travel = restarted.Cells(profile, "   ", "Travel")
+    assert(#travel == 3 and reads[501] == 1 and not reads[502] and reads[503] == 1 and reads[504] == 1,
+        "preset filtering looks up only visible preset items and shared rows")
+    local raid = restarted.Cells(profile, "502", "Raid")
+    assert(#raid == 1 and raid[1].row.itemID == 502 and reads[502] == 1)
+    names[502] = "Newly loaded item"
+    raid = restarted.Cells(profile, "newly loaded item", "Raid")
+    assert(#raid == 1 and raid[1].name == names[502] and reads[502] == 2,
+        "selecting another preset resolves its current item name, including later item data")
+    C_Item = previousItem
+end
+
 print("Restock cell observations, active edits, all consumable presets, and safe alt edits passed")

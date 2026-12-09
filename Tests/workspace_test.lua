@@ -4233,3 +4233,62 @@ do
         "canonical CraftFrame Enchanting uses the ranked opener's portrait and saved profession display while the native line is unavailable")
     CraftFrame, GetCraftDisplaySkillLine = previousFrame, previousSkillLine
 end
+
+do
+    local fixture, flush, stock = dofile("Tests/ui_fixture.lua")("forever")
+    local workbench, queue = fixture.UI, fixture.Queue
+    ProfessionsFrame:Hide()
+    flush()
+    stock[200], stock[300] = 0, 0
+    local catalog = fixture.Catalog.Snapshot()
+    local function accept(index, reagentID)
+        local recipe = {}
+        for key, value in pairs(catalog.recipesById[11]) do recipe[key] = value end
+        local id, output = 47000 + index, 47100 + index
+        recipe.id, recipe.recipeID, recipe.outputItemID = id, id, output
+        recipe.reagents = {{itemID = reagentID, quantity = 1}}
+        catalog.recipesById[id], catalog.byOutput[output] = recipe, {id}
+        local function preview() return fixture.Logistics.Preview({recipeId = id, quantity = 1}) end
+        local job = assert(queue.Accept(preview(), preview))
+        return job
+    end
+    local first, stopped = accept(1, 200), accept(2, 200)
+    stock[300] = 2
+    local independent = accept(3, 300)
+    flush()
+    ProfessionsFrame:Show()
+    flush()
+    assert(workbench.window:IsVisible() and #queue.GetOpenJobs() == 3)
+    workbench.job, workbench.step = nil, nil
+    fixture.Execution.GetRecoveryProfession = function(job)
+        assert(job == stopped)
+        return 5, "Tailoring"
+    end
+    local fullScans, nextTask = 0, queue.NextTask
+    queue.NextTask = function(...)
+        fullScans = fullScans + 1
+        return nextTask(...)
+    end
+    workbench.RenderQueue()
+    assert(not workbench.recoveryProfessionJob and not workbench.carriedRecoveryJob)
+    local withoutInterruption = fullScans
+
+    first.tasks[1].status, stopped.tasks[1].status, stopped.status = "in_flight", "uncertain", "uncertain"
+    independent.status = "paused"
+    workbench.RenderQueue()
+    assert(not workbench.recoveryProfessionJob, "the first in-flight task still takes precedence over a later uncertain task")
+
+    first.tasks[1].status, independent.status = "pending", "queued"
+    assert(queue.NextReadyTask(5) == independent)
+    workbench.RenderQueue()
+    assert(not workbench.recoveryProfessionJob, "a ready independent craft still takes precedence over recovery")
+
+    independent.status = "paused"
+    assert(not queue.NextReadyTask(5))
+    workbench.RenderQueue()
+    assert(workbench.recoveryProfessionJob == stopped and workbench.recoveryProfession == "Tailoring",
+        "the first uncertain job remains available to recover when nothing else can run")
+
+    queue.NextTask = nextTask
+    assert(withoutInterruption == 0, "queue recovery should not scan ready work when no craft is interrupted")
+end

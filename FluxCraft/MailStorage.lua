@@ -23,7 +23,7 @@ local entries, bankEntries, byID, positions = {}, {}, {}, {}
 local collectible, collectibleUntil = {}, 0
 local loaded, total = 0, 0
 local scanState, hasReturned, hasRelay, hasIncomplete, renewalCount
-local mailboxWork, mailboxLanes, completedWork, advanceMailboxWork
+local mailboxWork, mailboxLanes, mailboxPlanEntries, completedWork, advanceMailboxWork
 local EMPTY = {}
 
 local function includesSource(transfer, id)
@@ -1200,7 +1200,7 @@ local function sameDraftAmounts(first, second)
     return not next(offered)
 end
 
-local function startTransfer(entry, forward, reusePlan, fixedSource)
+local function startTransfer(entry, forward, reusePlan, fixedSource, routePlanning)
     local candidates = mailboxLanes and mailboxLanes[entry.id] or entries
     local now = Storage.Now()
     local function eligible(candidate)
@@ -1210,7 +1210,7 @@ local function startTransfer(entry, forward, reusePlan, fixedSource)
         return store.relays[candidate.id] and not relay.forwardedAt
     end
     local sortBatch = not fixedSource and (forward or entry.returned and not entry.relay)
-    local plan = sortBatch and Packing.PlanRoute and Packing.PlanRoute(entry, candidates, SEND_LIMIT, now, eligible)
+    local plan = sortBatch and Packing.PlanRoute and Packing.PlanRoute(entry, candidates, SEND_LIMIT, now, eligible, routePlanning)
     local items, sources
     if plan and #plan > 0 then
         items, sources = nativePickupRows(plan, 1)
@@ -1816,7 +1816,10 @@ process = function()
         local finished, refreshItems = scan()
         if not finished then enqueue(0); return end
         if Packing.BuildMailboxPlan then
-            mailboxWork, mailboxLanes = Packing.BuildMailboxPlan(entries)
+            if mailboxPlanEntries ~= entries then
+                mailboxWork, mailboxLanes = Packing.BuildMailboxPlan(entries)
+                mailboxPlanEntries = entries
+            end
             completedWork = {}
         end
         if refreshItems then scanNeeded = true; enqueue() end
@@ -1852,7 +1855,7 @@ process = function()
         return
     end
     local autoRenew = store.autoRenew ~= false
-    local nextRenewal
+    local nextRenewal, routePlanning
     if not transfer then bagWaitItems = nil end
     for _, entry in ipairs(mailboxWork or entries) do
         if (not completedWork or not completedWork[entry.id]) and entry.complete and #entry.items > 0 and #entry.items <= SEND_LIMIT
@@ -1860,13 +1863,15 @@ process = function()
             if entry.returned then
                 local requested = store.parcels[entry.id].renewing == "manual"
                 if (autoRenew or requested or store.relays[entry.id]) and not transfer and Transfer.DraftReady({}) then
-                    local started, stale = startTransfer(entry, nil, reusePlan, requested)
+                    if not requested and not entry.relay and not routePlanning then routePlanning = {} end
+                    local started, stale = startTransfer(entry, nil, reusePlan, requested, routePlanning)
                     if started then return end
                     if stale then enqueue(0); return end
                 end
             elseif entry.relay then
                 if store.relays[entry.id] and not transfer and Transfer.DraftReady({}) then
-                    local started, stale = startTransfer(entry, true, reusePlan)
+                    if not routePlanning then routePlanning = {} end
+                    local started, stale = startTransfer(entry, true, reusePlan, nil, routePlanning)
                     if started then return end
                     if stale then enqueue(0); return end
                 end
@@ -1989,7 +1994,7 @@ local function event(frame, eventName, itemID, itemSuccess)
         retryNotBefore = nil
         hasReturned, hasRelay, hasIncomplete = nil, nil, nil
         entries, bankEntries, byID, positions, loaded, total = {}, {}, {}, {}, 0, 0
-        mailboxWork, mailboxLanes, completedWork, advanceMailboxWork = nil, nil, nil, nil
+        mailboxWork, mailboxLanes, mailboxPlanEntries, completedWork, advanceMailboxWork = nil, nil, nil, nil, nil
         local wasCollectible = collectibleUntil > 0
         rebuildCollectible()
         if wasCollectible then FC:Emit("MAIL_STORAGE_STOCK_CHANGED") end

@@ -557,10 +557,7 @@ applySearch = function(view, retainMissing)
     local function matches(value)
         return value and value:lower():find(query, 1, true)
     end
-    local function recipeMatches(row)
-        if minimumLevel then return FC.RecipeList.MatchesItemLevel(row.itemID, minimumLevel, maximumLevel, pending) end
-        return matches(row.name) or matches(row.group and row.group.name) or matches(row.subgroup and row.subgroup.name)
-    end
+    local group, subgroup, groupMatches, subgroupMatches
     local function expanded(section)
         return view.searching or not section or not view.collapsed[section.key]
     end
@@ -580,13 +577,38 @@ applySearch = function(view, retainMissing)
                 if show and not headingMatches then unsearchedSections[row] = true end
             end
             if show and expanded(row.group) then addSection(row) end
-        elseif not view.searching or recipeMatches(row) then
-            if expanded(row.group) and expanded(row.subgroup) then
-                addSection(row.subgroup or row.group)
-                filtered[#filtered + 1] = row
-                first = first or row
+        else
+            local matched = true
+            if view.searching then
+                if minimumLevel then
+                    matched = FC.RecipeList.MatchesItemLevel(row.itemID, minimumLevel, maximumLevel, pending)
+                else
+                    matched = matches(row.name)
+                    -- Linked recipes share section records. Keep each label result within this search.
+                    if not matched then
+                        if group ~= row.group then
+                            group = row.group
+                            groupMatches = matches(group and group.name)
+                        end
+                        matched = groupMatches
+                    end
+                    if not matched then
+                        if subgroup ~= row.subgroup then
+                            subgroup = row.subgroup
+                            subgroupMatches = matches(subgroup and subgroup.name)
+                        end
+                        matched = subgroupMatches
+                    end
+                end
             end
-            if row.key == chosenKey then chosen = row end
+            if matched then
+                if expanded(row.group) and expanded(row.subgroup) then
+                    addSection(row.subgroup or row.group)
+                    filtered[#filtered + 1] = row
+                    first = first or row
+                end
+                if row.key == chosenKey then chosen = row end
+            end
         end
     end
     view.filtered, view.selected = filtered, chosen

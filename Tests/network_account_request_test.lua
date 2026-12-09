@@ -42,13 +42,25 @@ for _, module in ipairs({"Network", "NetworkOrders"}) do
 end
 local orders = ns.NetworkOrders
 
+local sort, allocationSorts = table.sort, 0
+table.sort = function(rows, ...)
+    local first = rows[1]
+    if type(first) == "table" and first.sourceKey and first.pools then
+        allocationSorts = allocationSorts + 1
+    end
+    return sort(rows, ...)
+end
 local available, pending = orders.GetAccountStockRequest(cloth)
 assert(available == 57 and pending == 0, "inactive stock, own carried stock, and unproved transfers do not qualify")
+assert(allocationSorts == 0, "reading the available and pending totals skips allocation sorting")
 local missing, reason = orders.AdjustAccountStockRequest(cloth, 58)
 assert(not missing and reason == "request-stock-limit" and #orders.List() == 0 and changes == 0,
     "a shortage does not partially reserve inventory")
 
+local beforeAllocation = allocationSorts
 local result = assert(orders.AdjustAccountStockRequest(cloth, 30))
+assert(allocationSorts == beforeAllocation + 1, "an actual request sorts its eligible sources")
+table.sort = sort
 assert(result.quantity == 30 and result.added == 30 and #result.orders == 5 and changes == 1,
     "the complete allocation is committed together")
 local expected = {{"D", "bags-bank", 5}, {"B", "bags-bank", 10}, {"C", "bags-bank", 9}, {"C", "mail", 3},
@@ -67,6 +79,38 @@ assert(more.quantity == 32 and #more.orders == 1 and more.orders[1].id == result
 local world = orders.GetScope(active)
 local journal = ns.state.db.networkOrders
 local partition = journal.worlds[world]
+do
+    local savedOrders = partition.orders
+    savedOrders.legacyNumber, savedOrders.legacyText, savedOrders.legacyFlag = 9, "stale", false
+    partition.revision = partition.revision + 1
+    local free, reserved = orders.GetAccountStockRequest(cloth)
+    assert(free == 25 and reserved == 32, "availability ignores malformed scalar journal entries")
+
+    savedOrders.legacyStorage = setmetatable({destinationLocation = "old-storage"}, {
+        __metatable = false,
+        __index = function(_, key)
+            if key == "itemID" then error("deprecated storage does not read the item") end
+        end,
+    })
+    partition.revision = partition.revision + 1
+    free, reserved = orders.GetAccountStockRequest(cloth)
+    assert(free == 25 and reserved == 32, "deprecated metatable-backed rows keep legacy field access order")
+    savedOrders.legacyStorage = nil
+
+    local originalHasWarband, warbandChecks = ns.NetworkInventory.HasWarband, 0
+    ns.NetworkInventory.HasWarband = function()
+        warbandChecks = warbandChecks + 1
+        return false
+    end
+    savedOrders.legacyWarband = {sourceLocation = "warband", status = "complete", itemID = cloth + 1}
+    partition.revision = partition.revision + 1
+    free, reserved = orders.GetAccountStockRequest(cloth)
+    assert(free == 25 and reserved == 32 and warbandChecks > 1,
+        "an account preview retains the existing Warband provider reads")
+    ns.NetworkInventory.HasWarband = originalHasWarband
+    savedOrders.legacyNumber, savedOrders.legacyText, savedOrders.legacyFlag, savedOrders.legacyWarband = nil, nil, nil, nil
+    partition.revision = partition.revision + 1
+end
 local sent = partition.orders[result.orders[1].id]
 sent.status, sent.mail = "sent", {state = "in-transit", sentAt = 500, quantity = 5}
 local cleared = assert(orders.AdjustAccountStockRequest(cloth, nil, true))

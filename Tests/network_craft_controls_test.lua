@@ -216,8 +216,22 @@ GetTradeSkillNumMade = function() return 1, 1 end
 GetTradeSkillNumReagents = function() return 1 end
 GetTradeSkillReagentInfo = function() return "Linen", nil, 3 end
 GetTradeSkillReagentItemLink = function() return "|Hitem:2589|h[Linen]|h" end
+local legacyRequirementReads, legacyCooldownReads = 0, 0
+GetTradeSkillTools = function()
+    legacyRequirementReads = legacyRequirementReads + 1
+    return "Fixture Loom", false
+end
+GetTradeSkillCooldown = function()
+    legacyCooldownReads = legacyCooldownReads + 1
+    return 40
+end
 controls.RefreshNative()
 local legacy = assert(findInline(TradeSkillFrame))
+assert(legacyRequirementReads == 0 and legacyCooldownReads == 0,
+    "the native priority footer skips station and cooldown reads")
+local _, planningRecipe = ns.Catalog.GetNativePrioritySelection(TradeSkillFrame)
+assert(planningRecipe and planningRecipe.constraints and legacyRequirementReads > 0 and legacyCooldownReads > 0,
+    "the full recipe owner can still read live constraints")
 assertFooter(legacy, TradeSkillFrame, nil, 0, 34, 75)
 assert(legacy.professionID == 197 and legacy.recipeID == "legacy:spell:3755" and TradeSkillDetailScrollFrame:GetHeight() == 176)
 edit(legacy.recipe, "50", "OnEnterPressed")
@@ -238,8 +252,17 @@ GetCraftSelectionIndex = function() return 1 end
 GetCraftInfo = function() return "Enchant Chest - Minor Health", nil, "easy" end
 GetCraftRecipeLink = function() return "|Hspell:7420|h[Enchant Chest - Minor Health]|h" end
 GetCraftNumReagents = function() return 0 end
+local focusReads = 0
+GetCraftSpellFocus = function()
+    focusReads = focusReads + 1
+    return "Fixture Rod", true
+end
 controls.RefreshNative()
 local enchant = assert(findInline(CraftFrame))
+assert(focusReads == 0, "the native enchant priority footer skips the spell focus read")
+local _, planningEnchant = ns.Catalog.GetNativePrioritySelection(CraftFrame)
+assert(planningEnchant and planningEnchant.constraints and focusReads > 0,
+    "the full enchant owner can still read the live focus")
 assertFooter(enchant, CraftFrame, nil, 0, 34, 75)
 assert(enchant.recipeID == "legacy:spell:7420" and enchant.recipe.input:IsShown())
 assert(not enchant.recipeVisibility:IsShown() and CraftDetailScrollFrame:GetHeight() == 130,

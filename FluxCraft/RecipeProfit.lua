@@ -293,7 +293,12 @@ local function schedule(state)
         local status = read(FC.InventoryAdapter, "GetStatus")
         local canPrice = not status or status.reliable
         local catalog = canPrice and FC.Catalog.Snapshot()
-        local current = canPrice and RecipeProfit.Revision(catalog, status)
+        -- Only skip the revision read when a stable viewport has another quote
+        -- after this one. The final quote still samples before pricing.
+        local laterID = state.refreshing and not state.viewportDirty and state.viewportIds[state.cursor + 1]
+        local later = laterID and state.cached[laterID]
+        local intermediate = laterID and (not later or later.epoch ~= state.epoch)
+        local current = canPrice and not intermediate and RecipeProfit.Revision(catalog, status)
         local newEpoch = canPrice and not state.refreshing and state.revision ~= current
         -- Finish the current viewport's pending quotes before consuming repeated revisions.
         if newEpoch then

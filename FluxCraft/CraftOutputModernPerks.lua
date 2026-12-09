@@ -199,10 +199,16 @@ local scopes = {
 
 local byRecipe = {}
 for _, scope in ipairs(scopes) do
+    local singleScope = {scope}
     for _, recipeID in ipairs(scope.recipes) do
-        local effects = byRecipe[recipeID] or {}
-        effects[#effects + 1] = scope
-        byRecipe[recipeID] = effects
+        local effects = byRecipe[recipeID]
+        if not effects then
+            byRecipe[recipeID] = singleScope
+        elseif #effects == 1 then
+            byRecipe[recipeID] = {effects[1], scope}
+        else
+            effects[#effects + 1] = scope
+        end
     end
 end
 FC.CraftOutputModernPerks = byRecipe

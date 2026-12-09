@@ -57,10 +57,18 @@ function Queue.Acquisitions(job)
     return actions
 end
 
+local function waitingVendorReceipt(action)
+    return action.kind == "vendor" and action.status == "uncertain" and not action.dispatching
+end
+
 function Queue.CanCraftWithAcquisition(job)
-    if not job or not job.acquisition then return true end
-    for _, action in ipairs(Queue.Acquisitions(job)) do
-        if action.kind ~= "vendor" or action.status ~= "uncertain" or action.dispatching then return false end
+    local primary = job and job.acquisition
+    if not primary then return true end
+    if not waitingVendorReceipt(primary) then return false end
+    if job.vendorAcquisitions then
+        for _, action in pairs(job.vendorAcquisitions) do
+            if not waitingVendorReceipt(action) then return false end
+        end
     end
     return true
 end
@@ -816,7 +824,7 @@ local function publishCraftQueue(db, actor, scope, build)
             local graph = FC.Graph
             local craftTasks = graph and graph.QueueCraftTasks(job, true)
             local profession, remainingRootCasts, rootOutputForecast = accountRootForecast(job, craftTasks)
-            local castSummary = FC.CraftBatch and FC.CraftBatch.GetQueueSummary({job})
+            local castSummary = FC.CraftBatch and FC.CraftBatch.GetQueueSummary({job}, true)
             if castSummary then castSummary.tasks = nil end
             local tooltip = FC.NetworkCraftTooltip
             local tree = tooltip and tooltip.SnapshotGraph(job.tree, job.networkSupply, job, craftTasks)
@@ -1021,29 +1029,40 @@ function Queue.GetCraftMaterialIDs()
     return items
 end
 
-function Queue.Reserved(exceptJob, batchOrders, exceptOrderID)
+local function addReservations(reserved, entries, itemKey)
+    if not entries then return end
+    if itemKey and getmetatable(entries) == nil then
+        local count = entries[itemKey]
+        if count ~= nil then reserved[itemKey] = (reserved[itemKey] or 0) + count end
+        return
+    end
+    for itemID, count in pairs(entries) do
+        if not itemKey or itemID == itemKey then reserved[itemID] = (reserved[itemID] or 0) + count end
+    end
+end
+
+function Queue.Reserved(exceptJob, batchOrders, exceptOrderID, itemKey)
     local reserved = {}
     if not state then return reserved end
     for _, job in ipairs(Queue.GetOpenJobs()) do
         if job ~= exceptJob and not (batchOrders and batchOrders[job]) and isOpen(job) then
-            for itemID, count in pairs(job.reservations or {}) do
-                reserved[itemID] = (reserved[itemID] or 0) + count
-            end
-            for itemID, count in pairs(job.producedReservations or {}) do
-                reserved[itemID] = (reserved[itemID] or 0) + count
-            end
+            addReservations(reserved, job.reservations, itemKey)
+            addReservations(reserved, job.producedReservations, itemKey)
         end
     end
     local orders = FC.NetworkOrders
     if orders and orders.GetCarriedSupplyHolds then
         local except = exceptOrderID or exceptJob and exceptJob.goal and exceptJob.goal.networkOrderID
-        for itemID, quantity in pairs(orders.GetCarriedSupplyHolds(except)) do addCount(reserved, itemID, quantity) end
+        for itemID, quantity in pairs(orders.GetCarriedSupplyHolds(except)) do
+            if not itemKey or tostring(itemID) == itemKey then addCount(reserved, itemID, quantity) end
+        end
     end
     return reserved
 end
 
 function Queue.AvailableCount(itemID, physicalCount, job, exceptOrderID)
-    return math.max(0, physicalCount - (Queue.Reserved(job, nil, exceptOrderID)[tostring(itemID)] or 0))
+    local itemKey = tostring(itemID)
+    return math.max(0, physicalCount - (Queue.Reserved(job, nil, exceptOrderID, itemKey)[itemKey] or 0))
 end
 
 function Queue.AvailableInventory(counts, exceptJob, batchOrders, exceptOrderID)
@@ -1770,19 +1789,45 @@ local function hasAcquiredInputs(job, task)
     return true
 end
 
+local function currentStandaloneTask(job, task)
+    local id = task.taskId
+    if type(id) ~= "string" then return taskMap(job)[id] == task end
+    local current
+    for _, candidate in ipairs(job.tasks or {}) do
+        local candidateID = candidate.taskId
+        if candidateID == id then
+            current = candidate
+        elseif type(candidateID) ~= "string" then
+            return taskMap(job)[id] == task
+        end
+    end
+    return current == task
+end
+
 local function dependenciesComplete(job, task)
+    local dependencies = task.dependencies
+    if not dependencies or type(dependencies) == "table" and getmetatable(dependencies) == nil
+        and dependencies[1] == nil then return currentStandaloneTask(job, task) end
     local byId = taskMap(job)
     if byId[task.taskId] ~= task then return false end
-    for _, dependency in ipairs(task.dependencies or {}) do
+    for _, dependency in ipairs(dependencies) do
         if not byId[dependency] or byId[dependency].status ~= "complete" then return false end
     end
     return true
 end
 
+local noDependencyShortfalls = {}
+
 local function dependencyShortfalls(job, task)
+    local dependencies = task.dependencies
+    if not dependencies or type(dependencies) == "table" and getmetatable(dependencies) == nil
+        and dependencies[1] == nil then
+        if currentStandaloneTask(job, task) then return noDependencyShortfalls, false end
+        return
+    end
     local byId, shortfalls, pending = taskMap(job), {}, false
     if byId[task.taskId] ~= task then return end
-    for _, dependency in ipairs(task.dependencies or {}) do
+    for _, dependency in ipairs(dependencies) do
         local producer = byId[dependency]
         if not producer then return end
         if producer.status ~= "complete" then
@@ -2292,9 +2337,7 @@ local function nextReadyTask(jobs, currentProfessionID, preferredJob, eligible, 
     return fallbackJob, fallbackTask
 end
 
-function Queue.NextTask(currentProfessionID, preferredJob, eligible)
-    if not state then return end
-    local jobs = Queue.GetOpenJobs()
+local function firstInterruptedTask(jobs, preferredJob)
     for _, job in ipairs(jobs) do
         if (not preferredJob or job == preferredJob) and isOpen(job) then
             for _, task in ipairs(job.tasks or {}) do
@@ -2302,6 +2345,17 @@ function Queue.NextTask(currentProfessionID, preferredJob, eligible)
             end
         end
     end
+end
+
+function Queue.GetFirstInterruptedTask()
+    if state then return firstInterruptedTask(Queue.GetOpenJobs()) end
+end
+
+function Queue.NextTask(currentProfessionID, preferredJob, eligible)
+    if not state then return end
+    local jobs = Queue.GetOpenJobs()
+    local job, task = firstInterruptedTask(jobs, preferredJob)
+    if job then return job, task end
     return nextReadyTask(jobs, currentProfessionID, preferredJob, eligible)
 end
 
@@ -3601,17 +3655,20 @@ function Queue.PurchaseRemaining(job, requirement, requirementID)
     return math.max(0, remaining - pending), math.min(remaining, pending), spent
 end
 
-function Queue.GetRequirements(job)
-    local requirements = {}
+local function collectRequirements(job, admit, first)
+    local requirements = not first and {}
     for _, candidate in ipairs(Queue.GetOpenJobs()) do
         if (not job or candidate == job) and isOpen(candidate) and candidate.status ~= "invalidated"
             and not Queue.IsClearing(candidate) then
             for index, requirement in ipairs(candidate.requirements or {}) do
-                local remaining, quantity = Queue.AcquisitionRemaining(candidate, requirement)
-                if remaining > 0 then
+                local remaining, quantity
+                if not admit or admit(candidate, requirement) then
+                    remaining, quantity = Queue.AcquisitionRemaining(candidate, requirement)
+                end
+                if remaining and remaining > 0 then
                     local uncovered, pending = Queue.PurchaseRemaining(candidate, requirement, index)
                     local supply = candidate.networkSupply and candidate.networkSupply[index]
-                    requirements[#requirements + 1] = {
+                    local entry = {
                         job = candidate, requirement = requirement, id = index, quantity = quantity,
                         itemID = requirement.itemID,
                         kind = requirement.kind == "manual" and "auction" or requirement.kind,
@@ -3621,11 +3678,21 @@ function Queue.GetRequirements(job)
                             quantity = remaining, covered = pending, remaining = uncovered,
                             routes = supply and supply.routes or {}} or nil,
                     }
+                    if first then return entry end
+                    requirements[#requirements + 1] = entry
                 end
             end
         end
     end
-    return requirements
+    return requirements or nil
+end
+
+function Queue.GetRequirements(job, admit)
+    return collectRequirements(job, admit)
+end
+
+function Queue.GetFirstRequirement(job)
+    return collectRequirements(job, nil, true)
 end
 
 function Queue.CreditAcquisition(job, index, count, physical, externalReceipt, observedVendorReceipt)
@@ -3708,29 +3775,43 @@ local function outstandingOutput(job, includeInvalidated, completedExecutions)
     local viaBank = 0
     local taskByID = taskMap(job)
     if job.allocations then
-        local produced, acquired, craftInputs, sourcedInputs = {}, {}, {}, {}
+        local produced, acquired, craftInputs, sourcedInputs
         for _, allocation in ipairs(job.allocations) do
             if allocation.producerTaskId then
-                addCount(allocation.goal and produced or craftInputs, allocation.producerTaskId, allocation.quantity)
+                if allocation.goal then
+                    produced = produced or {}
+                    addCount(produced, allocation.producerTaskId, allocation.quantity)
+                else
+                    craftInputs = craftInputs or {}
+                    addCount(craftInputs, allocation.producerTaskId, allocation.quantity)
+                end
             elseif allocation.requirementId then
-                addCount(allocation.goal and acquired or sourcedInputs, allocation.requirementId, allocation.quantity)
+                if allocation.goal then
+                    acquired = acquired or {}
+                    addCount(acquired, allocation.requirementId, allocation.quantity)
+                else
+                    sourcedInputs = sourcedInputs or {}
+                    addCount(sourcedInputs, allocation.requirementId, allocation.quantity)
+                end
             elseif allocation.goal and allocation.kind == "owned" then
                 remaining = remaining - allocation.quantity
             end
         end
-        for taskID, promised in pairs(produced) do
-            local task = taskByID[taskID]
-            local available = task and math.max(0, completedExecutions(task) * task.yield
-                - (craftInputs[taskID] or 0)) or 0
-            remaining = remaining - math.min(promised, available)
+        if produced then
+            for taskID, promised in pairs(produced) do
+                local task = taskByID[taskID]
+                local available = task and math.max(0, completedExecutions(task) * task.yield
+                    - (craftInputs and craftInputs[taskID] or 0)) or 0
+                remaining = remaining - math.min(promised, available)
+            end
         end
         local action = job.acquisition
         for index, requirement in ipairs(job.requirements or {}) do
             local id = tostring(requirement.requirementId)
             local received = requirement.quantity - (requirement.remaining or requirement.quantity)
-            local inputs = sourcedInputs[id] or 0
+            local inputs = sourcedInputs and sourcedInputs[id] or 0
             local available = math.max(0, received - inputs)
-            local expected = acquired[id] or 0
+            local expected = acquired and acquired[id] or 0
             local confirmed = math.min(expected, available)
             remaining = remaining - confirmed
             if requirement.kind == "bank" then
@@ -3900,7 +3981,10 @@ end
 
 function Queue.InvalidateRecipes(catalog)
     local dirty
-    for _, job in ipairs(Queue.GetJobs()) do
+    local jobs = Queue.GetJobs()
+    local lists = state and jobs == state.jobs and jobListsCache
+    if lists and #lists.open < #jobs then jobs = lists.open end
+    for _, job in ipairs(jobs) do
         if settleDeferredInvalidation(job) then
             dirty = true
         elseif isOpen(job) and job.status ~= "invalidated" and not Queue.IsClearing(job) then

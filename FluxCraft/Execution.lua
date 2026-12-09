@@ -306,13 +306,14 @@ local function timingPart(value)
     return #text .. ":" .. text
 end
 
-local function craftTimingKey(task)
+local function craftTimingKey(task, expectedScope)
     local state = FC.state
     if not task or not task.recipeId or not task.recipeRevision or not task.outputItemID or not state.char
         or not state.characterKey or task.actorKey ~= state.characterKey or not tonumber(state.clientBuild)
         or type(task.executions) ~= "number" or task.executions < 1 then return end
     local scope = table.concat({timingPart(FC.target), timingPart(state.build), timingPart(state.clientBuild),
         timingPart(state.characterKey)})
+    if expectedScope and scope ~= expectedScope then return end
     local catalog = FC.Catalog
     local read = catalog and (catalog.GetRecipeForQueue or catalog.Get)
     local recipe = read and read(task.recipeId)
@@ -334,9 +335,11 @@ local function craftTimingKey(task)
 end
 
 local function craftTimingStore(scope, create)
-    local char = FC.state.char
+    local char = FC.state and FC.state.char
+    if not char then return end
     local saved = char.craftCastTimings
-    if type(saved) == "table" and saved.version == 1 and saved.scope == scope
+    if type(saved) == "table" and saved.version == 1 and type(saved.scope) == "string"
+        and (not scope or saved.scope == scope)
         and type(saved.byRecipe) == "table" and type(saved.order) == "table" then return saved end
     if not create then return end
     saved = {version = 1, scope = scope, byRecipe = {}, order = {}}
@@ -345,7 +348,9 @@ local function craftTimingStore(scope, create)
 end
 
 function Execution.GetCraftCastTiming(task)
-    local scope, key = craftTimingKey(task)
+    local timings = craftTimingStore()
+    if not timings or not next(timings.byRecipe) then return end
+    local scope, key = craftTimingKey(task, timings.scope)
     local saved = scope and craftTimingStore(scope)
     local durations = saved and saved.byRecipe[key]
     if type(durations) ~= "table" or #durations == 0 or #durations > MAX_CRAFT_TIMING_SAMPLES then return end
@@ -3018,11 +3023,11 @@ function Execution.ParseCreatedItem(message)
         addCreationPatterns(creationPatterns, LOOT_ITEM_CREATED_SELF, false)
     end
     for _, entry in ipairs(creationPatterns) do
-        local fields = {message:match(entry.pattern)}
-        local link = fields[entry.linkIndex]
+        local link, countText = message:match(entry.pattern)
+        if entry.linkIndex == 2 then link, countText = countText, link end
         local itemID = link and tonumber(link:match("|Hitem:(%d+)[^|]*|h"))
         if itemID then
-            local count = not entry.countIndex and 1 or tonumber(fields[entry.countIndex])
+            local count = not entry.countIndex and 1 or tonumber(countText)
             if count and count >= 1 and count < math.huge then return itemID, count end
             return
         end

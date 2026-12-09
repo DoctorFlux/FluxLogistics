@@ -328,4 +328,40 @@ do
     ns.RecipeProfit.Hide()
     assert(not copy.starButton:IsShown() and copy.Label.width == 223)
 end
+do
+    active, reliable = true, true
+    rows = {row(51, true), row(52, true), row(53, true), row(54, true)}
+    for _, frame in ipairs(rows) do
+        known[frame.id] = {id = frame.id, learned = true, completeness = "complete", yield = 1}
+    end
+    local profit = ns.RecipeProfit
+    local observed, quoted = 0, {}
+    local revision, preview = profit.Revision, ns.Logistics.Preview
+    local drift
+    profit.Revision = function(...)
+        observed = observed + 1
+        return revision(...)
+    end
+    ns.Logistics.Preview = function(args)
+        quoted[#quoted+1] = args.recipeId
+        if drift then
+            drift = nil
+            versions.market = versions.market + 1
+        end
+        return projectRecipe(args, 100000, 32000)
+    end
+    local stableList = {ScrollBox = scrollBox, handlers = {}, IsVisible = list.IsVisible, HookScript = list.HookScript}
+    profit.Attach(stableList, function() return active end)
+    drain()
+    assert(table.concat(quoted, ",") == "51,52,53,54" and observed == 2,
+        "stable intermediate pricing ticks defer the unused generation read")
+    observed, quoted, drift = 0, {}, true
+    profit.Refresh(true)
+    drain()
+    assert(table.concat(quoted, ",") == "51,52,53,54,51,52,53,54" and observed == 4,
+        "a revision arriving during the sweep starts exactly one new sweep after its last quote")
+    assert(rows[1].profit.text == rows[4].profit.text and rows[4].profit:IsShown())
+    profit.Revision, ns.Logistics.Preview = revision, preview
+end
+
 print("Forever recipe profit estimates, ranks, pooling and native controls passed")

@@ -709,17 +709,28 @@ local function recipientButton(parent, top)
     return control
 end
 
+local function placeWindow(window, point, relative, relativePoint, x, y)
+    local anchors = window.GetNumPoints and window:GetNumPoints()
+    if not (issecretvalue and issecretvalue(anchors)) and anchors == 1 and window.GetPoint then
+        local current, parent, opposite, offsetX, offsetY = window:GetPoint(1)
+        if not (issecretvalue and (issecretvalue(current) or issecretvalue(parent) or issecretvalue(opposite)
+            or issecretvalue(offsetX) or issecretvalue(offsetY))) and current == point and parent == relative
+            and opposite == relativePoint and offsetX == x and offsetY == y then return end
+    end
+    window:ClearAllPoints()
+    window:SetPoint(point, relative, relativePoint, x, y)
+end
+
 local function positionSendToolbar(mail)
     local tab = _G.MailFrameTab1 or _G.MailFrameTab2
     local anchor = tab or mail
     local y = tab and -4 or -28
     local bottom = anchor.GetBottom and anchor:GetBottom()
-    toolbar:ClearAllPoints()
     toolbar.aboveMailbox = bottom and bottom + y < toolbar:GetHeight()
     if toolbar.aboveMailbox then
-        toolbar:SetPoint("BOTTOMLEFT", mail, "TOPLEFT", 12, 4)
+        placeWindow(toolbar, "BOTTOMLEFT", mail, "TOPLEFT", 12, 4)
     else
-        toolbar:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", tab and 0 or 12, y)
+        placeWindow(toolbar, "TOPLEFT", anchor, "BOTTOMLEFT", tab and 0 or 12, y)
     end
 end
 
@@ -728,17 +739,16 @@ local function positionRecipientPalette(mail)
     local top = toolbar.GetTop and toolbar:GetTop()
     local width, height = recipientPalette:GetSize()
     local right = mail:GetRight()
-    recipientPalette:ClearAllPoints()
     if not toolbar.aboveMailbox and (not bottom or bottom >= height + 4) then
-        recipientPalette:SetPoint("TOPLEFT", toolbar, "BOTTOMLEFT", 0, -4)
+        placeWindow(recipientPalette, "TOPLEFT", toolbar, "BOTTOMLEFT", 0, -4)
     elseif toolbar.aboveMailbox and (not top or UIParent:GetHeight() - top >= height + 4) then
-        recipientPalette:SetPoint("BOTTOMLEFT", toolbar, "TOPLEFT", 0, 4)
+        placeWindow(recipientPalette, "BOTTOMLEFT", toolbar, "TOPLEFT", 0, 4)
     elseif (mail:GetLeft() or 0) >= width + 4 then
-        recipientPalette:SetPoint("BOTTOMRIGHT", mail, "BOTTOMLEFT", -4, 0)
+        placeWindow(recipientPalette, "BOTTOMRIGHT", mail, "BOTTOMLEFT", -4, 0)
     elseif right and right + width + 4 <= UIParent:GetWidth() then
-        recipientPalette:SetPoint("BOTTOMLEFT", mail, "BOTTOMRIGHT", 4, 0)
+        placeWindow(recipientPalette, "BOTTOMLEFT", mail, "BOTTOMRIGHT", 4, 0)
     else
-        recipientPalette:SetPoint("BOTTOMLEFT", mail, "TOPLEFT", 0, 4)
+        placeWindow(recipientPalette, "BOTTOMLEFT", mail, "TOPLEFT", 0, 4)
     end
 end
 
@@ -989,15 +999,15 @@ local function place(mail)
     local anchor = viewingLetter and letter or mail
     local gap = 0
     local right, width = anchor:GetRight(), panel:GetWidth()
-    panel:ClearAllPoints()
     if right and right + width + gap <= UIParent:GetWidth() then
-        panel:SetPoint("TOPLEFT", anchor, "TOPRIGHT", gap, 0)
+        placeWindow(panel, "TOPLEFT", anchor, "TOPRIGHT", gap, 0)
     elseif (mail:GetLeft() or 0) >= width + gap then
-        panel:SetPoint("TOPRIGHT", mail, "TOPLEFT", -gap, 0)
+        placeWindow(panel, "TOPRIGHT", mail, "TOPLEFT", -gap, 0)
     elseif viewingLetter then
+        panel:ClearAllPoints()
         return false
     else
-        panel:SetPoint("TOPLEFT", mail, "TOPRIGHT", gap, 0)
+        placeWindow(panel, "TOPLEFT", mail, "TOPRIGHT", gap, 0)
     end
     return true
 end
@@ -1032,18 +1042,18 @@ closeVisit = function()
 end
 
 local function groupStacks(entries)
-    local groups, byIdentity = {}, {}
+    local groups, byRank = {}, {}
     for _, entry in ipairs(entries) do
         for _, item in ipairs(entry.items) do
             local rank, matches = item.rank or false
             if type(item.identity) == "string" and item.identity ~= "" and type(item.count) == "number" and item.count > 0 then
-                matches = byIdentity[item.identity]
+                matches = byRank[rank]
                 if not matches then
                     matches = {}
-                    byIdentity[item.identity] = matches
+                    byRank[rank] = matches
                 end
             end
-            local group = matches and matches[rank]
+            local group = matches and matches[item.identity]
             if group then
                 if not group.members then group.members = {{entry = group.entry, item = group.item}} end
                 group.members[#group.members + 1] = {entry = entry, item = item}
@@ -1053,7 +1063,7 @@ local function groupStacks(entries)
             else
                 group = {entry = entry, item = item, count = item.count, quality = item.quality, hasReturned = entry.returned}
                 groups[#groups + 1] = group
-                if matches then matches[rank] = group end
+                if matches then matches[item.identity] = group end
             end
         end
     end

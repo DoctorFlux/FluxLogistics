@@ -256,6 +256,7 @@ local function showTooltip(tile, previousRecipe)
             tile.craftTooltipRecipe = {characterKey = recipe.characterKey, recipeId = recipe.recipeId,
                 professionId = recipe.professionId}
         end
+        if not record.tooltip and record.getTooltip then record.tooltip = record.getTooltip(record) end
         if record.tooltip then tip:AddLine(record.tooltip, 0.9, 0.82, 0.64, true) end
         local advice = comparison and FC.Pricing and FC.Pricing.BuyInsteadText(comparison)
         if advice then tip:AddLine(advice, 1, 0.25, 0.22, true) end

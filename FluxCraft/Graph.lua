@@ -881,23 +881,31 @@ local function informationCount(reader, itemID)
     return positiveUnits(amount) and amount or 0, cached == true
 end
 
+local function mergeStockActor(assigned, tasks, taskId)
+    local task = taskId and tasks and tasks[taskId]
+    local key = task and task.actorKey
+    if key then
+        if assigned == nil then return key end
+        if assigned ~= key then return false end
+    end
+    return assigned
+end
+
 function Graph.StockActors(root, tasks, actor)
     local actors = {}
     local function collect(node, inherited)
-        local assigned = node.stockActorKey
-        local function collectTask(taskId)
-            local task = taskId and tasks and tasks[taskId]
-            local key = task and task.actorKey
-            if key then
-                if assigned == nil then assigned = key
-                elseif assigned ~= key then assigned = false end
-            end
+        local assigned, taskId = node.stockActorKey, node.taskId
+        if taskId then assigned = mergeStockActor(assigned, tasks, taskId) end
+        local crafts = node.crafts
+        if crafts then
+            for _, craft in ipairs(crafts) do assigned = mergeStockActor(assigned, tasks, craft.taskId) end
         end
-        collectTask(node.taskId)
-        for _, craft in ipairs(node.crafts or {}) do collectTask(craft.taskId) end
         if assigned == nil then assigned = inherited end
         actors[node] = assigned
-        for _, child in ipairs(node.children or {}) do collect(child, assigned) end
+        local children = node.children
+        if children then
+            for _, child in ipairs(children) do collect(child, assigned) end
+        end
     end
     if root then collect(root, actor) end
     return actors

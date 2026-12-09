@@ -698,11 +698,11 @@ local function countMailCarried(itemID)
     return actor and count(actor.key, "bags", itemID)
 end
 
-local function readInbox(watched)
+local function readInbox(watched, captureBags)
     if not next(watched) or not (GetInboxNumItems and GetInboxHeaderInfo and GetInboxItem and GetInboxInvoiceInfo) then return end
     local count, total = GetInboxNumItems()
     if not whole(count) or not whole(total) or count ~= total or count > 100 then return end
-    local view = {stacks = {}, present = {}, bags = {}, actorKey = FC.state.characterKey}
+    local view = {stacks = {}, present = {}, actorKey = FC.state.characterKey}
     local stamp = now()
     for index = 1, count do
         local _, _, sender, subject, _, cod, days, attachments = GetInboxHeaderInfo(index)
@@ -740,8 +740,11 @@ local function readInbox(watched)
             if known ~= attachments then return end
         end
     end
-    for id in pairs(view.present) do
-        view.bags[id] = countMailCarried(id)
+    if captureBags then
+        view.bags = {}
+        for id in pairs(view.present) do
+            view.bags[id] = countMailCarried(id)
+        end
     end
     return view
 end
@@ -761,7 +764,7 @@ local mailbox, observedInbox, collecting = nil, nil, {}
 -- Some clients update the native slot before a secure post-hook runs. Keep the
 -- original complete inbox observation across either single or whole-mail takes.
 function P.NoteInboxTake()
-    if not mailbox or mailbox.actorKey ~= FC.state.characterKey then mailbox = readInbox(awaitingPurchases()) end
+    if not mailbox or mailbox.actorKey ~= FC.state.characterKey then mailbox = readInbox(awaitingPurchases(), true) end
 end
 
 local function observeRemoval(current)
@@ -1043,7 +1046,7 @@ FC:On("READY", function()
             return
         end
         if event == "MAIL_INBOX_UPDATE" then
-            local current = readInbox(awaitingPurchases())
+            local current = readInbox(awaitingPurchases(), true)
             observedInbox = current and current.actorKey
             if current then observeRemoval(current) end
             P.ReconcileInbox()

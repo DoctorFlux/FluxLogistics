@@ -3,6 +3,8 @@ local L = FC.L
 local RecipeList = {}
 FC.RecipeList = RecipeList
 
+local emptyMetadata = {}
+
 local function showFavoriteTooltip(button)
     if not GameTooltip then return end
     GameTooltip:SetOwner(button, "ANCHOR_RIGHT")
@@ -375,7 +377,7 @@ function RecipeList.Select(catalog, profession, preferences, metadata, name, ava
     for key, recipe in pairs(catalog.recipesById or {}) do
         if not aliases[key] and recipe.learned and not recipe.recipeLevel and not recipe.qualityID
             and (recipe.professionId == profession or tostring(recipe.professionId) == professionKey) then
-            local meta = RecipeList.Metadata(catalog, metadata, key) or {}
+            local meta = RecipeList.Metadata(catalog, metadata, key) or emptyMetadata
             if meta.group and meta.group ~= "" then groups[meta.group] = true end
             local category, subcategory, displayName = indexRecipeCategory(nativeCategories, recipe, pendingItemData)
             local count = availability and availability[recipe.id]

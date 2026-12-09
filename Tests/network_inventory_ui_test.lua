@@ -264,12 +264,12 @@ do
             "opening an item paints only the pre-filtered account stock in either host")
         assert(fixture.NetworkUI.OpenAccountStock() == pane)
         items, count = visibleTiles(pane)
-        assert(#filters == 2 and filters[2] == "" and count == 2 and items[11] == "7",
+        assert(#filters == 1 and count == 2 and items[11] == "7",
             "ordinary account stock open still clears the item filter")
         pane:Hide()
         assert(fixture.NetworkUI.OpenItem(11))
         items, count = visibleTiles(pane)
-        assert(#filters == 3 and filters[3] == "11" and count == 1 and items[11] == "7",
+        assert(#filters == 2 and filters[2] == "11" and count == 1 and items[11] == "7",
             "reopening the pane applies the new item filter before rendering")
     end
     inventory.byItem[11] = nil
@@ -2218,6 +2218,141 @@ do
         if separate then assert(pane.accountItems == nil) end
     end
     inventory, recipes, GetServerTime = oldInventory, oldRecipes, oldClock
+end
+
+do
+    local oldInventory, oldRecipes, oldClock = inventory, recipes, GetServerTime
+    local now, itemID = 100, 44021
+    GetServerTime = function() return now end
+    inventory = {revision = 1, ready = true, provider = "syndicator", characters = {alice, bob}, byItem = {
+        [itemID] = {
+            {characterKey = alice.key, location = "mail", status = "cached", expiresAt = 120,
+                transferable = true, quantity = 9, link = "|Hitem:44021|h[Tracked Cloth]|h"},
+            {characterKey = bob.key, location = "bank", status = "cached", transferable = true, quantity = 4},
+            {characterKey = bob.key, location = "mail", status = "cached", expiresAt = 105,
+                transferable = true, quantity = 3},
+        },
+    }}
+    recipes = {revision = 1, byItem = {}}
+    local fixture = setup(true)
+    local selected, unrelatedChecks = bob.key, 0
+    local isObserved = fixture.Network.IsObservedMail
+    fixture.Network.IsObservedMail = function(stock, time)
+        if stock.characterKey ~= selected then unrelatedChecks = unrelatedChecks + 1 end
+        return isObserved(stock, time)
+    end
+    fixture.NetworkOrders.GetRequestedStock = function(actor, storage)
+        if actor == bob.key and storage == "bags-bank" then return {[itemID] = 2} end
+    end
+    local function record()
+        for _, widget in ipairs(widgets) do
+            local value = widget.record
+            if value and value.item and value.item.itemID == itemID and widget:IsVisible()
+                and isChild(widget, FluxLogisticsStockView, true) then return value, widget end
+        end
+    end
+    local labels, oldTooltip = fixture.L.network, GameTooltip
+    local actorStock, formats = labels.actorStock, 0
+    labels.actorStock = {format = function(_, ...)
+        formats = formats + 1
+        return actorStock:format(...)
+    end}
+    local lines
+    GameTooltip = {SetOwner = noop, SetHyperlink = noop, SetItemByID = noop, SetText = noop,
+        Hide = noop, Show = noop, AddLine = function(_, text) lines[#lines + 1] = text end}
+    local function hover(expected)
+        local _, widget = record()
+        lines = {}
+        widget:Fire("OnEnter")
+        assert(#lines == 1 and lines[1] == expected, "hover uses the same stock counts and exact request hints")
+    end
+    fixture.NetworkUI.OpenAllCharacterStock(bob.key, nil, "all")
+    assert(record().count == 7 and record().requested == 2 and record().stockActorKey == bob.key
+        and record().stockLocation == "bags-bank", "character stock retains local rows, counts and request targets")
+    assert(unrelatedChecks == 0, "character stock checks mail observation only for the selected character")
+    local initialFormats = formats
+    local beforeExpiry = table.concat({actorStock:format(bob.name, 7), labels.stockLocationCount:format(labels.locations.bank, 4),
+        labels.stockLocationCount:format(labels.locations.mail, 3), labels.stockRequestQuantity:format(2)}, "\n")
+    hover(beforeExpiry)
+    hover(beforeExpiry)
+    now = 105
+    FluxLogisticsStockView.scrollStock(nil, -1)
+    assert(record().count == 4 and record().requested == 2, "character mail expires without a new inventory revision")
+    hover(table.concat({actorStock:format(bob.name, 4), labels.stockLocationCount:format(labels.locations.bank, 4),
+        labels.stockRequestQuantity:format(2)}, "\n"))
+    selected = alice.key
+    fixture.NetworkUI.OpenAllCharacterStock(alice.key, nil, "all")
+    assert(record().count == 9 and record().stockLocation == "mail" and unrelatedChecks == 0,
+        "switching actors uses the new character's visible and requestable mail")
+    hover(table.concat({actorStock:format(alice.name, 9), labels.stockLocationCount:format(labels.locations.mail, 9),
+        labels.baganatorRequestHint, labels.localMailStackTip}, "\n"))
+    labels.actorStock, GameTooltip = actorStock, oldTooltip
+    assert(initialFormats == 0 and formats == 3, "character stock should format only newly hovered rows")
+    inventory, recipes, GetServerTime = oldInventory, oldRecipes, oldClock
+end
+
+do
+    local fixture = setup(false)
+    local current = fixture.NetworkInventory.GetCurrentActor()
+    local oldClient, oldRegion, oldVerified = current.client, current.region, current.scopeVerified
+    current.client, current.region, current.scopeVerified = "forever", 3, true
+    fixture.NetworkInventory.GetActor = function(key) return key == current.key and current or bob end
+    local hasWarband, probes = true, 0
+    fixture.NetworkInventory.HasWarband = function() probes = probes + 1; return hasWarband end
+    load("NetworkOrders", fixture)
+    local orders = fixture.NetworkOrders
+    local function request(id, quantity, jobID, requirementID, requester)
+        return {id = id, kind = "item", status = "requested", itemID = 10, quantity = quantity,
+            requesterKey = requester or current.key, sourceKey = bob.key, sourceLocation = "bank",
+            linkedJobID = jobID, linkedRequirementID = requirementID}
+    end
+    local rows = {
+        [2] = request(2, 12, 70, 71, bob.key),
+        [3] = request(3, 11, 70, 72),
+        [8] = request(8, 4, 70, 71),
+        [20] = request(20, 9, 70, 71),
+        [30] = request(30, 7, 80, 71),
+        [31] = "old journal scalar",
+    }
+    rows[1] = request(1, 15, 70, 71)
+    rows[1].kind = "purchase"
+    local world, revision = assert(orders.GetScope(current)), 55
+    fixture.state.db.networkOrders = {schema = 1, worlds = {[world] = {orders = rows, revision = revision}}}
+    local result
+    local openOrders = orders.GetOpen
+    orders.GetOpen = function(...)
+        local opened = openOrders(...)
+        result = #opened
+        return opened
+    end
+    fixture.Queue = {AcquisitionRemaining = function() error("existing-only must preserve the read path") end}
+    local entry = {job = {id = 70}, itemID = 10, id = 71}
+    local function shown(quantity)
+        local roster = FluxLogisticsCharacters
+        if not roster or not roster:IsShown() then return false end
+        local wanted = fixture.L.network.stockRequestQuantity:format(quantity)
+        for _, font in ipairs(roster.fontRegions) do
+            if font:GetText() == wanted then return true end
+        end
+    end
+    assert(fixture.NetworkUI.OpenQueueSupply(entry, true) and shown(4)
+        and not fixture.NetworkQuantity.IsShown() and orders.GetRevision() == revision)
+    local scoped = result
+    assert(not fixture.NetworkUI.OpenQueueSupply({job = {id = 99}, itemID = 10, id = 71}, true))
+    local absent = result
+
+    rows[7] = request(7, 3, 70, 71)
+    rows[7].sourceLocation = "warband"
+    assert(fixture.NetworkUI.OpenQueueSupply(entry, true) and shown(3) and result == 6 and probes > 0)
+    hasWarband = false
+    assert(fixture.NetworkUI.OpenQueueSupply(entry, true) and shown(4) and result == 5,
+        "an unavailable Warband order cannot replace the earlier eligible match")
+    rows[7] = nil
+    rows[5] = setmetatable(request(5, 6, 70, 71), {})
+    assert(fixture.NetworkUI.OpenQueueSupply(entry, true) and shown(6) and result == 6,
+        "saved dynamic rows keep the original ordered list projection")
+    assert(scoped == 2 and absent == 0, "queue supply should project only the matching open order rows")
+    current.client, current.region, current.scopeVerified = oldClient, oldRegion, oldVerified
 end
 
 print("Network inventory sorting, restock targets, character storage, native bag entry and request controls passed")

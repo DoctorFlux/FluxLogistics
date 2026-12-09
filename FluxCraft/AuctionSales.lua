@@ -353,23 +353,26 @@ local function settle()
     newLines, notifications = {}, {}
     matchOwnedSales()
 
-    local recent, now = {}, GetTime()
+    local now = GetTime()
     matchTimedInvoices(now)
-    for _, sale in ipairs(pending) do
-        if now - sale.time <= recentSeconds then
-            local name = sale.name
-            if recent[name] == nil then recent[name] = sale else recent[name] = false end
+    if next(receipts) then
+        local recent = {}
+        for _, sale in ipairs(pending) do
+            if now - sale.time <= recentSeconds then
+                local name = sale.name
+                if recent[name] == nil then recent[name] = sale else recent[name] = false end
+            end
         end
-    end
-    for name, receipt in pairs(receipts) do
-        local sale = recent[name]
-        if now - receipt.time > recentSeconds or sale ~= nil then receipts[name] = nil end
-        if sale and not receipt.ambiguous and not sale.paid and now - receipt.time <= recentSeconds
-            and math.abs(receipt.time - sale.time) <= recentSeconds then
-            if receipt.pending then
-                showPayout(sale, receipt.quantity, receipt.copper, receipt)
-            elseif not sale.expectedInvoice and not sale.priced then
-                resolvedPrice(sale, receipt.quantity, receipt.copper)
+        for name, receipt in pairs(receipts) do
+            local sale = recent[name]
+            if now - receipt.time > recentSeconds or sale ~= nil then receipts[name] = nil end
+            if sale and not receipt.ambiguous and not sale.paid and now - receipt.time <= recentSeconds
+                and math.abs(receipt.time - sale.time) <= recentSeconds then
+                if receipt.pending then
+                    showPayout(sale, receipt.quantity, receipt.copper, receipt)
+                elseif not sale.expectedInvoice and not sale.priced then
+                    resolvedPrice(sale, receipt.quantity, receipt.copper)
+                end
             end
         end
     end
@@ -478,19 +481,21 @@ local function observe(previous, count, readRow, mail)
         local name, quantity, copper, eta, receivedAt, isPending, deposit, cut = readRow(index)
         if readable(name, "string") and nonnegative(copper) and (mail or positive(quantity)) then
             quantity = positive(quantity) and quantity or nil
-            local key = table.concat({name, quantity or 0, copper}, "\031")
+            local key = name .. "\031" .. (quantity or 0) .. "\031" .. copper
             local seen = (rows[key] or 0) + 1
             rows[key] = seen
             now = now or GetTime()
-            local receipt = {name = name, quantity = quantity, copper = copper, time = now, pending = isPending,
-                eta = eta, receivedAt = receivedAt, deposit = deposit, cut = cut}
-            if receivedAt and quantity then paid[#paid + 1] = receipt end
-            if eta or receivedAt then
-                delayedInvoices[#delayedInvoices + 1] = receipt
-            elseif previous and (not mail or isPending) and seen > (previous[key] or 0) then
-                local earlier = receipts[name]
-                receipts[name] = earlier and now - earlier.time <= recentSeconds
-                    and {time = now, ambiguous = true} or receipt
+            if eta or receivedAt or previous and (not mail or isPending) and seen > (previous[key] or 0) then
+                local receipt = {name = name, quantity = quantity, copper = copper, time = now, pending = isPending,
+                    eta = eta, receivedAt = receivedAt, deposit = deposit, cut = cut}
+                if receivedAt and quantity then paid[#paid + 1] = receipt end
+                if eta or receivedAt then
+                    delayedInvoices[#delayedInvoices + 1] = receipt
+                else
+                    local earlier = receipts[name]
+                    receipts[name] = earlier and now - earlier.time <= recentSeconds
+                        and {time = now, ambiguous = true} or receipt
+                end
             end
         end
     end

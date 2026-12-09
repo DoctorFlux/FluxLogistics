@@ -959,7 +959,8 @@ local function accountRows(data, filter, professionID, window)
     end
     window.accountItems = nil
     local entries = {}
-    for _, item in ipairs(FC.Network.Search(data, filter)) do
+    local items = filter == "" and data.items or FC.Network.Search(data, filter)
+    for _, item in ipairs(items) do
         local count = mode ~= "crafts" and cached.totals[item.itemID]
         local craft, cooldowns, cooldownCandidates = firstCraft(data, item, mode, nil, professionID, now)
         local stocked = mode ~= "crafts" and count and count > 0 and (not professionID or craft ~= nil)
@@ -986,9 +987,24 @@ local function accountRows(data, filter, professionID, window)
     return entries, empty
 end
 
+local function characterStockTooltip(record)
+    local text = L.actorStock:format(record.stockName, record.count)
+    if record.stockBags then text = text .. "\n" .. L.stockLocationCount:format(L.locations.bags, record.stockBags) end
+    if record.stockBank then text = text .. "\n" .. L.stockLocationCount:format(L.locations.bank, record.stockBank) end
+    if record.stockMail then text = text .. "\n" .. L.stockLocationCount:format(L.locations.mail, record.stockMail) end
+    if record.stockExpected then text = text .. " · " .. L.mailExpectedCount:format(record.stockExpected) end
+    if record.requested > 0 then text = text .. "\n" .. L.stockRequestQuantity:format(record.requested) end
+    if record.stockRequestHint then
+        text = text .. "\n" .. L.baganatorRequestHint
+        if record.stockLocation == "mail" then text = text .. "\n" .. L.localMailStackTip end
+    end
+    return text
+end
+
 local function inventoryRows(data, actor, location, filter, showBound)
     local details = {}
-    local mode = inventoryMode(location == "all" and FC.NetworkCrafting ~= nil)
+    local all = location == "all"
+    local mode = inventoryMode(all and FC.NetworkCrafting ~= nil)
     local active = data.activeCharacter or FC.NetworkInventory.GetCurrentActor()
     local own = active and active.key == actor.key
     local owner
@@ -1010,45 +1026,37 @@ local function inventoryRows(data, actor, location, filter, showBound)
     local emptyStock = mode == "crafts" and {}
     for _, item in ipairs(FC.Network.Search(data, filter or "", owner)) do
         local craft, cooldowns, cooldownCandidates = firstCraft(data, item, mode, actor.key, nil, now)
-        local total, expected, byLocation = 0, 0, {}
-        local quality, icon
+        local total, expected = 0, 0
+        local bags, bank, mail, quality, icon
         for _, stock in ipairs(emptyStock or item.stock) do
             local storage = stock.location
-            local include = storage == location or location == "all"
-                and (storage == "bags" or storage == "bank" or storage == "mail" and FC.Network.IsObservedMail(stock, now))
-            if include and stock.characterKey == owner and stock.status ~= "expired"
+            if stock.characterKey == owner and (storage == location or all and (storage == "bags" or storage == "bank"
+                or storage == "mail" and FC.Network.IsObservedMail(stock, now))) and stock.status ~= "expired"
                 and (not stock.expiresAt or stock.expiresAt > now)
                 and (showBound or not FC.Network.IsBoundStock(item.itemID, stock, bindings)) then
                 total = total + stock.quantity
                 quality, icon = quality or stock.quality, icon or stock.icon
-                byLocation[storage] = (byLocation[storage] or 0) + stock.quantity
+                if all then
+                    if storage == "bags" then bags = (bags or 0) + stock.quantity
+                    elseif storage == "bank" then bank = (bank or 0) + stock.quantity
+                    else mail = (mail or 0) + stock.quantity end
+                end
                 if stock.status == "expected" then expected = expected + stock.quantity end
             end
         end
         local stocked
         if total > 0 then
-            local tooltip = L.actorStock:format(owner and actor.name or L.sharedStorage, total)
-            if location == "all" then
-                for _, storage in ipairs(characterStorage) do
-                    if byLocation[storage] then
-                        tooltip = tooltip .. "\n" .. L.stockLocationCount:format(L.locations[storage], byLocation[storage])
-                    end
-                end
-            end
-            if expected > 0 then tooltip = tooltip .. " · " .. L.mailExpectedCount:format(expected) end
             local sourceLocation = primaryLocation
-            if location == "all" and not (byLocation.bank or not own and byLocation.bags) then
-                sourceLocation = byLocation.mail and "mail" or nil
+            if all and not (bank or not own and bags) then
+                sourceLocation = mail and "mail" or nil
             end
             local pending = (requested and requested[item.itemID] or 0)
                 + (requestedMail and requestedMail[item.itemID] or 0)
-            if pending > 0 then tooltip = tooltip .. "\n" .. L.stockRequestQuantity:format(pending) end
-            if sourceLocation and (own or craft) then
-                tooltip = tooltip .. "\n" .. L.baganatorRequestHint
-                if sourceLocation == "mail" then tooltip = tooltip .. "\n" .. L.localMailStackTip end
-            end
-            stocked = {key = item.itemID, item = item, count = total, tooltip = tooltip, quality = quality, icon = icon,
-                stockActorKey = sourceLocation and requestActor, stockLocation = sourceLocation, requested = pending}
+            stocked = {key = item.itemID, item = item, count = total, getTooltip = characterStockTooltip,
+                stockName = owner and actor.name or L.sharedStorage, stockBags = bags, stockBank = bank, stockMail = mail,
+                stockExpected = expected > 0 and expected or nil, stockRequestHint = sourceLocation and (own or craft) and true or nil,
+                quality = quality, icon = icon, stockActorKey = sourceLocation and requestActor,
+                stockLocation = sourceLocation, requested = pending}
             details[#details + 1] = stocked
         end
         if craft then addCraftButton(details, item, craft, stocked, actor.key, nil, cooldowns, cooldownCandidates) end
@@ -1491,10 +1499,10 @@ local function openCraft(record, mailboxRequest, delivery)
 end
 
 local function addMailboxCraftGroups(groups, data, item, crafterKey, now)
-    if #item.recipes == 0 then return end
-    local byCrafter, keys = {}, {}
     local crafting = FC.NetworkCrafting
     local candidates, binding, activeKey = (crafting.MailboxCandidates or crafting.Candidates)(data, item, crafterKey)
+    if #candidates == 0 then return end
+    local byCrafter, keys = {}, {}
     for _, recipe in ipairs(candidates) do
         local key = recipe.characterKey
         local detail = byCrafter[key]
@@ -1504,7 +1512,6 @@ local function addMailboxCraftGroups(groups, data, item, crafterKey, now)
         end
         detail.recipes[#detail.recipes + 1] = recipe
     end
-    if #keys == 0 then return end
     for _, stock in ipairs(item.stock) do
         local detail = byCrafter[stock.characterKey]
         if detail and (stock.location == "bags" or stock.location == "bank"
@@ -1535,8 +1542,9 @@ function UI.GetMailboxCraftGroups(data, crafterKey)
     local groups = {}
     if not FC.NetworkCrafting then return groups end
     local now = clock()
-    for _, item in ipairs(FC.Network.Search(data, "", crafterKey, true)) do
-        addMailboxCraftGroups(groups, data, item, crafterKey, now)
+    local items = crafterKey and FC.Network.Search(data, "", crafterKey, true) or data.items
+    for _, item in ipairs(items) do
+        if #item.recipes > 0 then addMailboxCraftGroups(groups, data, item, crafterKey, now) end
     end
     return groups
 end
@@ -2233,9 +2241,12 @@ function UI.OpenQueueSupply(entry, existingOnly)
     if not entry or not (inventory and network and network.TransferSources and queue) then return false end
     local actor = inventory.GetCurrentActor()
     if not actor or not actor.scopeVerified then return false end
-    for _, order in ipairs(FC.NetworkOrders.GetOpen()) do
-        if order.requesterKey == actor.key and order.linkedJobID == entry.job.id
-            and order.linkedRequirementID == entry.id then
+    local function matchesRequirement(order)
+        return order.requesterKey == actor.key and order.linkedJobID == entry.job.id
+            and order.linkedRequirementID == entry.id
+    end
+    for _, order in ipairs(FC.NetworkOrders.GetOpen(nil, matchesRequirement)) do
+        if matchesRequirement(order) then
             UI.OpenItem(entry.itemID)
             stockRequestResult(order)
             return true

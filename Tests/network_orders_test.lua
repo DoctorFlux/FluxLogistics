@@ -1081,15 +1081,30 @@ do
     }
     stacks = {}
     assert(transferOrders.GetLinkedSupply(42, 1)[1].id == order.id)
-    assert(not transferOrders.IsCollectingProcurement(itemID) and transferOrders.CollectMail(order.id))
+    local getActor, actorReads = inventory.GetCurrentActor, 0
+    inventory.GetCurrentActor = function()
+        actorReads = actorReads + 1
+        return getActor()
+    end
+    assert(not transferOrders.IsCollectingProcurement(itemID))
+    local idleReads = actorReads
+    assert(transferOrders.CollectMail(order.id))
+    local beforeChecks = actorReads
     assert(transferOrders.IsCollectingProcurement(itemID) and not transferOrders.IsCollectingProcurement(itemID + 1))
+    logInAs(source)
+    assert(not transferOrders.IsCollectingProcurement(itemID), "another actor does not own the active collection")
+    logInAs(requester)
+    assert(actorReads == beforeChecks + 3, "active collection checks use the current actor")
     local evidence = {kind = "collected", confirmed = true, before = pickup.before, reference = shipment.reference,
         itemID = itemID, quantity = 2, sender = source.key, markID = order.id}
     assert(not pickup.report(order.id, evidence) and root.requirements[1].remaining == 4,
         "a callback alone cannot credit unobserved materials")
     stacks, generation = {receivedStack}, generation + 1
-    assert(pickup.report(order.id, evidence) and root.requirements[1].remaining == 2
-        and not transferOrders.IsCollectingProcurement(itemID))
+    assert(pickup.report(order.id, evidence) and root.requirements[1].remaining == 2)
+    local afterReceipt = actorReads
+    assert(not transferOrders.IsCollectingProcurement(itemID))
+    local settledReads = actorReads - afterReceipt
+    inventory.GetCurrentActor = getActor
     assert(transferOrders.Get(order.id).status == "complete"
         and transferOrders.GetLinkedSupply(42, 1)[1].id == parcels[2].id)
     root.status = "cancelled"
@@ -1097,6 +1112,7 @@ do
     assert(#transferOrders.GetLinkedSupply(42, 1) == 0 and transferOrders.Get(order.id).status == "complete"
         and transferOrders.Get(parcels[2].id).status == "cancelled",
         "cancelling the original craft preserves the verified delivery and stops the unsent parcel")
+    assert(idleReads == 0 and settledReads == 0, "inactive procurement checks should skip actor reads")
     inventory.GetLiveLocationCount, Flux = nil, nil
 end
 
@@ -2151,6 +2167,111 @@ do
     assert(groupedOrders.Cancel(2))
     check(groupedOrders.List, {[15] = true})
     assert(groupedOrders.Get(1).nextAction == "deliver" and groupedOrders.Get(3).nextAction == "gather")
+end
+
+do
+    logInAs(requester)
+    local projected, runtime = loadOrders()
+    local world = projected.GetScope(requester)
+    local journal = {}
+    runtime.state.db = {networkOrders = {schema = 1, worlds = {[world] = {orders = journal, revision = 1}}}}
+    assert(loadfile("FluxCraft/NetworkFollowup.lua"))("FluxLogistics", runtime)
+    local followup = runtime.NetworkFollowup
+    local function add(id, status, receiver, sentAt)
+        local order = {id = id, kind = "item", status = status, itemID = 4306, quantity = id,
+            requesterKey = receiver, sourceKey = source.key, sourceLocation = "bags"}
+        if sentAt then
+            order.mail = {state = "in-transit", recipient = receiver, sentAt = sentAt,
+                reference = "FL-NET-" .. id, itemID = order.itemID, quantity = id}
+        end
+        journal[id] = order
+        return order
+    end
+    add(5, "sent", requester.key, 100)
+    add(2, "sent", requester.key, 100)
+    add(3, "requested", requester.key)
+    add(4, "sent", source.key, 100)
+    add(1, "complete", requester.key, 100)
+    add(6, "sent", requester.key, 100).destinationLocation = "bank"
+    add(7, "sent", requester.key, 100).mail.returnedAt = 101
+    add(8, "sent", requester.key, 100).mail.recipient = source.key
+    add(9, "sent", requester.key, 100).kind = "purchase"
+    assert(#projected.GetOpen() == 6, "the ordinary open order projection retains its existing scope")
+    local sent = projected.GetOpen(requester.key)
+    assert(#sent == 4 and sent[1].id == 2 and sent[2].id == 5 and sent[3].id == 7 and sent[4].id == 8,
+        "sent recipient projection admits only the requested recipient in journal order")
+    sent[1].mail.quantity = 1000
+    assert(journal[2].mail.quantity == 2, "the scoped projection still detaches mail from the saved journal")
+    local frame = MailFrame
+    local open, checked = false, {}
+    MailFrame = {IsShown = function() return open end}
+    projected.GetVerifiedInboxQuantity = function(id)
+        checked[#checked + 1] = id
+        return id == 2 and 2 or nil
+    end
+    assert(followup.GetIncoming()[4306] == 7 and #checked == 0)
+    assert(followup.GetIncoming(source.key)[4306] == 4 and #checked == 0)
+    open = true
+    assert(followup.GetIncoming()[4306] == 5 and #checked == 2 and checked[1] == 2 and checked[2] == 5,
+        "the scoped projection preserves sorted physical checks and exact observed quantities")
+    open = false
+    assert(followup.GetIncoming()[4306] == 5 and #checked == 2,
+        "a closed mailbox retains the exact earlier observation")
+    journal[2].status, journal[5].status = "complete", "complete"
+    assert(not next(followup.GetIncoming()), "completed shipments no longer count as incoming")
+    MailFrame = frame
+end
+
+do
+    local actorReads, handlers = 0, {}
+    local counts = {bank = 12, bags = 2}
+    local inventory = {
+        GetCurrentActor = function() actorReads = actorReads + 1; return requester end,
+        GetActor = function() return requester end,
+        GetLiveLocationCount = function(key, location, itemID)
+            assert(key == requester.key and itemID == 17)
+            return counts[location]
+        end,
+    }
+    logInAs(requester)
+    local fixture = {state = {ready = true, db = {}, characterKey = "fixture-character"},
+        NetworkInventory = inventory, Queue = {GetJob = function() end}}
+    function fixture:On(event, listener)
+        handlers[event] = handlers[event] or {}
+        handlers[event][#handlers[event] + 1] = listener
+    end
+    function fixture:Emit(event, ...)
+        for _, fn in ipairs(handlers[event]) do fn(self, ...) end
+    end
+    assert(loadfile("FluxCraft/NetworkOrders.lua"))("FluxLogistics", fixture)
+    local orders = fixture.NetworkOrders
+    fixture:Emit("READY")
+    fixture:Emit("INVENTORY_CHANGED")
+    fixture:Emit("QUEUE_CHANGED")
+    fixture:Emit("CATALOG_CHANGED")
+    local emptyReads = actorReads
+    assert(not fixture.state.db.networkOrders)
+
+    local pickup = {id = 1, kind = "item", status = "requested", itemID = 17, quantity = 4,
+        requesterKey = requester.key, sourceKey = requester.key, sourceLocation = "bank"}
+    local world = assert(orders.GetScope(requester))
+    local journal = {schema = 1, worlds = {[world] = {revision = 0, orders = {pickup}}}}
+    fixture.state.db.networkOrders = journal
+    fixture:Emit("INVENTORY_CHANGED")
+    assert(pickup.status == "requested" and not pickup.receivedQuantity)
+    counts.bank, counts.bags = 8, 6
+    fixture:Emit("INVENTORY_CHANGED")
+    assert(pickup.status == "complete" and pickup.receivedQuantity == 4 and orders.GetRevision() == 1,
+        "an order first saved after idle still observes and settles its exact pickup")
+
+    local virtual = 0
+    fixture.state.db = setmetatable({}, {__index = function(_, key)
+        if key == "networkOrders" then virtual = virtual + 1; return journal end
+    end})
+    local priorReads = actorReads
+    fixture:Emit("INVENTORY_CHANGED")
+    assert(virtual > 0 and actorReads == priorReads + 1, "dynamic saved roots retain normal provider and storage reads")
+    assert(emptyReads == 0, "missing order journals should skip idle actor construction")
 end
 
 print("network orders ownership, source queue, native mail recipient and completion tests passed")

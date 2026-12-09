@@ -88,6 +88,9 @@ local ns = {
 
 assert(loadfile("FluxCraft/NetworkBaganator.lua"))("FluxLogistics", ns)
 assert(not ns.NetworkBaganator.Attach(), "normal standalone operation has no dependency on Baganator")
+ns.NetworkOrders = {Get = function() error("unattached Baganator must not read an order for a badge") end}
+orderChanged(nil, "request-249391")
+ns.NetworkOrders = nil
 
 Baganator = {
     API = {Skins = {
@@ -218,6 +221,7 @@ hooksecurefunc = function(host, method, post)
     end
 end
 local toolbar, builds = nil, 0
+local geometryWrites = {clear = 0, point = 0, size = 0, level = 0}
 CreateFrame = function(kind, _, parent, template)
     assert(kind == "Button" and parent == backpack and template == "UIPanelButtonTemplate")
     toolbar = {
@@ -227,9 +231,26 @@ CreateFrame = function(kind, _, parent, template)
         end,
         Hide = function(self) self.shown = false end,
         SetShown = function(self, value) self.shown = value end,
-        SetSize = noop, SetFrameLevel = noop, ClearAllPoints = noop,
+        GetNumPoints = function(self) return self.extraAnchor and 2 or self.anchor and 1 or 0 end,
+        GetPoint = function(self) return (unpack or table.unpack)(self.anchor or {}) end,
+        GetWidth = function(self) return self.width end,
+        GetHeight = function(self) return self.height end,
+        GetFrameLevel = function(self) return self.level end,
+        ClearAllPoints = function(self)
+            geometryWrites.clear = geometryWrites.clear + 1
+            self.anchor, self.extraAnchor = nil, nil
+        end,
         SetPoint = function(self, point, frame, relativePoint, dx, dy)
+            geometryWrites.point = geometryWrites.point + 1
             self.anchor = {point, frame, relativePoint, dx, dy}
+        end,
+        SetSize = function(self, width, height)
+            geometryWrites.size = geometryWrites.size + 1
+            self.width, self.height = width, height
+        end,
+        SetFrameLevel = function(self, level)
+            geometryWrites.level = geometryWrites.level + 1
+            self.level = level
         end,
     }
     builds = builds + 1
@@ -241,6 +262,17 @@ listeners[1](details)
 listeners[1](details)
 assert(builds == 1 and toolbar.shown and toolbar.anchor[1] == "LEFT" and toolbar.anchor[2] == lastLeft
     and toolbar.anchor[3] == "RIGHT", "Mail is next to the native header controls")
+for kind in pairs(geometryWrites) do geometryWrites[kind] = 0 end
+rootWidth = rootWidth + 18
+backpack:OnSizeChanged()
+assert(toolbar.shown and geometryWrites.clear == 0 and geometryWrites.point == 0
+    and geometryWrites.size == 0 and geometryWrites.level == 0,
+    "resizing the backpack preserves its matching mail button geometry")
+toolbar.extraAnchor, toolbar.width, toolbar.level = true, 42, 0
+backpack:OnSizeChanged()
+assert(toolbar:GetNumPoints() == 1 and toolbar.width == 26 and toolbar.height == 18 and toolbar.level == 701
+    and geometryWrites.clear == 1 and geometryWrites.point == 1 and geometryWrites.size == 1 and geometryWrites.level == 1,
+    "the resize repairs changed geometry together, including an extra anchor")
 toolbar:OnClick()
 assert(mailCalls[#mailCalls].action == "toggle" and mailCalls[#mailCalls].actor == "alt-realm"
     and mailCalls[#mailCalls].backpack == backpack, "Mail uses the displayed character")

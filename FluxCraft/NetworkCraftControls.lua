@@ -309,7 +309,7 @@ local function attachNative(page, host, legacySelection)
     end
     if not panel then
         if not show then return end
-        panel = Controls.CreateInline(page, function() return FC.Catalog.GetNativePrioritySelection(page) end)
+        panel = Controls.CreateInline(page, function() return FC.Catalog.GetNativePrioritySelection(page, true) end)
         panel:SetFrameLevel(page:GetFrameLevel() + 4)
         local background = panel:CreateTexture(nil, "BACKGROUND")
         background:SetAllPoints()

@@ -339,4 +339,89 @@ local integrated = run({rootRecipeId = 2002, quantity = 1, catalog = normalized,
 equal(findTask(integrated, 2001).professionId, 171, "catalog cross-profession task")
 equal(integrated.summary.fullValue, g(1), "catalog planner cost")
 
+do
+    local firstSchematic, firstEnum = C_TradeSkillUI.GetRecipeSchematic, Enum
+    Enum = {CraftingReagentType = {Basic = 0, Optional = 1},
+        TradeskillSlotDataType = {Reagent = 0, ModifiedReagent = 1}}
+    local slots = {
+        {slotIndex = 8, quantityRequired = 2, reagents = {{itemID = 60}, {itemID = 60}}},
+        {slotIndex = 3, quantityRequired = 1, dataSlotType = 1, reagents = {{itemID = 51}, {itemID = 50}}},
+        {slotIndex = 4, quantityRequired = 5, reagents = {{itemID = 60}}},
+        {slotIndex = 5, reagentType = 1, quantityRequired = 2, reagents = {{itemID = 90}}},
+        {slotIndex = 2, quantityRequired = 3, dataSlotType = 1, reagents = {{itemID = 42}, {itemID = 41}}},
+        {quantityRequired = 1, reagents = {{itemID = 72}}},
+    }
+    C_TradeSkillUI.GetRecipeSchematic = function(id)
+        local result = firstSchematic(id)
+        result.reagentSlotSchematics = slots
+        return result
+    end
+    local numericSorts, order = 0, {}
+    local sort = table.sort
+    table.sort = function(values, compare)
+        if compare == nil and type(values[1]) == "number" then numericSorts = numericSorts + 1 end
+        return sort(values, compare)
+    end
+    local refresh, changed = Catalog.Refresh()
+    table.sort = sort
+    yes(refresh and changed, "publish changed reagent choices")
+    local record = Catalog.Get(2002)
+    for index, choice in ipairs(record.reagentChoices) do
+        local fields = {}
+        for _, reagent in ipairs(choice.reagents) do
+            fields[#fields + 1] = ("%d:%d:%d"):format(reagent.itemID, reagent.quantity, reagent.slotIndex)
+        end
+        order[index] = table.concat(fields, ",")
+    end
+    equal(table.concat(order, "|"), "60:2:8,50:1:3,60:5:4,41:3:2,72:1:6|60:2:8,50:1:3,60:5:4,42:3:2,72:1:6|60:2:8,51:1:3,60:5:4,41:3:2,72:1:6|60:2:8,51:1:3,60:5:4,42:3:2,72:1:6",
+        "recipe slots keep input order and expand only genuine alternatives")
+    equal(record.reagents[3].itemID, 60, "shared reagent is canonically sorted")
+    equal(record.reagents[3].quantity, 7, "shared reagent quantities are added across slots")
+    equal(numericSorts, 2, "only the two branching reagent slots need option sorting")
+    local _, refreshed = Catalog.Refresh()
+    yes(not refreshed and Catalog.Get(2002) == record, "matching slot observations retain the published recipe")
+    slots[3].quantityRequired = 6
+    local _, updated = Catalog.Refresh()
+    yes(updated and Catalog.Get(2002).revision == record.revision + 1 and record.reagents[3].quantity == 7,
+        "changed required quantity revises the recipe without altering old snapshot")
+    slots[3].variableQuantities = {[60] = 2}
+    Catalog.Refresh()
+    equal(Catalog.Get(2002).blocker, FluxCraft.L.catalog.variableReagents, "variable slot keeps its original blocker")
+    C_TradeSkillUI.GetRecipeSchematic, Enum = firstSchematic, firstEnum
+end
+
+do
+    local rejectedItem, wantedItem, common = 77641, 77642, 77643
+    local other = {reagents = {{itemID = common, quantity = 1, slotIndex = 5},
+        {itemID = rejectedItem, quantity = 2, slotIndex = 8}}}
+    local selected = {reagents = {{itemID = common, quantity = 1, slotIndex = 5},
+        {itemID = wantedItem, quantity = 2, slotIndex = 8}}}
+    local requested = {reagents = {{itemID = common, quantity = 1, slotIndex = 5},
+        {itemID = wantedItem, quantity = 2, slotIndex = 8}}}
+    local resultRecipe = recipe(18, 171, 77644, 1, selected.reagents)
+    resultRecipe.reagentChoices = {other, selected}
+    local request = {catalog = {recipesById = {[18] = resultRecipe}}, rootRecipeId = 18,
+        characterKey = "current", quantity = 1, bagsOnly = true, inventory = {[common] = 3, [wantedItem] = 6},
+        rootReagentChoice = requested}
+    local format, rejected = string.format, 0
+    string.format = function(pattern, value, ...)
+        if pattern == "%q" and value == tostring(rejectedItem) then rejected = rejected + 1 end
+        return format(pattern, value, ...)
+    end
+    local direct = Planner.PreviewDirect(request, 3, requested)
+    local planned = Planner.Preview(request)
+    string.format = format
+    yes(direct and direct.goal.directCraft and direct.tasks[1].executions == 3, "direct craft accepts exact carried allocation")
+    equal(planned.status, "ready", "forced choice is ready with exact stock")
+    equal(planned.tasks[1].reagentChoice.reagents[2].itemID, wantedItem, "forced choice retains exact item")
+    equal(planned.tasks[1].reagentChoice.reagents[2].slotIndex, 8, "forced choice retains exact slot")
+    equal(rejected, 0, "different item IDs avoid full reagent signature work")
+    requested.reagents[2].quantity = 1
+    yes(not Planner.PreviewDirect(request, 3, requested), "same IDs cannot authorize a different quantity")
+    equal(Planner.Preview(request).blocker, FluxCraft.L.clients.staleReagents, "changed quantity invalidates exact plan")
+    requested.reagents[2].quantity, requested.reagents[2].slotIndex = 2, 9
+    yes(not Planner.PreviewDirect(request, 3, requested), "same IDs and quantity cannot authorize another slot")
+    equal(Planner.Preview(request).blocker, FluxCraft.L.clients.staleReagents, "changed slot invalidates exact plan")
+end
+
 print("FluxCraft planner synthetic fixtures: PASS")

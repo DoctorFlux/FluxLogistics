@@ -55,6 +55,7 @@ local function itemOrder(id, source, receiver, amount)
 end
 
 orders.GetOpen = function() return open end
+orders.GetOpenMailboxOrders = nil
 orders.Get = function(id) return byID[id] end
 orders.GetRevision = function() return revision end
 orders.SendPreparedMail = nil
@@ -282,10 +283,22 @@ do
     assert(not completed and unavailable == "mail-send-unverified" and reads == 1,
         "an unresolved outgoing send is not reported as missing recipient mail")
 
-    arrange(unconfirmed, retained)
+    local before, after = pending(700), pending(703)
+    local savedDiscover = ns.NetworkInventory.GetRequestSupplyLocation
+    local inspectedSources = {}
+    ns.NetworkInventory.GetRequestSupplyLocation = function(order)
+        inspectedSources[#inspectedSources + 1] = order.id
+        return "bank"
+    end
+    arrange(before, unconfirmed, retained, after)
     local actions = followup.GetActions()
     assert(#actions == 1 and actions[1].phase == "send-mail" and actions[1].orderID == retained.id,
         "the alt's intact outgoing draft takes priority over an older unresolved envelope")
+    assert(#inspectedSources == 1 and inspectedSources[1] == before.id,
+        "the exact live draft skips source discovery for later orders")
+    ns.NetworkInventory.GetRequestSupplyLocation = savedDiscover
+    arrange(unconfirmed, retained)
+    actions = followup.GetActions()
     assert(not followup.AutoStageAtMailbox() and sends == 0,
         "an explicit native rejection requires a new manual send")
     assert(followup.Click(actions[1]) and sends == 1 and reads == 1,
@@ -1385,6 +1398,58 @@ do
     wakes[1][2]()
     assert(sends[3] == waiting.id, "an uncollected invoice cannot block carried supplies indefinitely")
     TakeInboxItem, C_Timer, GetServerTime = nil, nil, nil
+end
+
+do
+    local isolated = {state = {ready = true, db = {}}, NetworkInventory = {
+        GetCurrentActor = function() return sender end,
+        GetActor = function(key) return actors[key] end,
+    }}
+    for _, module in ipairs({"NetworkOrders", "NetworkFollowup"}) do
+        assert(loadfile("FluxCraft/" .. module .. ".lua"))("FluxLogistics", isolated)
+    end
+    local liveOrders, liveFollowup = isolated.NetworkOrders, isolated.NetworkFollowup
+    local scope = liveOrders.GetScope(sender)
+    local journal = {}
+    local worldData = {orders = journal, revision = 2}
+    isolated.state.db.networkOrders = {schema = 1, worlds = {[scope] = worldData}}
+    local function shipment(id, source, receiver, state)
+        return {id = id, kind = "item", status = "sent", quantity = 1, sourceKey = source,
+            requesterKey = receiver, mail = {state = state, reference = "projected-" .. id, sentAt = 1}}
+    end
+    journal[9] = shipment(9, recipient.key, sender.key, "in-transit")
+    journal[2] = shipment(2, sender.key, recipient.key, "in-transit")
+    journal[7] = shipment(7, recipient.key, "third", "in-transit")
+    journal[4] = itemOrder(4, sender, recipient)
+    journal.legacy = false
+    local rows = liveOrders.GetOpenMailboxOrders(sender.key)
+    assert(#rows == 2 and rows[1].id == 2 and rows[2].id == 9,
+        "the mailbox projects only open shipment participants in existing ID order")
+    assert(rows[1].mail ~= journal[2].mail and rows[1].mail.sendPending == false,
+        "the private send decoration survives scoped projection")
+
+    local reads = {}
+    liveOrders.HasMailTransport = function() return true end
+    liveOrders.InspectMail = function(id, reference) reads[#reads + 1] = {id, reference} end
+    local legacyOpen = liveOrders.GetOpen
+    liveOrders.GetOpen = function() error("reconciliation should use its mailbox order projection") end
+    local wasOpen = mailbox
+    mailbox = true
+    assert(not liveFollowup.ReconcileMailbox() and #reads == 2 and reads[1][1] == 2 and reads[2][1] == 9
+        and reads[1][2] == "projected-2" and reads[2][2] == "projected-9",
+        "bounded reconciliation still inspects the exact sorted references")
+    mailbox = wasOpen
+    liveOrders.GetOpen = legacyOpen
+
+    journal.duplicate = shipment(2, recipient.key, sender.key, "in-transit")
+    journal.duplicate.mail.reference = "alternate-2"
+    local legacyRows, fallbackRows = liveOrders.GetOpen(), liveOrders.GetOpenMailboxOrders(sender.key)
+    assert(#legacyRows == #fallbackRows)
+    for index, legacy in ipairs(legacyRows) do
+        local fallback = fallbackRows[index]
+        assert(legacy.id == fallback.id and (not legacy.mail or legacy.mail.reference == fallback.mail.reference),
+            "legacy tie order keeps its full projection")
+    end
 end
 
 print("Network sender and receiver follow-up, native draft ownership and exact mailbox actions passed")

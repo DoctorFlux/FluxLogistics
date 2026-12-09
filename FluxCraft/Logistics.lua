@@ -297,12 +297,16 @@ local function auctionDepthFor(args, itemID, items)
     return next(depth) and depth or nil, incomplete
 end
 
+local function reservesObservedOffer(_, requirement)
+    return requirement.offerId
+end
+
 local function observationsFor(items, actor, demand, replaces, bankDestinationItem)
     local owner = policy()
     local acquisitions = {}
     if not owner or not owner.GetAcquisitions then return acquisitions end
     local reserved, liveOffers = {}, false
-    for _, entry in ipairs(FC.Queue.GetRequirements()) do
+    for _, entry in ipairs(FC.Queue.GetRequirements(nil, reservesObservedOffer)) do
         if entry.job ~= replaces and entry.offerId then
             reserved[entry.offerId] = (reserved[entry.offerId] or 0) + entry.quantity
         end
@@ -1146,12 +1150,20 @@ function Logistics.PreviewAvailableCrafts(recipeID, maximum, choice, catalog)
         bagsOnly = true, autoBuyVendor = false}, catalog)
 end
 
+local function blocksWorkflow(action, allowPendingVendor)
+    return action.status == "issued"
+        and (not allowPendingVendor or action.kind ~= "vendor" or action.dispatching)
+end
+
 local function acquiring(allowPendingVendor)
     for _, job in ipairs(FC.Queue.GetAcquisitionJobs()) do
-        if job.acquisition then
-            for _, action in ipairs(FC.Queue.Acquisitions(job)) do
-                if action.status == "issued"
-                    and (not allowPendingVendor or action.kind ~= "vendor" or action.dispatching) then return true end
+        local primary = job.acquisition
+        if primary then
+            if blocksWorkflow(primary, allowPendingVendor) then return true end
+            if job.vendorAcquisitions then
+                for _, action in pairs(job.vendorAcquisitions) do
+                    if blocksWorkflow(action, allowPendingVendor) then return true end
+                end
             end
         end
     end
@@ -1315,11 +1327,15 @@ local function inspectAcquisition(job, action)
     return taken
 end
 
+local function configuredAutomaticVendor(job, requirement)
+    local goal = job.goal
+    return goal and goal.autoBuyVendor == true and not requirement.autoBuyBlocked
+        and type(goal.inventorySource) == "string" and goal.inventorySource ~= "none"
+end
+
 local function acceptedVendor(job, requirement)
     local owner = policy()
-    return job.goal and job.goal.autoBuyVendor == true and not requirement.autoBuyBlocked
-        and type(job.goal.inventorySource) == "string" and job.goal.inventorySource ~= "none"
-        and Logistics.GetSettings().autoBuyVendor ~= false
+    return configuredAutomaticVendor(job, requirement) and Logistics.GetSettings().autoBuyVendor ~= false
         and (not (owner and owner.AllowsAutomaticVendorPurchase) or owner.AllowsAutomaticVendorPurchase() == true)
 end
 
@@ -4023,7 +4039,10 @@ end
 
 local function matchIncoming(itemID, actorKey, mailbox, pending)
     local candidates, receipts, detached = {}, {}, {}
-    for _, candidate in ipairs(FC.Queue.GetRequirements()) do
+    local function matchingRequirement(job, requirement)
+        return requirement.itemID == itemID and job.characterKey == actorKey
+    end
+    for _, candidate in ipairs(FC.Queue.GetRequirements(nil, matchingRequirement)) do
         if candidate.itemID == itemID and candidate.job.characterKey == actorKey and Logistics.IsAuctionShoppingEntry(candidate) then
             local quantity = FC.Queue.AcquisitionRemaining(candidate.job, candidate.requirement)
             local known = math.min(quantity, candidate.requirement.auctionAwaiting or 0)
@@ -5180,7 +5199,7 @@ local function vendorWorkflowBlocked(retries, allowPendingVendor)
 end
 
 local function hasAutomaticVendorNeed()
-    for _, entry in ipairs(FC.Queue.GetRequirements()) do
+    for _, entry in ipairs(FC.Queue.GetRequirements(nil, configuredAutomaticVendor)) do
         if not craftBlocksPurchase(entry.itemID)
             and currentEntry(entry) and canIssueVendor(entry, true) and not vendorDeclined(declinedVendor[entry.requirement])
             and (entry.kind == "vendor" or canUseVendorForAuction(entry))
@@ -5326,20 +5345,20 @@ local function bankRequirements()
         list[#list + 1] = entry
         local bankReserved = entry.kind == "bank" and restockAllowance(entry, entry.quantity, "bank") or 0
         local action = entry.job.acquisition
-        if currentEntry(entry) and action and action.index == entry.id and action.status == "uncertain" then
-            blocked[entry.itemID] = true
-        end
-        if currentEntry(entry) and action and action.kind == "bank" and action.index == entry.id then
-            local quantity = math.min(entry.quantity, action.quantity - (action.credited or 0))
-            if quantity > 0 then
-                local itemID = entry.itemID
-                result[#result + 1] = {kind = "bank", job = entry.job, itemID = itemID, id = entry.id,
-                    quantity = quantity, pending = true}
-                matched[itemID] = (matched[itemID] or 0) + quantity
-                bankReserved = math.max(bankReserved, quantity)
+        if action and action.index == entry.id and currentEntry(entry) then
+            if action.status == "uncertain" then blocked[entry.itemID] = true end
+            if action.kind == "bank" then
+                local quantity = math.min(entry.quantity, action.quantity - (action.credited or 0))
+                if quantity > 0 then
+                    local itemID = entry.itemID
+                    result[#result + 1] = {kind = "bank", job = entry.job, itemID = itemID, id = entry.id,
+                        quantity = quantity, pending = true}
+                    matched[itemID] = (matched[itemID] or 0) + quantity
+                    bankReserved = math.max(bankReserved, quantity)
+                end
             end
         end
-        reserved[entry.itemID] = (reserved[entry.itemID] or 0) + bankReserved
+        if bankReserved ~= 0 then reserved[entry.itemID] = (reserved[entry.itemID] or 0) + bankReserved end
     end
 
     local function add(entry, taken)
@@ -5348,7 +5367,7 @@ local function bankRequirements()
         local itemID, job, requirement = entry.itemID, entry.job, entry.requirement
         local needed = FC.Queue.AcquisitionRemaining(job, requirement)
         needed = restockAllowance(entry, needed, "bank")
-        if needed <= 0 then return end
+        if needed <= 0 or offers[itemID] == false then return end
         if entry.kind ~= "bank" then
             if (requirement.auctionAwaiting or 0) > 0 then return end
             if job.rootItemID == itemID and job.goal and job.goal.demandId then

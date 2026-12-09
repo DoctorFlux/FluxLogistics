@@ -137,6 +137,10 @@ local function SpellIDFromRecipeLink(link)
         or PositiveInteger(link:match("|Hspell:(%d+)"))
 end
 
+local function reagentOrder(a, b)
+    return a.itemID < b.itemID
+end
+
 local function NormalizeReagents(rows)
     if type(rows) ~= "table" then return nil end
     local totals, reagents = {}, {}
@@ -149,9 +153,33 @@ local function NormalizeReagents(rows)
     for id, quantity in pairs(totals) do
         reagents[#reagents + 1] = { itemID = id, quantity = quantity }
     end
-    table.sort(reagents, function(a, b)
-        return a.itemID < b.itemID
-    end)
+    table.sort(reagents, reagentOrder)
+    return reagents
+end
+
+-- Native rows are private and already validated. Keep the first row for each
+-- item so duplicate amounts are summed in the original slot order.
+local function NormalizeNativeReagents(reagents)
+    if not reagents or #reagents < 2 then return reagents end
+    local first = reagents[1]
+    local count, byItem = 1, {[first.itemID] = first}
+    for index = 2, #reagents do
+        local reagent = reagents[index]
+        local existing = byItem[reagent.itemID]
+        if existing then
+            existing.quantity = existing.quantity + reagent.quantity
+        else
+            byItem[reagent.itemID] = reagent
+            count = count + 1
+            reagents[count] = reagent
+        end
+    end
+    if count < #reagents then
+        local compact = {}
+        for index = 1, count do compact[index] = reagents[index] end
+        reagents = compact
+    end
+    if count > 1 then table.sort(reagents, reagentOrder) end
     return reagents
 end
 
@@ -786,17 +814,25 @@ local function ReagentChoices(schematic)
             if #choices * #options > 128 then
                 return nil, L.reagentLimit
             end
-            table.sort(options)
-            local expanded = {}
-            for _, choice in ipairs(choices) do
-                for _, id in ipairs(options) do
-                    local reagents = {}
-                    for i, reagent in ipairs(choice.reagents) do reagents[i] = reagent end
+            if #options == 1 then
+                local id = options[1]
+                for _, choice in ipairs(choices) do
+                    local reagents = choice.reagents
                     reagents[#reagents + 1] = { itemID = id, quantity = quantity, slotIndex = slotIndex }
-                    expanded[#expanded + 1] = { reagents = reagents }
                 end
+            else
+                table.sort(options)
+                local expanded = {}
+                for _, choice in ipairs(choices) do
+                    for _, id in ipairs(options) do
+                        local reagents = {}
+                        for i, reagent in ipairs(choice.reagents) do reagents[i] = reagent end
+                        reagents[#reagents + 1] = { itemID = id, quantity = quantity, slotIndex = slotIndex }
+                        expanded[#expanded + 1] = { reagents = reagents }
+                    end
+                end
+                choices = expanded
             end
-            choices = expanded
         end
     end
     return choices
@@ -1241,7 +1277,7 @@ local function LegacyRow(index, knownProfession)
             end
             reagents[#reagents + 1] = { itemID = id, quantity = count }
         end
-        reagents = NormalizeReagents(reagents)
+        reagents = NormalizeNativeReagents(reagents)
     end
     local recipeLink = Call(_G, "GetTradeSkillRecipeLink", index)
     local recipeSpellID = SpellIDFromRecipeLink(recipeLink)
@@ -1330,7 +1366,7 @@ local function CraftEnchant(index, skipConstraints)
         if not id or not amount then return end
         reagents[#reagents + 1] = {itemID = id, quantity = amount}
     end
-    reagents = NormalizeReagents(reagents)
+    reagents = NormalizeNativeReagents(reagents)
     local signature = EnchantFingerprint(reagents)
     local nativeName
     if type(subName) == "string" and not (issecretvalue and issecretvalue(subName)) and subName ~= "" then

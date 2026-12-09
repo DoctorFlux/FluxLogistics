@@ -575,8 +575,13 @@ local function routePatterns(limit)
     return patterns
 end
 
-local function intactRoute(counts, remaining, limit)
-    local patterns, drafts, rejected = routePatterns(limit), {}, {}
+local function intactRoute(counts, remaining, limit, routePlanning)
+    local patterns = routePlanning and routePlanning[limit]
+    if not patterns then
+        patterns = routePatterns(limit)
+        if routePlanning then routePlanning[limit] = patterns end
+    end
+    local drafts, rejected = {}, {}
     local tail, attempts = remaining % limit, 0
     local function search(slots)
         if slots < limit then return true end
@@ -611,13 +616,13 @@ local function intactRoute(counts, remaining, limit)
     if search(remaining) then return drafts end
 end
 
-local function wholeRouteChoices(buckets, remaining, limit)
+local function wholeRouteChoices(buckets, remaining, limit, routePlanning)
     local counts, prefix, slots = routeGroupCounts(buckets, limit), {}, remaining
     while slots >= limit do
         local quantities, filled = wholeRouteGroups(counts, limit)
         if filled < limit then
             -- Reconsider earlier choices only if a greedy full draft left groups that would have to split.
-            if #prefix > 0 then return intactRoute(routeGroupCounts(buckets, limit), remaining, limit) or prefix end
+            if #prefix > 0 then return intactRoute(routeGroupCounts(buckets, limit), remaining, limit, routePlanning) or prefix end
             return prefix
         end
         prefix[#prefix + 1] = quantities
@@ -627,7 +632,7 @@ local function wholeRouteChoices(buckets, remaining, limit)
     return prefix
 end
 
-function Packing.PlanRoute(first, entries, limit, now, canInclude)
+function Packing.PlanRoute(first, entries, limit, now, canInclude, routePlanning)
     local drafts = {}
     if type(limit) ~= "number" or limit < 1 or limit % 1 ~= 0
         or type(now) ~= "number" or not available(first, now)
@@ -668,7 +673,7 @@ function Packing.PlanRoute(first, entries, limit, now, canInclude)
         remaining = remaining + size
     end
 
-    local preferred, nextWhole = wholeRouteChoices(buckets, remaining, limit), 1
+    local preferred, nextWhole = wholeRouteChoices(buckets, remaining, limit, routePlanning), 1
     while remaining >= limit do
         local quantities, filled = preferred[nextWhole], limit
         if quantities then

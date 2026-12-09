@@ -189,7 +189,7 @@ local function fixture(client, legacy, savedListings, noChat)
     end
     loadInEnvironment("FluxCraft/Locale.lua", env)("FluxLogistics", addon)
     loadInEnvironment("FluxCraft/AuctionSales.lua", env)("FluxLogistics", addon)
-    state.auctionSales = addon.AuctionSales
+    state.auctionSales, state.environment = addon.AuctionSales, env
     state:emit("ADDON_LOADED", "FluxLogistics")
     state:emit("PLAYER_LOGIN")
     return state
@@ -593,6 +593,30 @@ do
     mailOnly:openLetter(1)
     mailOnly:emit("MAIL_SHOW")
     assert(mailOnly.auctionSales.GetOpenLegacyInvoice(), "legacy invoice review is independent of chat capabilities")
+end
+
+do
+    local sales = fixture("era", true)
+    local keys = 0
+    sales.environment.table = setmetatable({concat = function(values, separator, ...)
+        if separator == "\031" then keys = keys + 1 end
+        return table.concat(values, separator, ...)
+    end}, {__index = table})
+    sales.owned = {row(71, "Unchanged Linen", 1, 20000), row(72, "Unchanged Linen", 1, 20000)}
+    sales:emit("AUCTION_HOUSE_SHOW")
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    assert(keys == 0 and sales.ownedReads == 4,
+        "seller multiplicities no longer allocate a temporary key table for each row")
+    sales:notice("Unchanged Linen", nil, true)
+    local historical = sales.owned
+    sales.owned, sales.ownedTotal = {}, #historical
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    sales.owned = historical
+    sales:emit("AUCTION_OWNED_LIST_UPDATE")
+    sales:advance(60)
+    assert(#sales.messages == 1 and sales.messages[1][1]:find("payout pending", 1, true),
+        "reappearing historical multiplicities cannot complete a new pending sale")
 end
 
 print("auction sale chat fixtures passed")

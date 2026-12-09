@@ -749,7 +749,9 @@ end
 local function initialState(itemID, requested, inventory, actorKey)
     local owned = {}
     for itemID, count in pairs(inventory or {}) do
-        if integer(count) then owned[itemKey(itemID)] = count end
+        -- Omit ordinary zeros from the maps copied at each source decision.
+        -- Keep a distinct zero representation if the caller supplied one.
+        if integer(count) then owned[itemKey(itemID)] = (count > 0 or tostring(count) ~= "0") and count or nil end
     end
     local state = {
         pending = {}, owned = owned, surplus = {}, tasks = {}, taskOrder = {},
@@ -952,6 +954,23 @@ local function stableValue(value, depth)
         end
     end
     return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function matchesReagentChoice(candidate, selected, signature)
+    -- An item mismatch in a plain list can reject the choice before serialization.
+    -- The complete signature still owns acceptance, including slot and quantity.
+    if type(selected) == "table" and getmetatable(selected) == nil and getmetatable(candidate) == nil then
+        for index, reagent in ipairs(selected) do
+            local other = candidate[index]
+            if type(reagent) == "table" and getmetatable(reagent) == nil
+                and type(other) == "table" and getmetatable(other) == nil then
+                local wanted, offered = reagent.itemID, other.itemID
+                if type(wanted) == "number" and type(offered) == "number" and wanted ~= offered
+                    and tostring(wanted) ~= tostring(offered) then return false end
+            end
+        end
+    end
+    return stableValue(candidate, 0) == signature
 end
 
 local function revisionOf(request)
@@ -1650,10 +1669,11 @@ function Planner.Preview(request, previous, pause)
 
     local rootReagents = recipe and reagentChoices(recipe)
     if recipe and request.rootReagentChoice then
-        local selected = stableValue(request.rootReagentChoice.reagents, 0)
+        local reagents = request.rootReagentChoice.reagents
+        local selected = stableValue(reagents, 0)
         local exact
         for _, choice in ipairs(rootReagents) do
-            if stableValue(choice.reagents, 0) == selected then exact = choice; break end
+            if matchesReagentChoice(choice.reagents, reagents, selected) then exact = choice; break end
         end
         if not exact then return blocked(FluxCraft.L.clients.staleReagents) end
         rootReagents = {exact}
@@ -1774,10 +1794,11 @@ function Planner.PreviewDirect(request, maximum, requestedChoice)
     local limit = capExecutions(state, recipe, bounded(maximum, 1, 999), request.now, catalog)
     if limit < 1 then return nil, constraintBlocker(recipe, request.now) end
 
-    local required = requestedChoice and stableValue(requestedChoice.reagents, 0)
+    local reagents = requestedChoice and requestedChoice.reagents
+    local required = requestedChoice and stableValue(reagents, 0)
     local selection, largest = nil, 0
     for _, choice in ipairs(reagentChoices(recipe)) do
-        if not required or required == stableValue(choice.reagents, 0) then
+        if not required or matchesReagentChoice(choice.reagents, reagents, required) then
             local totals, batches = {}, #choice.reagents == 0 and 1 or limit
             for _, reagent in ipairs(choice.reagents) do
                 local key = itemKey(reagent.itemID)

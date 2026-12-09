@@ -196,10 +196,10 @@ local scopes = {
 
 local byRecipe, byNormalItem = {}, {}
 for skillLineID, recipes in pairs(scopes) do
-    for recipeID, pair in pairs(recipes) do
-        local rule = {recipeID = recipeID, skillLineID = skillLineID, normalItemID = pair[1], perfectItemID = pair[2]}
+    for recipeID, rule in pairs(recipes) do
+        rule.recipeID, rule.skillLineID = recipeID, skillLineID
         byRecipe[recipeID] = rule
-        byNormalItem[pair[1]] = rule
+        byNormalItem[rule[1]] = rule
     end
 end
 
@@ -223,8 +223,8 @@ for recipeID, pair in pairs({
     [53929] = {39988, 41471}, [53930] = {39989, 41465}, [53931] = {39990, 41472},
     [53932] = {39991, 41478}, [53940] = {39920, 41442}, [53941] = {39927, 41440},
 }) do
-    local rule = {recipeID = recipeID, skillLineID = 2522, normalItemID = pair[1], perfectItemID = pair[2]}
-    wrathByRecipe[recipeID], wrathByNormalItem[pair[1]] = rule, rule
+    pair.recipeID, pair.skillLineID = recipeID, 2522
+    wrathByRecipe[recipeID], wrathByNormalItem[pair[1]] = pair, pair
 end
 
 local function safe(value)
@@ -247,7 +247,7 @@ local function copy(rule, professionID)
     if not rule or not safe(professionID) or (professionID ~= jewelcrafting and professionID ~= rule.skillLineID) then return end
     local availabilityUnverified = unverifiedPerfectCuts[rule.recipeID]
     return {kind = "gem-cut", recipeID = rule.recipeID, skillLineID = rule.skillLineID,
-        normalItemID = rule.normalItemID, perfectItemID = not availabilityUnverified and rule.perfectItemID or nil,
+        normalItemID = rule[1], perfectItemID = not availabilityUnverified and rule[2] or nil,
         perfectAvailabilityUnverified = availabilityUnverified}
 end
 

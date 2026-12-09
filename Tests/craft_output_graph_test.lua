@@ -1,6 +1,26 @@
 local ns = dofile("Tests/ui_fixture.lua")("forever")
 assert(loadfile("FluxCraft/NetworkCraftTooltip.lua"))("FluxLogistics", ns)
 local L, graph = ns.L, ns.UI.graph
+
+do
+    local tasks = {home = {actorKey = "home"}, remote = {actorKey = "remote"}}
+    local inherited, recovered, suppressed = {}, {taskId = "remote"}, {}
+    local remote = {taskId = "remote", children = {inherited}}
+    local mixed = {taskId = "home", crafts = {{taskId = "remote"}, {taskId = "home"}},
+        children = {suppressed, recovered}}
+    local anchor = {stockActorKey = "explicit", crafts = {{taskId = "remote"}}}
+    local unresolved = {taskId = "unloaded", crafts = {{}}}
+    local root = {children = {remote, mixed, anchor, unresolved}}
+    local actors = ns.Graph.StockActors(root, tasks, "home")
+    assert(actors[root] == "home" and actors[remote] == "remote" and actors[inherited] == "remote"
+        and actors[mixed] == false and actors[suppressed] == false and actors[recovered] == "remote"
+        and actors[anchor] == false and actors[unresolved] == "home",
+        "stock actors inherit, preserve conflicts, and resolve explicit child tasks")
+    tasks.remote.actorKey = "home"
+    actors = ns.Graph.StockActors(root, tasks, "home")
+    assert(actors[mixed] == "home" and actors[inherited] == "home" and actors[recovered] == "home"
+        and actors[anchor] == false, "an in-place task edit is reflected on the next projection")
+end
 local tip = CreateFrame("Frame", nil, UIParent)
 GameTooltip = tip
 function tip:SetOwner(owner)

@@ -44,6 +44,39 @@ local function itemName(itemID, stock, recipes)
     return recipe and (recipe.itemName or recipe.name) or FC.L.item:format(itemID)
 end
 
+local function addIndexedItems(data, stockByItem, recipesByItem, keys)
+    for key in pairs(keys) do
+        local itemID = tonumber(key)
+        if itemID and not data.byItem[itemID] then
+            local stock = stockByItem[itemID] or stockByItem[tostring(itemID)] or {}
+            local recipes = recipesByItem[itemID] or recipesByItem[tostring(itemID)] or {}
+            local name = itemName(itemID, stock, recipes)
+            local item = {itemID = itemID, stock = stock, recipes = recipes, name = name, searchName = name:lower(),
+                quantity = 0, byActor = {}, carried = {}, crafter = {}}
+            for _, row in ipairs(stock) do
+                if row.characterKey then item.byActor[row.characterKey] = true end
+                if row.characterKey and row.location == "mail" and observed(row.status) and units(row.quantity) then
+                    local expiration = row.expiresAt == nil and math.huge or number(row.expiresAt, 1)
+                    if expiration then
+                        data.observedMail[row.characterKey] = math.max(data.observedMail[row.characterKey] or 0, expiration)
+                    end
+                end
+                if row.available == true then
+                    item.quantity = item.quantity + row.quantity
+                    if row.location == "bags" and row.characterKey then
+                        item.carried[row.characterKey] = (item.carried[row.characterKey] or 0) + row.quantity
+                    end
+                end
+            end
+            for _, recipe in ipairs(recipes) do
+                if recipe.characterKey then item.crafter[recipe.characterKey] = true end
+            end
+            data.items[#data.items + 1] = item
+            data.byItem[itemID] = item
+        end
+    end
+end
+
 function Network.BuildIndex(inventory, catalog)
     local warbandSupported = inventory.warbandSupported == true
     local data = {characters = {}, byCharacter = {}, items = {}, byItem = {}, itemsByCharacter = {}, observedMail = {},
@@ -74,36 +107,9 @@ function Network.BuildIndex(inventory, catalog)
     end
     table.sort(data.characters, function(a, b) return a.key < b.key end)
 
-    local seen = {}
-    for itemID in pairs(inventory.byItem or {}) do if tonumber(itemID) then seen[tonumber(itemID)] = true end end
-    for itemID in pairs(catalog.byItem or {}) do if tonumber(itemID) then seen[tonumber(itemID)] = true end end
-    for itemID in pairs(seen) do
-        local stock = inventory.byItem and (inventory.byItem[itemID] or inventory.byItem[tostring(itemID)]) or {}
-        local recipes = catalog.byItem and (catalog.byItem[itemID] or catalog.byItem[tostring(itemID)]) or {}
-        local name = itemName(itemID, stock, recipes)
-        local item = {itemID = itemID, stock = stock, recipes = recipes, name = name, searchName = name:lower(),
-            quantity = 0, byActor = {}, carried = {}, crafter = {}}
-        for _, row in ipairs(stock) do
-            if row.characterKey then item.byActor[row.characterKey] = true end
-            if row.characterKey and row.location == "mail" and observed(row.status) and units(row.quantity) then
-                local expiration = row.expiresAt == nil and math.huge or number(row.expiresAt, 1)
-                if expiration then
-                    data.observedMail[row.characterKey] = math.max(data.observedMail[row.characterKey] or 0, expiration)
-                end
-            end
-            if row.available == true then
-                item.quantity = item.quantity + row.quantity
-                if row.location == "bags" and row.characterKey then
-                    item.carried[row.characterKey] = (item.carried[row.characterKey] or 0) + row.quantity
-                end
-            end
-        end
-        for _, recipe in ipairs(recipes) do
-            if recipe.characterKey then item.crafter[recipe.characterKey] = true end
-        end
-        data.items[#data.items + 1] = item
-        data.byItem[itemID] = item
-    end
+    local stockByItem, recipesByItem = inventory.byItem or {}, catalog.byItem or {}
+    addIndexedItems(data, stockByItem, recipesByItem, stockByItem)
+    addIndexedItems(data, stockByItem, recipesByItem, recipesByItem)
     table.sort(data.items, function(a, b)
         if a.searchName ~= b.searchName then return a.searchName < b.searchName end
         return a.itemID < b.itemID
@@ -321,7 +327,7 @@ end
 local function stockCandidates(data, itemID, actor, key, context)
     local item = data.byItem[itemID]
     local candidates = {}
-    local active = data.activeCharacter
+    local active, hasMail = data.activeCharacter, false
     for _, row in ipairs(item and item.stock or {}) do
         local owner = row.characterKey and data.byCharacter[row.characterKey]
         local coverage = data.coverage[row.characterKey] or {}
@@ -359,6 +365,7 @@ local function stockCandidates(data, itemID, actor, key, context)
             if priority and units(available) then
                 candidates[#candidates + 1] = {characterKey = row.characterKey, location = location, status = status,
                     quantity = available, priority = priority, transfer = transfer}
+                hasMail = hasMail or location == "mail"
             end
         end
     end
@@ -367,12 +374,16 @@ local function stockCandidates(data, itemID, actor, key, context)
         return (a.characterKey or "") < (b.characterKey or "")
     end
     table.sort(candidates, byLocation)
-    if context.reserved then
-        local available, withheld = {}, {}
+    local reserved = context.reserved
+    if reserved and (next(reserved) or getmetatable(reserved) ~= nil) then
+        local withheld, kept = nil, 0
         local function withhold(source, key)
-            local reserved = math.max(0, (context.reserved[key] or 0) - (withheld[key] or 0))
-            local amount = math.min(source.quantity, reserved)
-            withheld[key] = (withheld[key] or 0) + amount
+            local held = reserved[key] or 0
+            if held == 0 then return end
+            withheld = withheld or {}
+            local prior = withheld[key] or 0
+            local amount = math.min(source.quantity, math.max(0, held - prior))
+            withheld[key] = prior + amount
             source.quantity = source.quantity - amount
         end
         for _, source in ipairs(candidates) do
@@ -380,9 +391,12 @@ local function stockCandidates(data, itemID, actor, key, context)
             if source.location == "bags" or source.location == "bank" then
                 withhold(source, Network.SupplyStockKey(source.characterKey, "bags-bank", itemID))
             end
-            if source.quantity > 0 then available[#available + 1] = source end
+            if source.quantity > 0 then
+                kept = kept + 1
+                candidates[kept] = source
+            end
         end
-        candidates = available
+        for index = #candidates, kept + 1, -1 do candidates[index] = nil end
     end
     if context.preferredSourceKey then
         local totals, live = {}, {}
@@ -405,12 +419,14 @@ local function stockCandidates(data, itemID, actor, key, context)
             return byLocation(a, b)
         end)
     end
+    if not hasMail then return candidates end
     -- Keep each character's place in the source order, then use that
     -- character's mailbox before their bags or bank.
     local byCharacter = {}
     for _, source in ipairs(candidates) do
         if source.location == "mail" then
-            byCharacter[source.characterKey] = byCharacter[source.characterKey] or {indices = {}, mail = {}, other = {}}
+            byCharacter[source.characterKey] = byCharacter[source.characterKey]
+                or {indices = {}, mail = {}, other = {}}
         end
     end
     for index, source in ipairs(candidates) do

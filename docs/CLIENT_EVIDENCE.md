@@ -2,6 +2,60 @@
 
 For the current source, desktop checks and remaining client acceptance, see the [2 December 2026 audit](IMPLEMENTATION_MATRIX.md#current-status). The observations here retain the client and addon revisions used for each historical check.
 
+## 5 December 2026 Baganator mail button during backpack resize
+
+The optional backpack integration still checks mailbox availability at every
+resize. It reuses the mail button's verified current anchor, dimensions, and
+frame level. A real move to the other side keeps its anchor writes. Extra,
+unreadable, or changed geometry takes the repair path. Hidden and empty
+mailbox states follow the existing visibility rules.
+
+Three matched 240-event desktop replays on each Lua engine reduced stable
+geometry writes from 960 to zero. Alternating outside-edge placement reduced
+them from 960 to 480. All 240 mailbox reads, displayed character selection,
+and final placement matched. Stable heap growth with collection paused went
+from 33.78 to 0.03 KiB on Lua 5.1 and from 31.91 to 0.03 KiB on Lua 5.4. The
+desktop clock samples were too short to resolve a native CPU effect.
+
+Both Lua engines passed Baganator, Mail Storage, Inbox, and resize checks.
+The focused Baganator regression rejected the exact baseline. Installed
+`FluxCraft/NetworkBaganator.lua` SHA-256
+`c95ae7dc1a9bde18cb871f6dc27d3f33fa029abefd6226802bc3acafa6d46128`
+and `Tests/network_baganator_test.lua` SHA-256
+`9068c265e9149625f2b73577fdc9733988c3e4c86da7f1ab0d6bac19a57ce02f`.
+Raw replay data is in
+`FluxLogistics-baganator-header-resize-2026-12-05-4jwa599r/replay-results.json`.
+Native timing and visual acceptance remain pending.
+
+## 5 December 2026 Mail Storage resize anchors
+
+The panel, send toolbar, and recipient palette reuse matching live anchors.
+A 180-pair display and scale replay with all three visible reduced anchor
+writes from 2,160 to zero for stable placement and from 2,160 to 360 with
+alternating mailbox sides. All 360 view loads and the visible rows, recipients,
+and final placement matched. Extra or unreadable points still get repaired.
+The letter view keeps its original hide and return behavior. The closed
+mailbox made zero writes in either version.
+
+Forever desktop heap growth with collection paused fell from 362.81 to
+33.75 KiB on Lua 5.1 and from 316.41 to 29.53 KiB on Lua 5.4 for stable
+placement. The changing-side runs measured 362.81 → 88.59 KiB and
+316.41 → 77.34 KiB respectively. Median elapsed time stayed at 2 ms.
+Retail stable and Classic alternating controls matched. Native resize CPU,
+game frame time, and visual acceptance remain pending.
+
+Installed MailStorageUI.lua SHA-256 `dee414a20c8706806686b7842bf6bb3053421600ca2ea214f94a7a619afd3b92`.
+Raw tests and measurements are in
+`FluxLogistics-mailbox-anchor-resize-2026-12-05-zbia45mr/replay-results.json`.
+
+## 5 December 2026 Character Stock Restock preset selection
+
+The Restock panel checks preset membership before resolving item names and source labels. Blank searches skip text matching. In a desktop fixture with eight 32-item presets and six shared rows, 24 switches reduced fallback item-name calls from 4,152 to 576. The populated Forever replay's 120-switch median elapsed time fell from 56 to 47 ms on Lua 5.1 and from 40 to 33 ms on Lua 5.4. The typed-search replay fell from 63 to 53 ms and from 50 to 36 ms, respectively. The all-presets control made the same 4,152 lookups across 24 refreshes.
+
+Desktop replays matched ordered cells, layout, quantities, pending markers, source labels, shared reagents, and the Chronoboon row in Forever standalone and Baganator-hosted stock, and in Retail and Classic progression standalone stock. Late item data updated the selected preset in both Forever stock views. Installed Network Restock, Network Inventory UI, and Network Terminal checks passed on both Lua versions. Native preset timing and visual acceptance remain pending.
+
+Installed SHA-256 values are `acc2f159cea77fab22eb1a7967ad3eafab546617e878129febabeba42005cd00` for `FluxCraft/NetworkRestock.lua` and `e05208e154e7631326f4c60e81ac2187bff7ff0d47b0727b7612a9034029387b` for `Tests/network_restock_test.lua`.
+
 ## 5 December 2026 Mail Storage stock source switches
 
 The Mail Storage account view reads the sorted Network snapshot directly and creates character donor sets only for displayed stock. In a desktop fixture with 1,201 indexed items, 20 account source changes avoided 24,020 intermediate search results. Across 64 All Stock and Bank switches, temporary Lua heap growth with garbage collection stopped fell from 36,235.88 to 31,885.88 KiB on Lua 5.1 and from 25,697.07 to 21,634.82 KiB on Lua 5.4. Across 64 Mail and Bank switches it fell from 9,434.55 to 2,804.55 KiB and from 7,963.23 to 1,905.98 KiB, respectively. The single-character control kept identical search calls and temporary heap growth.

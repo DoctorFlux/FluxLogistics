@@ -52,7 +52,7 @@ function Batch.FinishCastTiming(batch, cast)
     end
 end
 
-local function progressFor(batch)
+local function progressFor(batch, display)
     if not batch then return end
 
     local unfinished = batch.total - batch.completed
@@ -88,6 +88,12 @@ local function progressFor(batch)
             remaining = remaining and remaining + left
         end
     end
+    if display then
+        display.total, display.completed = batch.total, batch.completed
+        display.value, display.remaining = value, remaining
+        display.waiting, display.name = batch.waiting, batch.name
+        return display
+    end
     return {total = batch.total, completed = batch.completed, value = value, remaining = remaining,
         waiting = batch.waiting, name = batch.name, professionID = batch.professionID,
         job = batch.job, task = batch.task, recipeId = batch.recipeId, baseline = batch.baseline,
@@ -100,9 +106,13 @@ local function queuedBatch(includeSingle)
         or includeSingle and enchanting and enchanting.GetActiveBatch and enchanting.GetActiveBatch()
 end
 
-function Batch.GetProgress(includeSingle)
+local function getProgress(includeSingle, display)
     local native = FC.CraftBatchNative
-    return progressFor(queuedBatch(includeSingle) or native and native.GetActiveBatch())
+    return progressFor(queuedBatch(includeSingle) or native and native.GetActiveBatch(), display)
+end
+
+function Batch.GetProgress(includeSingle)
+    return getProgress(includeSingle)
 end
 
 function Batch.GetQueueCast()
@@ -137,8 +147,9 @@ local function estimatedTime(casts, seconds)
     if seconds then return casts * seconds + (seconds > 0 and (casts - 1) * initialRecastGap or 0) end
 end
 
-function Batch.GetQueueSummary(jobs)
-    local summary = {total = 0, completed = 0, seconds = 0, untimed = 0, tasks = {}}
+function Batch.GetQueueSummary(jobs, totalsOnly)
+    local tasks = not totalsOnly and {} or nil
+    local summary = {total = 0, completed = 0, seconds = 0, untimed = 0, tasks = tasks}
     for _, job in ipairs(jobs) do
         for _, task in ipairs(job.tasks or {}) do
             local total = task.executions
@@ -149,7 +160,9 @@ function Batch.GetQueueSummary(jobs)
             summary.total, summary.completed = summary.total + total, summary.completed + completed
             summary.seconds = summary.seconds + (estimate or 0)
             if not estimate then summary.untimed = summary.untimed + 1 end
-            summary.tasks[task] = {job = job, completed = completed, seconds = seconds, estimate = estimate}
+            if tasks then
+                tasks[task] = {job = job, completed = completed, seconds = seconds, estimate = estimate}
+            end
         end
     end
     return summary
@@ -292,16 +305,17 @@ local function paintBar(bar, progress)
             bar.total = progress.total
             bar:SetMinMaxValues(0, progress.total)
         end
-        bar:SetValue(progress.value)
+        if not bar.GetValue or bar:GetValue() ~= progress.value then bar:SetValue(progress.value) end
         local compact = bar:GetWidth() < 215
         local label = (compact and L.craftBatchShortCount or L.craftBatchCount):format(progress.completed, progress.total)
         if not compact and progress.name and progress.name ~= "" then label = label .. "  " .. progress.name end
         if bar.caption:GetText() ~= label then bar.caption:SetText(label) end
         local eta = Batch.GetTimeText(progress)
         if bar.eta:GetText() ~= eta then bar.eta:SetText(eta) end
-        bar.spark:SetShown(progress.value > 0 and progress.value < progress.total and not progress.waiting)
+        local sparkShown = progress.value > 0 and progress.value < progress.total and not progress.waiting
+        if bar.spark:IsShown() ~= sparkShown then bar.spark:SetShown(sparkShown) end
     end
-    bar:SetShown(show)
+    if bar:IsShown() ~= show then bar:SetShown(show) end
 end
 
 function Batch.Refresh()
@@ -353,14 +367,15 @@ function Batch.CreateBar(parent)
     bar.caption:SetFont("Fonts\\FRIZQT__.TTF", 12, "OUTLINE")
     bar.eta:SetFont("Fonts\\FRIZQT__.TTF", 12, "OUTLINE")
     bar:Hide()
+    local display = {}
     bar:SetScript("OnUpdate", function(self, elapsed)
         self.elapsed = (self.elapsed or 0) + elapsed
         if self.elapsed < 0.08 then return end
         self.elapsed = 0
-        paintBar(self, Batch.GetProgress())
+        paintBar(self, getProgress(nil, display))
     end)
     bars[bar] = true
-    paintBar(bar, Batch.GetProgress())
+    paintBar(bar, getProgress(nil, display))
     return bar
 end
 

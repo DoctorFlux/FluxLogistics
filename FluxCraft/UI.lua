@@ -2490,7 +2490,8 @@ local function groupAuctionEntries(entries, failures, preferred, needs, failedGr
         group.members[#group.members + 1] = entry
         local quantity = FC.Logistics.GetAuctionSearchQuantity(entry, need)
         local eligible = canBuyAuction(entry, need)
-        local failed = eligible and failures[UI.ShoppingRequirementKey(entry)] == auctionOfferRevision(entry, need)
+        local failedRevision = eligible and failures[UI.ShoppingRequirementKey(entry)]
+        local failed = failedRevision and failedRevision == auctionOfferRevision(entry, need)
         local acquisition = entry.job and entry.job.acquisition
         if (entry.procurementIssued or 0) > 0 or acquisition and acquisition.kind == "auction"
             and acquisition.status == "issued" and acquisition.index == entry.id then group.pending = entry end
@@ -3879,7 +3880,7 @@ local function queueRecoveryJob()
     if activeQueueJob(UI.job) then
         if hasUnconfirmedResult(UI.job) then stopped = UI.job end
     else
-        local job, task = FC.Queue.NextTask(UI.professionID)
+        local job, task = FC.Queue.GetFirstInterruptedTask()
         if task and task.status == "uncertain" then stopped = job end
     end
     if stopped and not FC.Queue.NextReadyTask(UI.professionID) then return stopped end
@@ -3929,13 +3930,28 @@ function UI.QueueRequestKey(crafter, itemID, requester, recipeId)
     end
 end
 
-function UI.QueueJobRequest(job)
-    local orders = FC.NetworkOrders
-    local id = job.goal and job.goal.networkOrderID
-    local order = id and orders and orders.Get and orders.Get(id)
-    if order and order.kind == "craft" and order.itemID == job.rootItemID then
-        return order, UI.QueueRequestKey(order.sourceKey, order.itemID, order.requesterKey,
-            order.recipeId or job.rootRecipeId)
+do
+    local function readQueueJobRequest(job, forGrouping)
+        local orders = FC.NetworkOrders
+        local id = job.goal and job.goal.networkOrderID
+        local read = id and orders and orders.Get
+            and (forGrouping and type(orders) == "table" and rawget(orders, "GetQueueGroupOrder") or orders.Get)
+        local order = read and read(id)
+        if order and order.kind == "craft" and order.itemID == job.rootItemID then
+            return order, UI.QueueRequestKey(order.sourceKey, order.itemID, order.requesterKey,
+                order.recipeId or job.rootRecipeId)
+        end
+    end
+
+    local function publicQueueJobRequest(job)
+        return readQueueJobRequest(job)
+    end
+
+    UI.QueueJobRequest = publicQueueJobRequest
+
+    function UI.GetQueueGroupOrder(job)
+        if UI.QueueJobRequest ~= publicQueueJobRequest then return UI.QueueJobRequest(job) end
+        return readQueueJobRequest(job, true)
     end
 end
 
@@ -3961,7 +3977,7 @@ local function queueGroups()
             local state = queueJobState(job)
             local item = tostring(job.rootItemID)
             local candidates = byItem[item] or {}
-            local order, key = UI.QueueJobRequest(job)
+            local order, key = UI.GetQueueGroupOrder(job)
             local group = state == "queued" and key and networkGroups[key]
             if state == "queued" then
                 if not key then
@@ -4168,7 +4184,7 @@ local function queueCurrentStep(job, showCastDuration, group)
         local itemID, quantity = logistics.GetPlannedVendorMaterial(job)
         if itemID then return L.queueMaterialStep:format(L.Vendor, quantity, itemInfo(itemID)) end
     end
-    local requirement = not ready and FC.Queue.GetRequirements(job)[1]
+    local requirement = not ready and FC.Queue.GetFirstRequirement(job)
     if requirement then
         local supply = UI.GetNetworkSupply(requirement)
         local waiting = supply and supply.remaining == 0
@@ -4679,7 +4695,7 @@ function UI.RenderQueue()
     local hasLocalJobs = #groups > 0
     local selected = UI.job
     if selected and selected.status == "complete" then
-        local _, selectedKey = UI.QueueJobRequest(selected)
+        local _, selectedKey = UI.GetQueueGroupOrder(selected)
         for _, group in ipairs(groups) do
             if selectedKey and group.networkKey == selectedKey or fitsQueueGroup(group, selected) then
                 local job = group.job

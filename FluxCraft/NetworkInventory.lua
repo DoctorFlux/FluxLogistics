@@ -68,7 +68,7 @@ local function activeName(scope)
     return publicText(name), realm
 end
 
-local function describe(providerKey, record, current, scope)
+local function describe(providerKey, record, current, scope, keyOnly)
     local details = type(record) == "table" and type(record.details) == "table" and record.details or {}
     local keyName, keyRealm
     if providerKey then
@@ -110,12 +110,16 @@ local function describe(providerKey, record, current, scope)
     if not race and current and UnitRace then race = publicText(select(2, UnitRace("player"))) end
     if not sex and current and UnitSex then sex = whole(UnitSex("player"), 2) end
     local isHidden = type(details.show) == "table" and details.show.inventory == false
-    return {key = name:lower():gsub("%s+", "-") .. "-" .. realm:lower(), providerKey = providerKey,
-        name = name, realm = realm, realmName = publicText(details.realm), faction = faction, class = class,
+    local key = name:lower():gsub("%s+", "-") .. "-" .. realm:lower()
+    local realmName = publicText(details.realm)
+    local mailRecipient = trustedRealm and (scope.regional and name or (name .. "-" .. realm)) or nil
+    if keyOnly then return key, trustedRealm end
+    return {key = key, providerKey = providerKey, name = name, realm = realm, realmName = realmName,
+        faction = faction, class = class,
         race = race, sex = sex,
         client = scope.client, interface = scope.interface, region = scope.region, currentlyActive = current,
         scopeVerified = trustedRealm, hidden = isHidden,
-        mailRecipient = trustedRealm and (scope.regional and name or (name .. "-" .. realm)) or nil}, rank
+        mailRecipient = mailRecipient}, rank
 end
 
 local function sameIdentityDetails(first, second)
@@ -125,12 +129,17 @@ local function sameIdentityDetails(first, second)
         and (not firstClass or not secondClass or firstClass:lower() == secondClass:lower())
 end
 
-function Network.GetCurrentActor()
+local function describeCurrentActor(keyOnly)
     local inv, _, store = provider()
     local current = currentProviderKey(store)
     local record = current and store.GetCharacter and store.GetCharacter(current)
-    return describe(current, record, true, identityScope(inv))
+    return describe(current, record, true, identityScope(inv), keyOnly)
 end
+
+local function getCurrentActor()
+    return describeCurrentActor()
+end
+Network.GetCurrentActor = getCurrentActor
 
 local function directory(inv, source, store, tick)
     local old = cachedDirectory
@@ -592,17 +601,21 @@ local function mailboxStock(itemID, needed, storageOnly)
     if known then return held, chosen end
 end
 
-local function ownsMailbox(actorKey)
+local function ownsActor(actorKey)
+    if Network.GetCurrentActor == getCurrentActor then
+        local key, verified = describeCurrentActor(true)
+        return verified and key == actorKey
+    end
     local actor = Network.GetCurrentActor()
     return actor and actor.scopeVerified and actor.key == actorKey
 end
 
 function Network.GetLocalMailCounts(actorKey)
-    if ownsMailbox(actorKey) then return (mailboxStock()) end
+    if ownsActor(actorKey) then return (mailboxStock()) end
 end
 
 function Network.FindLocalMailAttachment(actorKey, itemID, needed, storageOnly)
-    if not whole(itemID, 1) or not whole(needed, 1) or not ownsMailbox(actorKey) then return end
+    if not whole(itemID, 1) or not whole(needed, 1) or not ownsActor(actorKey) then return end
     local storage = storageOnly and FC.MailStorage
     if storage and storage.FindCollectibleAttachment then return storage.FindCollectibleAttachment(itemID, needed) end
     local _, attachment = mailboxStock(itemID, needed, storageOnly)
@@ -614,15 +627,14 @@ end
 -- shipments use their own envelope-specific proof.
 function Network.GetLiveLocationCount(actorKey, location, itemID)
     if location == "mail" and whole(itemID, 1) then
-        if ownsMailbox(actorKey) then return (mailboxStock(itemID)) end
+        if ownsActor(actorKey) then return (mailboxStock(itemID)) end
         return
     end
     local opts = countOptions[location]
     if not opts or not whole(itemID, 1) or location == "warband" and not Network.HasWarband() then return end
     local inv, source, store = provider()
     if not (inv and store and inv.GetCount and inv.GetSnapshotGeneration and inv.IsReliable and inv.IsReliable()) then return end
-    local actor = Network.GetCurrentActor()
-    if not actor or not actor.scopeVerified or actor.key ~= actorKey then return end
+    if not ownsActor(actorKey) then return end
     if location ~= "bags" and not liveBankRegion(inv, location, openBank(inv)) then return end
     local started = whole(inv.GetSnapshotGeneration(location), 1)
     if not started then return end
@@ -635,9 +647,9 @@ end
 function Network.GetLocalPickupCount(actorKey, location, itemID)
     local count = Network.GetLiveLocationCount(actorKey, location, itemID)
     if count ~= nil or location ~= "bags" then return count end
-    local actor = Network.GetCurrentActor()
+    local owned = ownsActor(actorKey)
     local getCount = C_Item and C_Item.GetItemCount or GetItemCount
-    if actor and actor.scopeVerified and actor.key == actorKey and getCount and whole(itemID, 1) then
+    if owned and getCount and whole(itemID, 1) then
         return whole(getCount(itemID), 0)
     end
 end

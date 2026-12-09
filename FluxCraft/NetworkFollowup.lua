@@ -64,13 +64,15 @@ function Followup.ReconcileMailbox()
     local ctx = context()
     local orders = ctx and ctx.orders
     if orders and orders.ReconcileStorageRequests then orders.ReconcileStorageRequests("mail") end
-    if not (orders and orders.GetOpen and orders.GetRevision and orders.InspectMail)
+    local getMailboxOrders = orders and orders.GetOpenMailboxOrders
+    if not (orders and (getMailboxOrders or orders.GetOpen) and orders.GetRevision and orders.InspectMail)
         or orders.HasMailTransport and not orders.HasMailTransport() then return false end
 
     local contextKey = ctx.world .. "/" .. ctx.actor.key
     if mailboxContext ~= contextKey then mailboxContext, mailboxCursor = contextKey, 0 end
     local revision, candidates = orders.GetRevision(), {}
-    for _, order in ipairs(orders.GetOpen()) do
+    local openOrders = getMailboxOrders and getMailboxOrders(ctx.actor.key) or orders.GetOpen()
+    for _, order in ipairs(openOrders) do
         local source = order.sourceKey == ctx.actor.key
         if (source or order.requesterKey == ctx.actor.key) and canInspectMail(order.mail, source) then
             candidates[#candidates + 1] = {id = order.id, reference = order.mail.reference}
@@ -102,7 +104,7 @@ function Followup.GetIncoming(recipientKey)
     local key = ctx.world .. "/" .. recipient.key
     local previous, observed = observedInbox[key] or {}, {}
     local inspect = recipient.key == actor.key and mailboxOpen() and ctx.orders.GetVerifiedInboxQuantity
-    for _, order in ipairs(ctx.orders.GetOpen()) do
+    for _, order in ipairs(ctx.orders.GetOpen(recipient.key)) do
         local mail = order.mail
         if order.status == "sent" and order.requesterKey == recipient.key and mail and mail.recipient == recipient.key
             and mail.state == "in-transit" and type(mail.sentAt) == "number" and mail.sentAt > 0 and not mail.returnedAt
@@ -402,7 +404,7 @@ function Followup.GetActions()
     for _, stage in ipairs({"supply", "prerequisite", "ordinary"}) do
         candidates[stage] = {pending = {}, remote = {}, ready = {}, blocked = {}}
     end
-    local earliest, outgoingDraft
+    local earliest
     local localPrerequisiteQueued
     for _, order in ipairs(orders.GetOpen()) do
         local stage = workflowStage(ctx, order)
@@ -410,7 +412,7 @@ function Followup.GetActions()
         local action = actionFor(ctx, order, revision, open, stage)
         if action and action.actorKey == ctx.actor.key then
             if action.phase == "send-mail" and order.sourceKey == ctx.actor.key and order.mail.liveDraft then
-                outgoingDraft = outgoingDraft or action
+                return {action}, action.workflowStage
             end
             if stage == "prerequisite" and action.phase == "craft-order" and order.sourceQueueID then
                 -- Once queued, the craft provider owns the local Cast action.
@@ -425,8 +427,6 @@ function Followup.GetActions()
             if action.expiresAt and (not earliest or action.expiresAt < earliest.expiresAt) then earliest = action end
         end
     end
-
-    if outgoingDraft then return {outgoingDraft}, outgoingDraft.workflowStage end
 
     -- Across the account, finish the currently available sender work before a
     -- prerequisite crafter, and finish that stage before a final recipient.

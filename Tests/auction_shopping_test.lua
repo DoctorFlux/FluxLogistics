@@ -1982,4 +1982,50 @@ do
     ctx:close()
 end
 
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local itemID, otherID = 45001, 45002
+    local first, second = ctx:accept(itemID, 4), ctx:accept(itemID, 4)
+    local unrelated, foreign = ctx:accept(otherID, 4), ctx:accept(itemID, 4)
+    local queue = ctx.ns.Queue
+    local firstEntry, secondEntry = queue.GetRequirements(first)[1], queue.GetRequirements(second)[1]
+    local otherEntry, foreignEntry = queue.GetRequirements(unrelated)[1], queue.GetRequirements(foreign)[1]
+    foreign.characterKey = "fixture-other-character"
+    for _, entry in ipairs({firstEntry, secondEntry, foreignEntry}) do
+        entry.requirement.auctionAwaiting = 2
+        entry.requirement.auctionMailboxBaseline, entry.requirement.auctionOwnerBaseline = 0, 0
+    end
+    ctx.mail[itemID] = 3
+
+    local queueRequirements = queue.GetRequirements
+    local matchSizes, reads = {}, {}
+    queue.GetRequirements = function(...)
+        local rows = queueRequirements(...)
+        matchSizes[#matchSizes + 1] = #rows
+        return rows
+    end
+    local readMail, readCoverage = Flux.Inventory.Mail.GetCount, FluxAuctionRestock.GetPolicyCoverage
+    Flux.Inventory.Mail.GetCount = function(id)
+        reads[#reads + 1] = "mail:" .. id
+        return readMail(id)
+    end
+    FluxAuctionRestock.GetPolicyCoverage = function(rule, unit, id)
+        reads[#reads + 1] = "coverage:" .. id
+        return readCoverage(rule, unit, id)
+    end
+
+    local need = ctx.ns.Logistics.GetAuctionNeeds({secondEntry, otherEntry, foreignEntry, firstEntry})
+    assert(need[firstEntry].pendingMail == 2 and need[secondEntry].pendingMail == 1
+        and need[firstEntry].pendingIncoming == 2 and need[secondEntry].pendingIncoming == 2
+        and need[otherEntry].pendingIncoming == 0 and not need[foreignEntry],
+        "equal receipt baselines keep earlier job priority and exclude a foreign actor")
+    assert(table.concat(reads, ",") == "mail:45001,coverage:45001,mail:45002,coverage:45002",
+        "batch display keeps the current actor's first-seen provider read order")
+    assert(#matchSizes == 2 and matchSizes[1] == 2 and matchSizes[2] == 1,
+        "auction mail matching should project only the requested item and actor")
+    queue.GetRequirements = queueRequirements
+    ctx:open(false)
+    ctx:close()
+end
+
 print("Shopping stays visible during item search and restores its embedded layout after reset")
