@@ -84,6 +84,7 @@ local function accountDB(write)
     local state = FC.state
     local db = state and state.db or _G.FluxLogisticsDB or _G.FluxCraftDB
     if db == nil and write then
+        if state and not state.ready then return end
         db = {}
         _G.FluxLogisticsDB = db
     end

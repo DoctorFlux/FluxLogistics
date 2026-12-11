@@ -117,8 +117,8 @@ local function filterInbox()
     end
     local prev = inbox.PrevPageButton or InboxPrevPageButton
     local nextPage = inbox.NextPageButton or InboxNextPageButton
-    prev:SetEnabled(page > 1)
-    nextPage:SetEnabled(page < lastPage)
+    if prev then prev:SetEnabled(page > 1) end
+    if nextPage then nextPage:SetEnabled(page < lastPage) end
     if inbox.PageTurnIndicatorLeft then inbox.PageTurnIndicatorLeft:SetEnabled(page > 1) end
     if inbox.PageTurnIndicatorRight then inbox.PageTurnIndicatorRight:SetEnabled(page < lastPage) end
     if openStorage then

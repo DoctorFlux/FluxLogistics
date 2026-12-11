@@ -516,6 +516,7 @@ local function nativeSendAvailable()
 end
 
 local function openSendTab()
+    if InCombatLockdown and InCombatLockdown() then return false end
     if not nativeSendAvailable() then return false end
     if not sendTabVisible() then
         local tab = _G.MailFrameTab2
@@ -668,7 +669,7 @@ local function paintRecipients()
 end
 
 local function deliveryChoice(parent, text, x, ordinary)
-    local control = CreateFrame("CheckButton", nil, parent, "InterfaceOptionsCheckButtonTemplate")
+    local control = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
     control:SetSize(22, 22)
     control:SetPoint("TOPLEFT", x, 0)
     if control.SetHitRectInsets then control:SetHitRectInsets(0, -75, 0, 0) end
@@ -1023,6 +1024,7 @@ local function releaseStacks()
     if sourceEntries then
         for index = 1, visibleSlots do panel.tiles[index].stack = nil end
     end
+    visibleSlots = 0
     sourceEntries, stacks, filtered, scrollRow, remoteKey = nil, nil, nil, 0, nil
 end
 

@@ -31,12 +31,19 @@ end
 
 function FC:Emit(event, ...)
     local listeners = self.listeners[event]
-    if not listeners then return end
+    if not listeners or #listeners == 0 then return end
+    local snapshot = {}
     for index = 1, #listeners do
-        local ok, err = pcall(listeners[index], self, ...)
-        if not ok then
-            self.state.lastError = type(err) == "string" and err or nil
-            if geterrorhandler then geterrorhandler()(err) end
+        snapshot[index] = listeners[index]
+    end
+    for index = 1, #snapshot do
+        local fn = snapshot[index]
+        if type(fn) == "function" then
+            local ok, err = pcall(fn, self, ...)
+            if not ok then
+                self.state.lastError = type(err) == "string" and err or nil
+                if geterrorhandler then geterrorhandler()(err) end
+            end
         end
     end
 end

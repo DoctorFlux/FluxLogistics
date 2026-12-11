@@ -34,6 +34,7 @@ local function storeFor(actor, create)
     if not world then return end
     local db = FC.state and FC.state.db or _G.FluxLogisticsDB
     if not db and create and FC.enchantingTarget == "retail" then
+        if type(_G.FluxCraftDB) == "table" and not (FC.state and FC.state.ready) then return end
         db = {}
         _G.FluxLogisticsDB = db
     end
@@ -283,7 +284,7 @@ function Restock.Cells(profile, filter, preset)
     local cells = {}
     if not profile then return cells end
     local getName = C_Item and C_Item.GetItemNameByID or GetItemInfo
-    filter = filter:lower():match("^%s*(.-)%s*$")
+    filter = (filter or ""):lower():match("^%s*(.-)%s*$")
     for _, row in ipairs(profile.rows) do
         if not preset or not row.preset or row.chronoboon or row.preset == preset then
             local name = row.name or row.itemID and (getName and text(getName(row.itemID)) or FC.L.item:format(row.itemID))

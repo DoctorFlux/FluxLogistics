@@ -277,9 +277,12 @@ local function cacheProfit(state, id, catalog)
     if itemID then state.outputs[itemID] = true end
     state.cached[id] = {value = value, epoch = state.epoch, itemID = itemID}
     if not state.viewportDirty then
-        for _, row in ipairs(state.viewportRows[id]) do
-            local entry = state.rows[row]
-            fittedProfit(state, row, id, value, nil, entry and entry.favoriteID)
+        local rows = state.viewportRows[id]
+        if rows then
+            for _, row in ipairs(rows) do
+                local entry = state.rows[row]
+                fittedProfit(state, row, id, value, nil, entry and entry.favoriteID)
+            end
         end
     end
 end

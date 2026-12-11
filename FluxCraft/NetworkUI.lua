@@ -1970,7 +1970,7 @@ function UI.Refresh(refreshCraftTooltip)
     if not selected then
         selected = left[1]
         current.characterKey, current.detailOffset = selected and selected.key, 0
-    elseif current.revealCharacter then
+    elseif current.revealCharacter and selectedIndex then
         current.offset = math.max(0, selectedIndex - ROWS)
     end
     current.revealCharacter = nil
@@ -2337,6 +2337,7 @@ local function bagHeaderButton(bag, label, texture, click)
 end
 
 local function fitBagTitle(bag, before)
+    if InCombatLockdown and InCombatLockdown() then return end
     local state = observedNativeBags[bag]
     local saved = state.title
     if not before then

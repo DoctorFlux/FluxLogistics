@@ -5687,7 +5687,7 @@ function Logistics.BuyVendorRequirements(automatic)
     return started, reason
 end
 
-local vendorPhaseCache, vendorPoolProof = {}, {}
+local vendorPhaseCache, vendorPoolProof = setmetatable({}, {__mode = "k"}), {}
 
 function Logistics.GetPlannedVendorMaterial(job)
     local cached = vendorPhaseCache[job]

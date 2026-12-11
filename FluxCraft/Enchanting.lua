@@ -369,6 +369,9 @@ end
 function Enchanting.CloseNativeTargetPicker()
     local picker = nativeTargetPicker
     nativeTargetPicker = nil
+    if picker and picker.flyout and picker.event and picker.owner and type(picker.flyout.UnregisterCallback) == "function" then
+        pcall(picker.flyout.UnregisterCallback, picker.flyout, picker.event, picker.owner)
+    end
     if ownsNativeTargetPicker(picker) then CloseProfessionsItemFlyout() end
 end
 
@@ -425,8 +428,11 @@ function Enchanting.OpenNativeTargetPicker(owner, preview, onPicked)
         if IsProfessionsItemFlyoutOpen() then CloseProfessionsItemFlyout() end
         return false
     end
-    local picker = {flyout = flyout, behavior = behavior}
+    local picker = {flyout = flyout, behavior = behavior, event = events.ItemSelected, owner = owner}
     nativeTargetPicker = picker
+    if type(flyout.UnregisterCallback) == "function" then
+        pcall(flyout.UnregisterCallback, flyout, events.ItemSelected, owner)
+    end
     flyout:RegisterCallback(events.ItemSelected, function(_, _, element)
         if nativeTargetPicker ~= picker or not ownsNativeTargetPicker(picker) or not isVisible(owner)
             or currentEnchantTransaction(recipe) ~= transaction
