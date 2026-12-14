@@ -1,5 +1,5 @@
 local FC = {enchantingTarget = "retail"}
-local recipients = assert(loadfile("FluxCraft/MailStorageRecipients.lua"))("FluxLogistics", FC)
+local recipients = assert(loadfile("../_FluxUI/Mail/MailStorageRecipients.lua"))("_FluxUI", { MailStorageContext = FC, Flux = {} })
 
 GetCurrentRegion = function() return 3 end
 UnitFactionGroup = function(unit) assert(unit == "player"); return "Alliance" end
@@ -173,8 +173,14 @@ local classic = {
     distant = alt("Carl", "DistantRealm", "Horde", "classic", 3),
     unknownFaction = alt("Unknown", "HomeRealm", nil, "classic", 3),
 }
-assert(keys(classic) == "localSame,connected", "ordinary Classic mail requires confirmed same-faction alts")
-assert(keys(classic, {{link = "item:account"}}) == "localSame,localOpposite,connected,distant")
+assert(keys(classic) == "localSame", "ordinary Classic mail requires the same realm and faction")
+assert(keys(classic, {{link = "item:account"}}) == "localSame")
+current.selfFound = true
+assert(keys(classic) == "")
+current.selfFound = false
+classic.localSame.selfFound = true
+assert(keys(classic) == "", "a known Self-Found alt cannot receive mail")
+classic.localSame.selfFound = nil
 
 FC.enchantingTarget = "forever"
 C_GameRules = {IsGameRuleActive = function(rule) return rule == Enum.GameRule.PvPRuleset end}

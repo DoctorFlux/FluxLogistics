@@ -595,7 +595,7 @@ local function comparisonRevision(settings, includeAge)
     local policy = Flux and Flux.RestockPolicy
     return table.concat({settings.provider or "auto", tostring(settings.allowFallback == true),
         tostring(revision(market, "GetRevision")), tostring(revision(FC.Logistics, "GetAuctionDepthRevision")),
-        tostring(revision(FC.Essences, "GetRevision")),
+        tostring(revision(FC.Essences, "GetRevision")), tostring(revision(FC.Stockpile, "GetRevision")),
         tostring(revision(policy, "GetRevision")), tostring(revision(FluxVendorAuto, "GetMerchantIndexGeneration")),
         tostring(revision(FC.NetworkOrders, "GetRevision")), tostring(revision(FC.Queue, "GetRevision")),
         tostring(routePreferenceRevision),
@@ -869,8 +869,9 @@ end
 
 local function procurementRequirements(shortages)
     local network, pricing = FC.Network, FC.Pricing
-    local requirements = {}
+    local requirements, complete = {}, true
     for itemID, quantity in pairs(shortages) do
+        local before = #requirements
         if not network.CanRequestItem or network.CanRequestItem(itemID, nil, true) ~= false then
             local estimate = network.PurchaseEstimate and network.PurchaseEstimate(itemID, quantity)
             local auctionable = not network.CanAuctionItem or network.CanAuctionItem(itemID) ~= false
@@ -893,9 +894,10 @@ local function procurementRequirements(shortages)
                     maxUnitPrice = auction and auctionPurchaseLimit(itemID, quantity, auction), maxTotalPrice = auction and auction.copper}
             end
         end
+        complete = complete and #requirements > before
     end
     table.sort(requirements, function(a, b) return a.itemID < b.itemID end)
-    return next(requirements) and requirements or nil
+    return next(requirements) and requirements or nil, complete
 end
 
 local function addMakeChoice(choices, itemID, recipeID)
@@ -909,13 +911,13 @@ local function addMakeChoice(choices, itemID, recipeID)
     end
 end
 
-local function routedDependencies(routes, recipient, bounded)
+local function routedDependencies(routes, recipient, bounded, validation)
     local dependencies, choices, shortages, owned = {}, {}, {}, {}
     local shared
     for _, work in ipairs(routes) do
         if work.kind == "craft" then
             local inputs, inputsChoices, inputsShortages, inputsOwned, sharedInputs =
-                routedDependencies(work.dependencies or {}, work.sourceKey, bounded)
+                routedDependencies(work.dependencies or {}, work.sourceKey, bounded, validation)
             for _, shortage in ipairs(work.purchaseRemainder or {}) do
                 if shortage.requesterKey == work.sourceKey then
                     addMaterialAmount(inputsShortages, shortage.itemID, shortage.quantity)
@@ -935,7 +937,11 @@ local function routedDependencies(routes, recipient, bounded)
             else
                 work.dependencies, work.sourceChoices = inputs, inputsChoices
                 work.ownedStock = ownedStockRows(inputsOwned)
-                if not bounded then work.purchases = procurementRequirements(inputsShortages) end
+                if not bounded then
+                    local purchases, complete = procurementRequirements(inputsShortages)
+                    work.purchases = purchases
+                    if validation and not complete then validation.unavailable = true end
+                end
                 dependencies[#dependencies + 1] = work
             end
         elseif work.kind == "item" then
@@ -950,7 +956,7 @@ local function routedDependencies(routes, recipient, bounded)
     return dependencies, next(choices) and choices or nil, shortages, owned, shared
 end
 
-function Crafting.PlanRequestSupply(itemID, recipeID, crafterKey, quantity, casts)
+function Crafting.PlanRequestSupply(itemID, recipeID, crafterKey, quantity, casts, requireProcurement)
     local network, orders = FC.Network, FC.NetworkOrders
     if not (network and network.Snapshot and network.ResolveCraftSupply and orders and orders.GetSupplyReservations
         and validKey(recipeID) and wholeAmount(itemID) and wholeAmount(quantity) and quantity <= Crafting.MaxQuantity) then return end
@@ -972,16 +978,20 @@ function Crafting.PlanRequestSupply(itemID, recipeID, crafterKey, quantity, cast
                 if not needed then return end
             end
             local plan = network.ResolveCraftSupply(data, itemID, recipe, needed, at, orders.GetSupplyReservations())
-            if not plan then return end
+            if not plan or requireProcurement and plan.bounded then return end
             local tooltip = FC.NetworkCraftTooltip
             local tree = casts and tooltip and tooltip.RequestSupplyGraph(data, recipe, itemID, needed, plan)
-            local routes, choices, shortages, owned = routedDependencies(plan.routes, crafterKey, plan.bounded)
+            local validation = requireProcurement and {}
+            local routes, choices, shortages, owned = routedDependencies(plan.routes, crafterKey, plan.bounded, validation)
             if not plan.bounded then
                 for _, requirement in pairs(plan.requirements or {}) do
                     addMaterialAmount(shortages, requirement.itemID, requirement.remaining)
                 end
             end
-            return routes, nil, choices, not plan.bounded and procurementRequirements(shortages) or nil, ownedStockRows(owned), tree
+            local purchases, complete
+            if not plan.bounded then purchases, complete = procurementRequirements(shortages) end
+            if validation and (validation.unavailable or not complete) then return end
+            return routes, nil, choices, purchases, ownedStockRows(owned), tree
         end
     end
 end
@@ -1081,12 +1091,12 @@ local function expandMaterials(data, item, route, now, reserved, options)
     for _, line in ipairs(route.reagents) do
         for _, source in ipairs(line.sources) do
             local key = network.SupplyStockKey(source.characterKey, source.location, line.itemID)
-            initial[key] = (initial[key] or 0) + source.quantity
+            network.AddSupplyReservation(initial, key, source.quantity, source.requestedIdentity)
         end
         local conversion = line.stockConversion
         for _, source in ipairs(conversion and conversion.sources or {}) do
             local key = network.SupplyStockKey(source.characterKey, source.location, conversion.input)
-            initial[key] = (initial[key] or 0) + source.quantity
+            network.AddSupplyReservation(initial, key, source.quantity, source.requestedIdentity)
         end
         if line.missing > 0 then
             requirements[#requirements + 1] = {id = line.itemID, itemID = line.itemID, quantity = line.missing}

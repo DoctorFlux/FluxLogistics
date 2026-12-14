@@ -81,6 +81,112 @@ do
         and selected[1].quantity == 3, "reserved mail leaves the character's bag stock eligible")
 end
 
+do
+    local exact, other = "item:300:7", "item:300:8"
+    local policy = {enabled = true, allowCrafting = true, minimumReserve = 4}
+    ns.Stockpile = {
+        GetPolicy = function(id) if id == 300 then return policy end end,
+        GetPolicyForItem = function(row) if row.itemID == 300 and row.identity == exact then return policy end end,
+    }
+    ns.NetworkInventory.GetItemIdentity = function(_, link) return link end
+    local supplies = ns.Network.BuildIndex({characters = {main, alt}, coverage = inventory.coverage, byItem = {[300] = {
+        {characterKey = main.key, location = "bags", available = true, quantity = 2, variants = {[exact] = 2}},
+        {characterKey = alt.key, location = "bank", available = true, quantity = 5, link = exact},
+        {characterKey = alt.key, location = "bags", available = true, quantity = 4, link = exact, variants = {[other] = 4}},
+        {characterKey = alt.key, location = "mail", status = "cached", quantity = 3, link = other, expiresAt = 200},
+        {characterKey = alt.key, location = "mail", status = "cached", quantity = 15, expiresAt = 200},
+        {characterKey = alt.key, location = "mail", status = "unknown", quantity = 15, link = exact, expiresAt = 200},
+    }}}, observations)
+    local held = {[ns.Network.SupplyStockKey(alt.key, "bank", 300)] = 1}
+    local function plan(quantity)
+        return ns.Network.ResolveCraftSupply(supplies, 101, mainBag2, quantity, 100, held).requirements[300]
+    end
+    local stocked = plan(12)
+    assert(stocked.covered == 9, "craft orders hold one exact reserve across locations after existing order holds")
+    local first = stocked.routes[1]
+    assert(first.sourceKey == alt.key and first.sourceLocation == "bank" and first.requestedIdentity == exact
+        and first.quantity == 2, "exact Stockpile excess precedes the unrelated nearby variant")
+    local choice = ns.Network.Crafters(supplies, supplies.byItem[101], 12, main.key, 100, main.key, held)
+    local localRoute
+    for _, route in ipairs(choice) do if route.actor.key == main.key then localRoute = route end end
+    assert(localRoute and localRoute.reagents[1].covered == 9, "craft estimates use the same reserve as routing")
+    local split = ns.Network.ResolveSupply(supplies, main.key, {
+        {id = 1, itemID = 300, quantity = 7, stockOnly = true}, {id = 2, itemID = 300, quantity = 5, stockOnly = true},
+    }, 100, held, nil, {requestRoot = 101})
+    assert(split.requirements[1].covered == 7 and split.requirements[2].covered == 2,
+        "multiple material requirements share stock while leaving the exact reserve intact")
+    policy.allowCrafting = false
+    assert(plan(12).covered == 7, "disallowed exact stock does not block other variants or imply a match for unlinked stock")
+    assert(ns.Network.GetStockRequestLimit(supplies, 300, main.key, alt.key, "bank", 100) == 5,
+        "ordinary stock requests still use the full observed amount")
+    policy.enabled = false
+    assert(plan(14).covered == 14, "disabled policies leave unqualified mail and existing holds in place")
+    policy.enabled, policy.allowCrafting, policy.minimumReserve = true, true, 1
+    local mixed = ns.Network.BuildIndex({characters = {main, alt, foreign}, coverage = inventory.coverage, byItem = {[300] = {
+        {characterKey = alt.key, location = "bank", available = true, quantity = 6, variants = {[exact] = 4, [other] = 2}},
+        {characterKey = alt.key, location = "mail", status = "cached", quantity = 8, link = exact, expiresAt = 90},
+        {characterKey = foreign.key, location = "bags", available = true, quantity = 12, link = exact},
+    }}}, observations)
+    local result = ns.Network.ResolveCraftSupply(mixed, 101, mainBag2, 12, 100, held).requirements[300]
+    assert(result.covered == 4 and #result.routes == 2,
+        "mixed exact and sibling stock shares the source hold and excludes expired and unreachable stock")
+    assert(result.routes[1].quantity == 2 and result.routes[1].requestedIdentity == exact
+        and result.routes[2].quantity == 2 and result.routes[2].requestedIdentity == other,
+        "each bank route must request its own identity when a Stockpile policy protects a sibling")
+    policy.allowCrafting = false
+    local sibling = ns.Network.ResolveCraftSupply(mixed, 101, mainBag2, 12, 100, held).requirements[300]
+    assert(sibling.covered == 2 and #sibling.routes == 1 and sibling.routes[1].requestedIdentity == other,
+        "a denied Stockpile variant is unavailable even when the same bank row holds a usable sibling")
+    policy.allowCrafting, policy.minimumReserve = true, 0
+    local bankKey = ns.Network.SupplyStockKey(alt.key, "bank", 300)
+    held = {}
+    ns.Network.AddSupplyReservation(held, bankKey, 5, exact)
+    mixed.byItem[300].stock = {
+        {characterKey = alt.key, location = "bank", status = "cached", available = true,
+            quantity = 10, variants = {[other] = 5}},
+    }
+    local remaining = ns.Network.ResolveCraftSupply(mixed, 101, mainBag2, 12, 100, held).requirements[300]
+    assert(remaining.covered == 5 and #remaining.routes == 1 and remaining.routes[1].requestedIdentity == other,
+        "unqualified residual stock cannot be offered again while an exact reservation may own it")
+    ns.Stockpile, ns.NetworkInventory.GetItemIdentity = nil, nil
+end
+
+do
+    local stockpiler = actor("Assigned Stockpiler", "Alliance", false)
+    local independent = actor("Another alt", "Alliance", false)
+    local alternateProvider = "Stockpiler-PvP"
+    local covered, reads
+    local prior = _G.Flux
+    local policy = {enabled = true, allowCrafting = true, link = "item:300"}
+    ns.Stockpile = {
+        GetPolicy = function(itemID) if itemID == 300 then return policy end end,
+        GetPolicyForItem = function(row) if row.itemID == 300 and row.identity == policy.link then return policy end end,
+    }
+    _G.Flux = {AccountInventory = {GetAssignedStorageDestination = function(item)
+        assert(item.itemID == 300 and item.identity == "item:300")
+        reads = (reads or 0) + 1
+        return {key = alternateProvider}, "stockpile"
+    end}}
+    ns.NetworkInventory.GetActorByProviderKey = function(key) if key == alternateProvider then return stockpiler end end
+    local qualified = ns.Network.BuildIndex({characters = {main, stockpiler, independent}, coverage = {
+        [main.key] = {bags = "live"},
+    }, byItem = {[300] = {
+        {characterKey = main.key, location = "bags", status = "live", available = true, quantity = 1},
+        {characterKey = stockpiler.key, location = "mail", status = "cached", quantity = 2, mailStorage = true},
+        {characterKey = stockpiler.key, location = "bank", status = "cached", available = true, quantity = 3},
+        {characterKey = independent.key, location = "bags", status = "cached", available = true, quantity = 8},
+    }}}, observations)
+    covered = ns.Network.ResolveCraftSupply(qualified, 101, mainBag2, 8, 100).requirements[300]
+    assert(reads == 1 and covered.covered == 8 and #covered.routes == 4,
+        "an account Stockpiler assignment is evaluated once per ingredient in the craft plan")
+    assert(covered.routes[1].sourceKey == main.key and covered.routes[1].kind == "owned"
+        and covered.routes[2].sourceKey == stockpiler.key and covered.routes[2].sourceLocation == "mail"
+        and covered.routes[3].sourceKey == stockpiler.key and covered.routes[3].sourceLocation == "bank"
+        and covered.routes[4].sourceKey == independent.key and covered.routes[4].quantity == 2,
+        "crafts use owned stock, then the assigned stockpiler's mail and bank, then the ordinary alt")
+    ns.Stockpile, ns.NetworkInventory.GetActorByProviderKey, _G.Flux = nil, nil, prior
+end
+
 local crafting, pack = ns.NetworkCrafting, data.byItem[100]
 assert(not crafting.IsRecipeVisible(164, 11) and #crafting.Candidates(data, pack) == 0
     and #crafting.Professions(data) == 0 and not crafting.Preview(data, pack, 1),

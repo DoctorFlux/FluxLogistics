@@ -161,6 +161,8 @@ do
     assert(network.GetActor("mina-super-pve").scopeVerified
         and row(tracked, 109, "mina-super-pve", "mail", "cached").quantity == 4 and tracked.byItem[110] == nil,
         "storage adds verified offline characters and omits expired stock even with no provider cache")
+    assert(network.GetActorByStorageOwner("player-2") == network.GetActor("mina-super-pve")
+        and not network.GetActorByStorageOwner("unknown"), "a verified storage-only owner maps to the existing order actor")
     FC.NetworkOrders = {SameWorld = function(first, second)
         return first.client == second.client and first.realm == second.realm and first.region == second.region
     end}
@@ -373,7 +375,24 @@ GetInboxItem = function(index, slot)
     local entry = inbox[index].attachments[slot]
     if entry then return "Item", entry[1], nil, entry[2] end
 end
+local ordinaryLink = "item:101:0:1"
+GetInboxItemLink = function() return ordinaryLink end
 local picked = assert(network.FindLocalMailAttachment(actor.key, 101, 3))
+assert(network.ValidateLocalMailAttachment(picked), "a matching envelope and stack qualify")
+local smaller = assert(network.FindLocalMailAttachment(actor.key, 101, 3, false,
+    function(count, link) return count <= 2 and link == ordinaryLink end))
+assert(smaller.count == 2 and smaller.index == 3 and network.ValidateLocalMailAttachment(smaller),
+    "filtering by craft capacity ranks only eligible native attachments")
+ordinaryLink = "item:101:0:9"
+assert(not network.ValidateLocalMailAttachment(picked), "a same-ID variant change invalidates the pickup")
+ordinaryLink = "item:101:0:1"
+table.insert(inbox, 1, {subject = "Unrelated mail", cod = 0, attachments = {{101, 3}}})
+assert(not network.ValidateLocalMailAttachment(picked), "a shifted ordinary mail must be selected again")
+table.remove(inbox, 1)
+inbox[picked.index].cod = 100
+assert(not network.ValidateLocalMailAttachment(picked), "an altered COD envelope is rejected")
+inbox[picked.index].cod = 0
+GetInboxItemLink = nil
 assert(picked.index == 2 and picked.slot == 1 and picked.count == 3, "prefer the largest matching attachment that fits")
 picked = assert(network.FindLocalMailAttachment(actor.key, 101, 1))
 assert(picked.index == 3 and picked.slot == 2 and picked.count == 2, "choose the smallest eligible whole stack for small requests")
@@ -397,6 +416,31 @@ end}
 local beforeIndexed = attachmentReads
 assert(network.FindLocalMailAttachment(actor.key, 101, 1, true) == indexed and attachmentReads == beforeIndexed,
     "verified mailbox pickup uses the storage index without rescanning the inbox")
+do
+    local first, second = "item:101:0:1", "item:101:0:9"
+    local priorFlux = Flux
+    Flux = {AcquisitionCosts = {GetIdentity = function(link) return link end}}
+    GetInboxItemLink = function(index, slot)
+        local record = inbox[index].attachments[slot]
+        if record then return record[1] == 101 and (index == 1 and first or second) or "item:102" end
+    end
+    local exact = assert(network.FindLocalMailAttachment(actor.key, 101, 3, false, nil, first))
+    assert(exact.count == 6 and exact.index == 1 and exact.link == first)
+    local beforeExact = attachmentReads
+    local total, variants = network.GetLocalMailCounts(actor.key, true)
+    assert(total[101] == 11 and variants.counts[first] == 6 and variants.counts[second] == 5
+        and attachmentReads - beforeExact == 5, "a mixed variant mailbox uses one native attachment read per slot")
+    local getLink = GetInboxItemLink
+    GetInboxItemLink = function(index, slot)
+        if index ~= 1 then return getLink(index, slot) end
+    end
+    local _, partial = network.GetLocalMailCounts(actor.key, true)
+    assert(partial.unknown[101] and network.GetLiveLocationCount(actor.key, "mail", 101, first) == nil
+        and not network.FindLocalMailAttachment(actor.key, 101, 3, false, nil, first),
+        "linkless stock cannot validate an exact variant")
+    GetInboxItemLink = nil
+    Flux = priorFlux
+end
 FC.MailStorage = nil
 shown = false
 assert(network.GetLiveLocationCount(actor.key, "mail", 101) == nil)

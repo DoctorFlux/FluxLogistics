@@ -845,7 +845,12 @@ local function makeCard(view)
         local entry = self.entry
         if not entry then return end
         if mouse == "RightButton" then
-            if entry.foldable then view:Toggle(entry.path) end
+            local stockpile = FC.Stockpile
+            local node = entry.node
+            if entry.parent and IsControlKeyDown and IsControlKeyDown() and stockpile
+                and stockpile.GetMaterialPolicy and stockpile.Open and stockpile.GetMaterialPolicy(node) then
+                stockpile.Open({itemID = node.itemID, link = node.itemLink})
+            elseif entry.foldable then view:Toggle(entry.path) end
         elseif view.onSelect then
             view.onSelect(entry.node, entry.path)
         end
@@ -1370,10 +1375,31 @@ end
 function Graph:ShowTooltip(card, previous)
     if not self.onTooltip then return end
     local entry = card.entry
-    local stock = materialStock(self, entry.node)
-    self.onTooltip(card, entry.node, previous,
-        Graph.CraftOutputText(entry.node, entry.craftOutputs, true, entry.incompleteCraftOutput, entry.confirmedCraftOutput),
-        stock and stock.tooltip)
+    local material, labels = entry.node, FC.L.displayCostBasis
+    local stock = materialStock(self, material)
+    local text = stock and stock.tooltip
+    local stockpile, account = FC.Stockpile, _G.Flux and _G.Flux.AccountInventory
+    local policy = GameTooltip and entry.parent and account and account.Snapshot and stockpile and stockpile.GetMaterialPolicy
+        and stockpile.GetMaterialPolicy(material)
+    if policy then
+        local now = GetTime and GetTime()
+        local cache = self.tooltipStockSnapshot
+        if not cache or cache.account ~= account or cache.revision ~= self.stockRevision or not now or now >= cache.expires then
+            cache = {account = account, revision = self.stockRevision, snapshot = account.Snapshot(), expires = (now or 0) + 1}
+            self.tooltipStockSnapshot = cache
+        end
+        text = stockpile.GetMaterialTooltip(material, policy, cache.snapshot) or text
+        if stockpile.Open then text = text and text .. "\n" .. L.materialStockpile.shortcut end
+    end
+    if material.displayHistoricalRequired and labels then
+        local coverage = labels.coverage:format(material.displayHistoricalKnown, material.displayHistoricalRequired)
+        text = text and text .. "\n" .. coverage or coverage
+        if not policy and material.displayHistoricalUnit then
+            text = text .. "\n" .. labels.historicalUnit:format(FC.Pricing.FormatCopper(material.displayHistoricalUnit))
+        end
+    end
+    self.onTooltip(card, material, previous,
+        Graph.CraftOutputText(material, entry.craftOutputs, true, entry.incompleteCraftOutput, entry.confirmedCraftOutput), text)
     if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(card) then self.tooltipCard = card end
 end
 

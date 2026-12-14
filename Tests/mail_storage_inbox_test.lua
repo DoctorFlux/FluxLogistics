@@ -25,7 +25,7 @@ local function widget(parent)
 end
 
 local function verifyClient(usesMixin)
-    local frames, letters, rows, hooks = {}, {}, {}, {}
+    local events, letters, rows, hooks = {}, {}, {}, {}
     local openCalls, nativeClick, nativeShiftClick = 0, nil, nil
     INBOXITEMS_TO_DISPLAY = 7
     UNKNOWN, DAYS_ABBR = "Unknown", "%d d"
@@ -91,14 +91,9 @@ local function verifyClient(usesMixin)
             false, false, true, letter.gm, letter.quantity, usesMixin and "item:100" or 100
     end
     InboxItemCanDelete = function(index) return index == 4 end
-    FluxLogistics_IsStorageMail = function(index)
+    local function IsStorageMail(index)
         assert(type(index) == "number", "the stored parcel predicate gets a native inbox index")
         return letters[index] and letters[index].managed
-    end
-    CreateFrame = function(_, _, parent)
-        local frame = widget(parent)
-        frames[#frames + 1] = frame
-        return frame
     end
     hooksecurefunc = function(object, method, callback)
         if type(object) == "string" then object, method, callback = _G, object, method end
@@ -145,10 +140,16 @@ local function verifyClient(usesMixin)
     end
     GetInboxText = function() error("hiding a managed row never reads its mail body") end
     DeleteInboxItem = function() error("list presentation never deletes mail") end
-    assert(loadfile("FluxCraft/MailStorageInbox.lua"))("FluxLogistics", {})
-    for _, frame in ipairs(frames) do
-        if frame.events.MAIL_SHOW then frame.scripts.OnEvent(frame, "MAIL_SHOW") end
-    end
+    local ns = {MailStorageContext = {}, Flux = {
+        Mail = {}, MailStorage = {IsStorageMail = IsStorageMail},
+        Events = {Register = function(event, callback)
+            events[event] = events[event] or {}
+            table.insert(events[event], callback)
+        end},
+    }}
+    assert(loadfile("../_FluxUI/Mail/Inbox.lua"))("_FluxUI", ns)
+    assert(loadfile("../_FluxUI/Mail/MailStorageInbox.lua"))("_FluxUI", ns)
+    for _, callback in ipairs(events.MAIL_SHOW) do callback("MAIL_SHOW") end
     assert(#hooks == 1 and hooks[1] == (usesMixin and "Update" or "InboxFrame_Update"))
 
     letters = {{}}

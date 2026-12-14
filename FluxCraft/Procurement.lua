@@ -85,8 +85,9 @@ end
 local function syncCraftPurchases(store, world)
     local orders = FC.NetworkOrders
     if not orders.GetCraftPurchases then return end
-    local seen, build = {}, tostring(FC.state.build)
-    for _, purchase in ipairs(orders.GetCraftPurchases()) do
+    local seen, activeStockpiles, build = {}, {}, tostring(FC.state.build)
+    local purchases, stockpileDeliveries = orders.GetCraftPurchases()
+    for _, purchase in ipairs(purchases) do
         local req = purchase.requirement
         if whole(purchase.id) and purchase.id > 0 and whole(purchase.quantity)
             and req and req.itemID == purchase.itemID
@@ -104,16 +105,44 @@ local function syncCraftPurchases(store, world)
             -- Native purchase authorization still uses the current buyer's offer.
             row.build = build
             row.craftOrderID = purchase.chainRootID
+            row.stockpileFillPolicy = purchase.stockpileFillPolicy
+            row.stockpileFillQuantity = purchase.stockpileFillQuantity
             row.craftingOrder = true
             row.remaining = math.max(0, purchase.quantity - (purchase.receivedQuantity or 0))
             row.active = row.remaining > 0
+            if row.active and row.stockpileFillPolicy and row.craftOrderID then
+                activeStockpiles[row.craftOrderID] = true
+            end
             seen[key] = true
         end
     end
+
+    local incomplete = {}
+    for rootID in pairs(activeStockpiles) do
+        local deliveries = stockpileDeliveries and stockpileDeliveries[rootID]
+        for id, delivered in pairs(deliveries or {}) do
+            local paid = store.rows[keyForPurchase(world, id)]
+            if paid then paid.craftOrderID = rootID end
+            local documented = 0
+            for _, receipt in ipairs(paid and paid.receipts or {}) do
+                if receipt.status == "carried" and (receipt.orderID or receipt.routing) then
+                    documented = documented + receipt.quantity
+                end
+            end
+            -- Earlier versions discarded settled payment rows while other
+            -- ingredients were outstanding. Missing historical cost cannot be
+            -- treated as an unspent balance.
+            if documented < delivered then incomplete[rootID] = true end
+        end
+    end
     for key, row in pairs(store.rows) do
-        if row.purchaseOrderID and row.world == world and not seen[key] then
-            row.active = false
-            if otherPurchases(row) == 0 then store.rows[key] = nil end
+        if row.purchaseOrderID and row.world == world then
+            row.stockpileReceiptsIncomplete = incomplete[row.craftOrderID]
+            if not seen[key] then
+                row.active = false
+                local pending, spent = otherPurchases(row)
+                if pending == 0 and not (spent > 0 and activeStockpiles[row.craftOrderID]) then store.rows[key] = nil end
+            end
         end
     end
 end
@@ -294,6 +323,7 @@ function P.GetEntries()
                         id = 1, itemID = row.itemID, kind = row.kind, quantity = quantity, requirement = req,
                         procurementKey = key, procurementRecipient = name, procurementIssued = issued,
                         purchaseOrderID = row.purchaseOrderID, craftOrderID = row.craftOrderID,
+                        stockpileFillPolicy = row.stockpileFillPolicy,
                         procurementIncoming = pending - issued, procurementVendorPending = vendorPending,
                         procurementVendorSent = vendorSent}
                 end
@@ -319,14 +349,22 @@ local function getNeed(entry, vendorTail)
         end
     end
     local vendorBatchID = vendorTail and (vendorTail.vendorBatchID or vendorTail.id)
+    local stockpileRoot = row.stockpileFillPolicy and row.craftOrderID
+    local stockpileSpent = 0
     for _, candidate in pairs(store.rows) do
-        if candidate.world == row.world and candidate.itemID == row.itemID then
-            for _, receipt in ipairs(candidate.receipts) do
-                if receipt.status == "issued" and (candidate == row or receipt.buyer == actor.key) then
-                    local sameBatch = vendorBatchID and candidate == row and receipt.kind == "vendor"
-                        and receipt.buyer == actor.key and (receipt.vendorBatchID or receipt.id) == vendorBatchID
-                    if not sameBatch then return end
+        if candidate.world == row.world then
+            if candidate.itemID == row.itemID then
+                for _, receipt in ipairs(candidate.receipts) do
+                    if receipt.status == "issued" and (candidate == row or receipt.buyer == actor.key) then
+                        local sameBatch = vendorBatchID and candidate == row and receipt.kind == "vendor"
+                            and receipt.buyer == actor.key and (receipt.vendorBatchID or receipt.id) == vendorBatchID
+                        if not sameBatch then return end
+                    end
                 end
+            end
+            if stockpileRoot and candidate.purchaseOrderID and candidate.craftOrderID == stockpileRoot then
+                local _, spent = otherPurchases(candidate)
+                stockpileSpent = stockpileSpent + spent
             end
         end
     end
@@ -350,8 +388,26 @@ local function getNeed(entry, vendorTail)
     end
     local auction = _G.FluxAuctionRestock
     local craftingOrder = row.craftingOrder == true and auction and auction.SupportsLogisticsCraftingOrder == true
+    local stockpileSpendingLimit, stockpilePriceRevision, stockpileCheckoutBlocked, stockpileRemainingBudget
+    if row.stockpileFillPolicy then
+        local stockpile = FC.Stockpile
+        stockpilePriceRevision = stockpile and stockpile.GetPurchasePriceRevision
+            and stockpile.GetPurchasePriceRevision(row.stockpileFillPolicy)
+        local outputQuantity = row.stockpileFillQuantity
+        local valid = stockpileRoot and whole(stockpilePriceRevision) and budget
+            and whole(outputQuantity) and outputQuantity > 0 and stockpile.GetCurrentPriceLimit
+        local limit = valid and stockpile.GetCurrentPriceLimit(row.stockpileFillPolicy, outputQuantity)
+        stockpileCheckoutBlocked = not valid or (limit ~= nil and (not whole(limit) or row.stockpileReceiptsIncomplete))
+        stockpileRemainingBudget = not stockpileCheckoutBlocked and limit and math.max(0, limit - stockpileSpent)
+        stockpileSpendingLimit = stockpileCheckoutBlocked and 0
+            or stockpileRemainingBudget and math.min(budget, stockpileRemainingBudget) or budget
+        budget = stockpileSpendingLimit
+    end
     local result = {remaining = quantity, toBuy = quantity, purchaseRemaining = quantity, maxUnitPrice = cap,
-        maxTotalPrice = budget, pendingIncoming = pending, pendingMail = 0, routedQuantity = pending,
+        maxTotalPrice = budget, stockpileSpendingLimit = stockpileSpendingLimit,
+        stockpilePriceRevision = stockpilePriceRevision, stockpileCheckoutBlocked = stockpileCheckoutBlocked,
+        stockpileRemainingBudget = stockpileRemainingBudget,
+        pendingIncoming = pending, pendingMail = 0, routedQuantity = pending,
         craftingOrder = craftingOrder, reviewable = craftingOrder or reviewable,
         vendorAlternative = vendorAlternative, vendorReviewable = vendorReviewable}
     if row.kind == "vendor" and offer and whole(offer.bundleSize) and offer.bundleSize > 0 then
@@ -366,7 +422,8 @@ end
 
 function P.GetVendorNeed(entry, offer, review, vendorTail)
     local need = getNeed(entry, vendorTail)
-    if not need or entry.requirement.autoBuyBlocked or not (need.vendorAlternative or entry.kind == "vendor")
+    if not need or need.stockpileCheckoutBlocked or entry.requirement.autoBuyBlocked
+        or not (need.vendorAlternative or entry.kind == "vendor")
         or type(offer) ~= "table" or offer.qualified ~= true or offer.kind ~= "vendor"
         or offer.itemID ~= entry.itemID or offer.actorKey ~= entry.job.characterKey
         or offer.unit ~= "item" and offer.unit ~= "items"
@@ -375,7 +432,7 @@ function P.GetVendorNeed(entry, offer, review, vendorTail)
     local unit = price / bundle
     local quantity = Pricing.VendorOrderQuantity(offer, need.toBuy)
     local cost = Pricing.VendorCost(offer, quantity)
-    if not cost then return end
+    if not cost or need.stockpileSpendingLimit and cost > need.stockpileSpendingLimit then return end
     local logistics = FC.Logistics
     local goal = entry.job.goal or {}
     local choices = goal.sourceChoices
@@ -431,6 +488,15 @@ local function transferable(row, actor)
     return allowed ~= false
 end
 
+local function captureVendorCost(receipt, offer)
+    local costs = Flux and Flux.AcquisitionCosts
+    if not costs or not offer then return end
+    local identity = costs.GetIdentity(offer.itemLink or offer.link)
+    local owner = identity and costs.GetCurrentOwner()
+    local id = owner and costs.NewTransactionID()
+    if id then receipt.acquisitionCost = { id = id, owner = owner, identity = identity } end
+end
+
 local function issueReceipt(row, receipt)
     receipt.id = ("%d/%d"):format(row.id, #row.receipts + 1)
     row.receipts[#row.receipts + 1] = receipt
@@ -446,7 +512,9 @@ function P.Begin(entry, source, quantity, totalCopper, before, stackIndex, appro
         or source == "vendor" and approvedOffer == nil and row.kind == "vendor" and P.GetNeed(entry)
         or source == "auction" and P.GetNeed(entry))
     local limit = need and (source == "vendor" and need.vendorOrderQuantity or need.toBuy)
-    if not need or not whole(quantity) or quantity == 0 or not whole(totalCopper) or not whole(before) then return end
+    if not need or need.stockpileCheckoutBlocked or not whole(quantity) or quantity == 0
+        or not whole(totalCopper) or not whole(before)
+        or need.stockpileSpendingLimit and totalCopper > need.stockpileSpendingLimit then return end
     if source == "vendor" and approvedOffer and (quantity % Pricing.VendorIncrement(approvedOffer) ~= 0
         or totalCopper ~= Pricing.VendorCost(approvedOffer, quantity)) then return end
     if source == "vendor" and approvedOffer and quantity < need.toBuy and FC.Logistics
@@ -483,6 +551,7 @@ function P.Begin(entry, source, quantity, totalCopper, before, stackIndex, appro
         vendorBatchID = vendorTail and (vendorTail.vendorBatchID or vendorTail.id)}
     if source == "vendor" and approvedOffer then
         receipt.issuedAt = GetServerTime and GetServerTime() or time and time()
+        captureVendorCost(receipt, approvedOffer)
     end
     issueReceipt(row, receipt)
     refresh()
@@ -497,7 +566,7 @@ function P.BeginVendorGroup(shares, quantity, totalCopper, before, offer, review
         or quantity % Pricing.VendorIncrement(offer) ~= 0 or Pricing.VendorCost(offer, quantity) ~= totalCopper
         or offer.availableUnits ~= nil and (not whole(offer.availableUnits) or offer.availableUnits < quantity) then return end
 
-    local claims, seen, issued, spent = {}, {}, 0, 0
+    local claims, seen, stockpileClaims, issued, spent = {}, {}, {}, 0, 0
     local stamp = GetServerTime and GetServerTime() or time and time()
     for _, share in ipairs(shares) do
         if type(share) ~= "table" then return end
@@ -511,19 +580,26 @@ function P.BeginVendorGroup(shares, quantity, totalCopper, before, offer, review
         local nextSpent = Pricing.VendorCost(offer, nextIssued)
         local copper = nextSpent - spent
         local logistics = FC.Logistics
+        local stockpileRoot = row.stockpileFillPolicy and row.craftOrderID
+        local prior = stockpileRoot and (stockpileClaims[stockpileRoot] or 0)
         if not need or share.quantity > need.toBuy or nextIssued > quantity
             or not whole(copper) or copper ~= share.totalCopper or copper > need.maxTotalPrice
+            or prior and need.stockpileRemainingBudget and copper + prior > need.stockpileRemainingBudget
             or share.quantity < need.toBuy and logistics and logistics.IsAuctionCheaperForVendor
                 and logistics.IsAuctionCheaperForVendor(offer, share.quantity) then return end
         claims[#claims + 1] = {row = row, receipt = {buyer = actor.key, kind = "vendor", status = "issued",
             before = before + issued, purchasedQuantity = share.quantity, quantity = share.quantity,
             totalCopper = copper, issuedAt = stamp, vendorGroupAfter = before + quantity}}
+        if stockpileRoot then stockpileClaims[stockpileRoot] = prior + copper end
         seen[row], issued, spent = true, nextIssued, nextSpent
     end
     if issued ~= quantity or spent ~= totalCopper or P.CountCarried(offer.itemID) ~= before then return end
 
     local receipts = {}
-    for index, claim in ipairs(claims) do receipts[index] = issueReceipt(claim.row, claim.receipt) end
+    for index, claim in ipairs(claims) do
+        captureVendorCost(claim.receipt, offer)
+        receipts[index] = issueReceipt(claim.row, claim.receipt)
+    end
     refresh()
     return receipts
 end
@@ -605,6 +681,12 @@ function P.Confirm(entry, receipt, native)
         local after = receipt.vendorGroupAfter or receipt.before + receipt.purchasedQuantity
         if not whole(count) or count < after then return false end
         receipt.status = "carried"
+        local costs, claim = Flux and Flux.AcquisitionCosts, receipt.acquisitionCost
+        if costs and claim and GetServerTime and costs.GetCurrentOwner() == claim.owner then
+            costs.RecordAcquisition({ id = claim.id, owner = claim.owner, identity = claim.identity,
+                quantity = receipt.purchasedQuantity, copper = receipt.totalCopper, source = "vendor",
+                at = GetServerTime(), evidence = receipt.id, confirmed = true })
+        end
         sendReady(row, receipt)
     else
         if not native or not whole(native.attemptID) or native.attemptID == 0

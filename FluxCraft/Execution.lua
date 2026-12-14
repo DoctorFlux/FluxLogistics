@@ -808,6 +808,9 @@ function Execution.ReconcileActive(allowPartial)
     end
     recordDirectCarried(request, count, allowPartial)
     recordCreatedProgress(request, count)
+    if allowPartial or request.evidence.matchedExecutions == request.batch then
+        Execution.SetCraftCostEvidence(request, count)
+    end
     if not FC.Queue.Reconcile(request.job, request.task, count, request.outputVariantKey)
         and not reconcileCreatedOutput(request, count, allowPartial) then
         publishRestockCraftProgress(request)
@@ -1034,6 +1037,101 @@ local function carriedCraftBaseline(task, live, beforeOutput, variantKey)
     return {inputs = inputs, source = status.source, sourceGeneration = status.sourceGeneration}
 end
 
+function Execution.PrepareCraftCostStock(task)
+    local ledger = Flux and Flux.AcquisitionCosts
+    local inventory = FC.InventoryAdapter
+    if not (ledger and ledger.RecordCraftResult and inventory.CaptureCraftCostStock
+        and task.outputKind == "item" and not task.kind and task.outputItemID
+        and type(task.executions) == "number" and task.executions > 0) then return end
+    local ids, perCraft, variants = {[task.outputItemID] = true}, {}, {}
+    for _, input in ipairs(task.inputs or {}) do
+        local itemID = input.itemID
+        if type(itemID) ~= "number" or itemID < 1 or itemID % 1 ~= 0 or itemID == task.outputItemID
+            or type(input.quantity) ~= "number" then return end
+        local quantity = input.quantity / task.executions
+        if quantity < 1 or quantity % 1 ~= 0 then return end
+        ids[itemID] = true
+        perCraft[itemID] = (perCraft[itemID] or 0) + quantity
+        local identity = ledger.GetIdentity(input.itemLink or input.link)
+        if not identity or tonumber(identity:match("^item:(%d+)")) ~= itemID then
+            variants[itemID] = false
+        elseif variants[itemID] ~= false then
+            local choices = variants[itemID] or {}
+            choices[identity] = (choices[identity] or 0) + quantity
+            variants[itemID] = choices
+        end
+    end
+    local counts, status = inventory.CaptureCraftCostStock(ids)
+    if not counts then return end
+    for _, input in ipairs(task.inputs or {}) do
+        local expected = ledger.GetIdentity(input.itemLink or input.link)
+        local entry = counts[input.itemID]
+        if expected and entry.identity ~= expected then entry.unmatchedInput = true end
+    end
+    return {ids = ids, counts = counts, perCraft = perCraft, variants = variants,
+        source = status.source, generation = status.sourceGeneration}
+end
+
+local function recordMixedCraftInputs(inputs, before, after, chosen, casts, expected)
+    if not chosen or not before.identity or before.mixed and not before.variants
+        or after.mixed and not after.variants then return false end
+    local old = before.variants or {[before.identity] = before.quantity}
+    local current = after.variants or (after.identity and {[after.identity] = after.quantity}) or {}
+    for identity in pairs(current) do if old[identity] == nil then return false end end
+    local used = 0
+    for identity, quantity in pairs(old) do
+        local decrease = quantity - (current[identity] or 0)
+        if decrease < 0 or decrease > (chosen[identity] or 0) * casts then return false end
+        if decrease > 0 then inputs[identity] = decrease end
+        used = used + decrease
+    end
+    return used == expected
+end
+
+function Execution.SetCraftCostEvidence(request, outputCount)
+    local stock, evidence = request.costStock, request.evidence
+    evidence.costReceipt = nil
+    local casts = evidence.matchedExecutions
+    if not stock or not evidence.sawCraftEvent or not casts or casts <= 0 or casts > request.batch
+        or request.castAttributionLost or request.resultAttributionLost then return end
+    local produced = outputCount - evidence.beforeOutput
+    if produced <= 0 or produced % 1 ~= 0 or evidence.reportedOutput and evidence.reportedOutput ~= produced then return end
+    local after, status = FC.InventoryAdapter.CaptureCraftCostStock(stock.ids)
+    if not after or status.source ~= stock.source or status.sourceGeneration ~= stock.generation then return end
+    local native = request.costResult
+    local outputID = request.task.outputItemID
+    local product = after[outputID]
+    local outputIdentity
+    if native and not native.mixed and native.casts == casts and native.quantity == produced then
+        outputIdentity = native.identity
+    elseif not stock.counts[outputID].mixed and not product.mixed
+        and (not stock.counts[outputID].identity or stock.counts[outputID].identity == product.identity)
+        and product.quantity - stock.counts[outputID].quantity == produced then
+        outputIdentity = product.identity
+    end
+    local inputs = next(stock.perCraft) and {} or nil
+    local returns = native and not native.invalidReturns and native.casts == casts and native.returns
+    for itemID, perCraft in pairs(stock.perCraft) do
+        local before, now = stock.counts[itemID], after[itemID]
+        local expected = perCraft * casts - (returns and returns[itemID] or 0)
+        if expected < 0 or before.quantity - now.quantity ~= expected or native and native.invalidReturns then
+            inputs = nil
+            break
+        elseif before.mixed or now.mixed then
+            if not recordMixedCraftInputs(inputs, before, now, stock.variants and stock.variants[itemID], casts, expected) then
+                inputs = nil
+                break
+            end
+        elseif before.unmatchedInput or not before.identity or now.identity and now.identity ~= before.identity then
+            inputs = nil
+            break
+        else
+            inputs[before.identity] = expected
+        end
+    end
+    evidence.costReceipt = {casts = casts, quantity = produced, identity = outputIdentity, inputs = inputs}
+end
+
 local function nativeStockBaseline(task, live, beforeOutput, variantKey)
     local read = FC.Clients.ReadNativeCraftRecasts
     if not read then return end
@@ -1182,6 +1280,7 @@ local function submit(task, recipe, live, batch, sourceCounter, accept, queuedJo
         token.evidence.beforeOutput = beforeOutput
         token.evidence.outputVariantSource = variantStatus and variantStatus.source or nil
         token.evidence.inventoryRevision = token.handoff and preparedInventory or inventoryRevision
+        if not token.handoff then token.costStock = Execution.PrepareCraftCostStock(acceptedTask) end
         if token.directDispatch then
             local receipt = carriedCraftBaseline(acceptedTask, live, beforeOutput)
             if receipt and receipt.source and receipt.sourceGeneration then token.directReceipt = receipt end
@@ -1239,6 +1338,7 @@ local function submit(task, recipe, live, batch, sourceCounter, accept, queuedJo
         if fresh then
             entry.live = fresh
             entry.stock = nativeStockBaseline(task, fresh, availableOutput, variantKey)
+            entry.costStock = Execution.PrepareCraftCostStock(task)
             if queuedJob and checkStep and not deliveryBatch and FC.Clients.CaptureCraftStackOrder then
                 entry.craftStackOrder = FC.Clients.CaptureCraftStackOrder(task, fresh, token.recipeSelection.batch)
             end
@@ -1283,7 +1383,7 @@ local function submit(task, recipe, live, batch, sourceCounter, accept, queuedJo
                 token.begins = entry.begins
                 token.castGUID = entry.castGUID
                 if token.castGUID then captureCastTiming(token, token.castGUID) end
-                token.nativeReceipt = entry.stock
+                token.nativeReceipt, token.costStock = entry.stock, entry.costStock
                 token.craftStackOrder = entry.craftStackOrder
                 if entry.stock and not token.outputVariantKey then
                     FC.Queue.SaveCraftStock(token.job, token.task, entry.stock.source, entry.stock.inputs)
@@ -2846,11 +2946,40 @@ function Execution.InventoryChanged(status, context)
     scheduleRecovery()
 end
 
-local function recordExecution(request, key, count, quantity, exact)
+local function recordExecution(request, key, count, quantity, exact, costResult)
     local total = (request.resultMatches or 0) + count
     if request.seen[key] or total > request.batch then return end
     request.seen[key] = true
     request.resultMatches = total
+    if exact and costResult and request.costStock then
+        local ledger = Flux.AcquisitionCosts
+        local cost = request.costResult or {returns = {}, casts = 0, quantity = 0}
+        local identity = safe(costResult.hyperlink) and ledger.GetIdentity(costResult.hyperlink)
+        if not identity or tonumber(identity:match("^item:(%d+)")) ~= request.task.outputItemID
+            or cost.identity and cost.identity ~= identity then cost.mixed = true end
+        cost.identity = identity
+        cost.casts, cost.quantity = cost.casts + count, cost.quantity + quantity
+        local resources = costResult.resourcesReturned
+        if not safe(resources) or resources ~= nil and type(resources) ~= "table" then
+            cost.invalidReturns = true
+        elseif resources then
+            local returned = {}
+            for _, row in pairs(resources) do
+                local reagent = safe(row) and type(row) == "table" and row.reagent
+                local itemID = safe(reagent) and type(reagent) == "table" and reagent.itemID
+                local saved = safe(itemID) and type(itemID) == "number" and row.quantity
+                local planned = safe(itemID) and type(itemID) == "number" and request.costStock.perCraft[itemID]
+                if not planned or not safe(saved) or type(saved) ~= "number" or saved < 0 or saved % 1 ~= 0 then
+                    cost.invalidReturns = true
+                    break
+                end
+                returned[itemID] = (returned[itemID] or 0) + saved
+                if returned[itemID] > planned * count then cost.invalidReturns = true; break end
+            end
+            for itemID, saved in pairs(returned) do cost.returns[itemID] = (cost.returns[itemID] or 0) + saved end
+        end
+        request.costResult = cost
+    end
     if quantity then
         request.resultQuantity = (request.resultQuantity or 0) + quantity
         if not exact then request.resultUnproved = true end
@@ -2989,7 +3118,7 @@ function modernResult(result, earlyBegins)
     if not safe(operation) then return end
     local exact = type(operation) == "number" and operation > 0 and operation < math.huge and operation % 1 == 0
     local key = exact and operation or ("begin" .. (earlyBegins or request.begins))
-    recordExecution(request, key, count, total, exact)
+    recordExecution(request, key, count, total, exact, result)
 end
 
 local creationPatterns

@@ -12,14 +12,7 @@ FluxCraft\Locale.lua
 FluxCraft\AuctionSales.lua
 FluxCraft\Essences.lua
 FluxCraft\Init.lua
-FluxCraft\MailStorageTransfer.lua
-FluxCraft\MailStorageRecipients.lua
-FluxCraft\MailStoragePacking.lua
-FluxCraft\MailStorageRelayChoice.lua
-FluxCraft\MailStorageEnvelope.lua
-FluxCraft\MailStorageWire.lua
-FluxCraft\MailStorage.lua
-FluxCraft\MailStorageInbox.lua
+FluxCraft\MailStorageBridge.lua
 FluxCraft\AdaptersInventory.lua
 FluxCraft\AdaptersAuctionator.lua
 FluxCraft\CraftOutput.lua
@@ -50,11 +43,9 @@ FluxCraft\NetworkCrafting.lua
 FluxCraft\NetworkCooldownView.lua
 FluxCraft\NetworkCraftTooltip.lua
 FluxCraft\NetworkGrid.lua
-FluxCraft\MailStorageUI.lua
 FluxCraft\NetworkQuantity.lua
 FluxCraft\NetworkBaganator.lua
 FluxCraft\NetworkUI.lua
-FluxCraft\MailStorageBrowse.lua
 FluxCraft\Planner.lua
 FluxCraft\Pricing.lua
 FluxCraft\Comparison.lua
@@ -78,6 +69,7 @@ FluxCraft\Execution.lua
 FluxCraft\CraftOutputReceipts.lua
 FluxCraft\Procurement.lua
 FluxCraft\Logistics.lua
+FluxCraft\Stockpile.lua
 FluxCraft\ProcurementVendor.lua
 FluxCraft\Diagnostics.lua
 FluxCraft\RecipeList.lua

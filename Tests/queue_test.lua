@@ -1619,4 +1619,25 @@ do
     queue.GetOpenJobs = oldJobs
 end
 
+do
+    local queue = FC.Queue
+    local original = queue.GetOpenJobs
+    queue.GetOpenJobs = function()
+        local task = {status = "pending", executions = 4, completedExecutions = 2,
+            inputs = {{itemID = 100, quantity = 16}, {itemID = 200, quantity = 8}, {itemID = 300, quantity = 4}}}
+        return {
+            {characterKey = FC.state.characterKey, build = tostring(FC.state.build), status = "queued",
+                rootRecipeId = "recipe", tasks = {task}, reservations = {["100"] = 11, ["900"] = 6},
+                producedReservations = {["200"] = 3}},
+            {characterKey = FC.state.characterKey, build = tostring(FC.state.build), status = "queued",
+                tasks = {task}, reservations = {["100"] = 20}},
+        }
+    end
+    local holds = queue.GetCraftReservations()
+    assert(holds["100"] == 8 and holds["200"] == 3 and not holds["300"] and not holds["900"],
+        "Craft commitments use remaining inputs, held intermediates and verified stock only")
+    assert(queue.Reserved()["100"] == 31, "total reservations retain noncrafting holds")
+    queue.GetOpenJobs = original
+end
+
 print("queue tests passed")

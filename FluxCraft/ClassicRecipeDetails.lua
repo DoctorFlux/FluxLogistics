@@ -230,7 +230,7 @@ end
 local function duration(seconds)
     seconds = math.ceil(seconds)
     if seconds >= 86400 then return L.planCooldownDays:format(math.floor(seconds / 86400), math.floor(seconds / 3600) % 24) end
-    if seconds >= 3600 then return L.planCooldownHours:format(math.floor(seconds / 3600), math.floor(seconds / 60) % 60) end
+    if seconds >= 3600 then return L.planCooldownHours:format(math.floor(seconds / 3600)) end
     return ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60)
 end
 

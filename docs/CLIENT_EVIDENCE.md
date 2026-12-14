@@ -1,6 +1,281 @@
 # Profession client evidence
 
+## 12 December 2026 Inline Stockpile editing and full-card drag
+
+Forever displayed the full Mageweave Cloth card while dragging. Dropping over empty grid space removed the preview without reordering. The Linen Cloth target opened in place and Escape restored the count. With a one-copper test edit still focused, both Flux Shopping List budget displays updated immediately. The original limit was restored, and no purchase was submitted. All 97 companion suites passed on Lua 5.1 and Lua 5.4. The five packages passed their client loader fixtures. [Stockpile fixture](../Tests/stockpile_cost_basis_test.lua)
+
+## 12 December 2026 Stockpile cards and bulk fills
+
+Forever 1.60.1.71346 displayed the redesigned Stockpile cards beside the Auction House. Both All categories and Uncategorized confirmations opened in the background game and were canceled. A separate player-driven purchase through Flux Shopping List had already confirmed one Mageweave Cloth for 4 silver 89 copper and Flux Mail collected it. All 97 companion suites passed on Lua 5.1 and Lua 5.4. The bulk fill fixture covers category boundaries, stale policies and sequential native scans. Live bulk queue acceptance remains pending. [Stockpile fixture](../Tests/stockpile_cost_basis_test.lua)
+
+## 12 December 2026 Auction side window and active Stockpile quote refresh
+
+Forever confirmed that **Stockpile** opens in Flux Account Inventory beside the Auction House and that the card's coin inputs save during an active fill. A later screenshot showed a queued Mageweave Cloth offer still using the old terms after the cap changed from 6 to 10 silver. **Find offer** in Stockpile List and **Order fill** on an untouched card now run a live scan under the current cap. The resulting quote requires a separate **Buy** click. [Auction workflow fixture](../Tests/auction_shopping_test.lua)
+
+The shared auction owner can release only the matching unsubmitted Stockpile quote. Review replaces the untouched queue plan atomically when an eligible offer is found. If none qualifies, the existing fill stays queued. The legacy auction replay rejects the stale review, prepares a replacement at a higher price and records the exact 23-copper payment through banker delivery after one separate Buy. [Banker workflow fixture](../Tests/stockpile_banker_workflow_test.lua)
+
+For crafting fills, each ingredient uses its original approval ceiling. The current Stockpile cap also limits combined issued and confirmed payments for the fill. Failed payments release their share. Grouped merchant purchases share the remaining cap. If an older fill has recorded ingredient collection with missing payment evidence, a finite cap blocks further payment until the spending can be established. [Procurement fixture](../Tests/procurement_test.lua) · [Remote craft workflow](../Tests/network_remote_procurement_test.lua)
+
+The next Forever check still reported no updated Buy offer. The saved two-unit Mageweave plan retained its original 449-copper unit ceiling despite the new 1,000-copper policy. The commodity checkout now uses the current cap, remaining budget and wallet for its search. The live Buy total must match confirmation even if a newer price is still within the cap. The exact legacy listing path keeps the seller, variant, quantity and price. [Auction workflow fixture](../Tests/auction_shopping_test.lua)
+
+The next saved snapshot records one confirmed 487-copper unit and a second 401-copper Stockpile attempt with an uncertain result. The Shopping List shows **Check result** before offering any retry. The player can clear that specific attempt after verifying that it did not go through. A fixed-price commodity then searches only for the unpaid quantity using one native request. Paid copper stays recorded and the remaining unit requires its own live Buy click. Native failures tied to the exact active transaction are recognized even with Syndicator.
+
+Native verification for the updated Check result and remaining-unit checkout, full banker delivery and craft settlement remains open.
+
+## 12 December 2026 Stockpile card prices and return navigation
+
+Each card has gold, silver and copper inputs for its maximum unit price. The fixture verifies saved copper conversion, clearing, Escape, focus changes, stale recycled cards, pending purchase protection and round-trip access to Account Inventory from the standalone view. An approved purchase uses the existing caps and native receipt validation. FluxUI owns the embedded Back to inventory button. Lua 5.1 and 5.4 fixtures pass. After reloading on Forever, the user confirmed that the price saved and Back returned to the item list. [Stockpile fixture](../Tests/stockpile_cost_basis_test.lua)
+
+Runtime SHA-256 `757F8E3E3C6072B1DC8124B8E5CA1036C55ECDE70E0C8D1C2FD2292325CCA53E`. Test SHA-256 `6DC35FA3DCFFA83DD5714E3E9B162006DC15A2FF2CBCE1D969B51618111F3EF2`. Exact preimages are retained in the dated `Flux-stockpile-copper-input-2026-12-12` local checkpoint.
+
+## 12 December 2026 Account Stockpile targets and checkout
+
+The compact Stockpile editor shows each target in its own card. The card displays its account quantity and target, and its Actions menu keeps price, purchase, transfer and history scoped to the same item. A bag drop or a click opens the target editor. Removing a target retains its history and saved conditions. A pending purchase approval keeps its original target until the player finishes or cancels that work.
+
+Stockpile checkout prepares the same native auction requirement from the item menu. Its Buy action verifies the visible quantity and total against the current job, requirement and plan revision. The desktop replay rejects a stale price and a different job, commits one purchase, and preserves 23 copper through the assigned Stockpile character’s two mailbox pickups. [Banker replay](../Tests/stockpile_banker_workflow_test.lua)
+
+Crafting orders prioritize the assigned Stockpile owner after the crafter's own usable stock. Exact dependencies retain identity through shared reservations, bank and inbox pickup, and tracked sending. A completed shipment never creates a carried receipt on its own. A verified exact pickup can fund a craft while the Stockpile reserve remains on the sender. [Crafting workflow](../Tests/network_remote_procurement_test.lua) · [Craft preparation fixture](../Tests/logistics_test.lua)
+
+The user verified the toolbar, bag drop, target display, removal, item menu and displayed Buy price in Forever before the card layout. After the card layout they confirmed that the cards and Actions button worked. A completed live purchase, banker pickup, and confirmed craft remain unverified.
+
+## 12 December 2026 Stockpile launcher and item drops
+
+The Stockpile fixture verifies direct registration with Flux Account Inventory at `READY`, alongside the existing slash command. It covers drag release and the left-mouse fallback, validates the cursor link against the item ID and existing variant, and checks that saving preserves the full hyperlink. It verifies the native cursor-location fallback and that rejected drops preserve the cursor and draft. The updated fixture reproduces the missing registration on the prior source. The Stockpile, banker, Account Inventory bridge, auction shopping and runtime TOC fixtures passed on Lua 5.1.5 and 5.4.6. The user verified the launcher and dropped Leaded Vial in Forever. [Stockpile fixture](../Tests/stockpile_cost_basis_test.lua)
+
+The exact companion preimages are retained in `%TEMP%/Flux-stockpile-drag-2026-12-12/before`. The verified companion history bundle is `%TEMP%/Flux-mail-batch-2026-12-11-58b0f7e1/FluxLogistics.bundle` at `9d5ca290c40f78f9847383074d898445998ded70`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/Stockpile.lua` | `D0D21EF64FAA768FFE875C51DDE1976CE03914259E7C903CBDF1B4FB9FA443CE` |
+| `Tests/stockpile_cost_basis_test.lua` | `1B1630A6E4478838A5672679736BA0FE13915C845AF9DC1FB31879C300AF74B6` |
+
+## 12 December 2026 Logistics actions in the expanded mailbox
+
+The follow-up fixture verifies current-character outbound work, an inbound receipt, an expired Pending reminder, and the eight-row qualification bound. It checks stale stack and order tokens, combat, a busy storage worker, a competing tracked draft, and the native owner's refusal of an occupied draft. The Account Inventory bridge fixture checks optional registration, the shared selection token, and localized feedback with the transport reason. Both focused fixtures and the runtime TOC passed on Lua 5.1.5 and 5.4.6. Native sidebar input, Send Mail tab switching, and pickup timing remain pending. [Follow-up fixture](../Tests/network_followup_test.lua) · [Bridge fixture](../Tests/network_inventory_ui_test.lua)
+
+The companion preimages are retained in `%TEMP%/Flux-mailbox-logistics-actions-2026-12-12/companion/before`. The verified companion history bundle is `%TEMP%/Flux-mail-batch-2026-12-11-58b0f7e1/FluxLogistics.bundle` at `9d5ca290c40f78f9847383074d898445998ded70`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/NetworkFollowup.lua` | `414ED8CE04FF46DFBE094D1020C9E8ACEDB15AC4167CEC5DA808A4EE1B90E491` |
+| `FluxCraft/NetworkUI.lua` | `B42730AA93216465C9091A5004E5E72D7A766AE0F5655285BBC6C9F7E0BBD2AA` |
+| `Tests/network_followup_test.lua` | `86A9D285B2B3D0717887A1CD61A2F6948B35767941CF1E9F84C54F96B45C389A` |
+| `Tests/network_inventory_ui_test.lua` | `C785B75EEBAFB89952D29E4DBFCE9B597CD0548BA51EE9065D09EFD7D57CCCE1` |
+
+## 12 December 2026 Tracked supply costs and Flowcraft settlement
+
+The tracked order fixture tests confirmed send and recipient collection, recovery after reload from a verified envelope and unchanged sender lots, exact return to sender, and rejection of a sibling-variant bag gain. The Mail Storage case continues through its own cost path. A separate craft fixture transfers six exact reagents worth 560 copper to the crafter. Flowcraft displays a weighted historical estimate of 373 copper for four reagents and holds their stock at approval. A confirmed craft assigns the 320-copper FIFO debit to two output items and leaves two reagents worth 240 copper. Repeated events preserve the original receipt and craft settlement. Both fixtures passed on Lua 5.1.5 and 5.4.6 with modeled client events. Live tracked mail recovery, return and craft settlement remain pending. [Tracked order fixture](../Tests/network_orders_test.lua) · [Craft cost fixture](../Tests/craft_cost_receipts_test.lua)
+
+The runtime and fixture preimages are retained in `%TEMP%/Flux-tracked-supply-cost-2026-12-12/before`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/NetworkOrders.lua` | `FD7713A583EF1389E87F49EC8E4AC08F7C073C3A86B460E11E3F616F78D6B7FE` |
+| `FluxCraft/Planner.lua` | `2476092379097B4DD32849FDDE707F8500C3FDABAE6725FFBB7504A6DBF4745E` |
+| `Tests/network_orders_test.lua` | `6FFBAFC91B2CBFCA9F311A36D20F3A9BED85C20B53FBF36E41C0900B6955E044` |
+| `Tests/craft_cost_receipts_test.lua` | `4F98736CD7FF0E5F8C0B836886F82B740FFF06C14253B2E33F1F36907F832951` |
+
+## 12 December 2026 Stockpile auction purchase and banker receipt
+
+The connected desktop fixture loads the production Stockpile, auction owner, queue, transfer planner, acquisition ledger and mailbox receipt services. Modeled client events drive a five-item exact listing for 23 copper, the buyer's auction delivery and two tracked pickups on the assigned banker. Both receipts advance only for the selected variant. Repeated acknowledgments preserve the original history and cost. The banker finishes with all five units, 23 copper of attributed cost and one Stockpile purchase in history. A second ordinary transfer for a different bag slot and exact variant receives a separate batch ID while the Stockpile send awaits confirmation. When the first send is confirmed, the waiting plan becomes current with an empty draft, no send and no scheduled continuation. Explicit preparation attaches only the second plan's stack. This desktop fixture passed on Lua 5.1.5 and 5.4.6. Live checkout, mailbox pickup and banker routing require native verification. [Companion fixture](../Tests/stockpile_banker_workflow_test.lua)
+
+The updated fixture's SHA-256 is `4D0EA6274E1E5CCF743BAE75245C0AA60D49493D2ACA799374B2E5942B3BBD9B`. The unextended fixture and the FluxUI transfer owner used in the replay are retained in `%TEMP%/Flux-stockpile-waiting-banker-replay-2026-12-12`. The verified companion history bundle is `%TEMP%/Flux-mail-batch-2026-12-11-58b0f7e1/FluxLogistics.bundle` at `9d5ca290c40f78f9847383074d898445998ded70`.
+
+## 12 December 2026 Exact Account Inventory stock requests
+
+The Account Inventory fixture covers pooled and single-character requests for two variants of one item ID. It checks click increments, Shift-click limits, the quantity picker, aggregate and source-filtered badges, transit, and independent item-load retries. Companion fixtures check provider-backed variant counts, a changed live stack during shipment authorization, and a bank withdrawal fulfilling the exact request once while a generic request remains open. The inventory, orders, follow-up, Account Inventory UI and runtime TOC fixtures passed on Lua 5.1.5 and 5.4.6. Native modifier clicks, bank movement and mailbox delivery timing remain pending.
+
+The companion preimages are retained in `%TEMP%/Flux-stock-request-variants-2026-12-12/orders-before`, `%TEMP%/Flux-exact-stock-requests-2026-12-12/ui/before` and `%TEMP%/Flux-exact-stock-request-followup-2026-12-12`. The verified history bundle is `%TEMP%/Flux-mail-batch-2026-12-11-58b0f7e1/FluxLogistics.bundle` at `9d5ca290c40f78f9847383074d898445998ded70`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/NetworkOrders.lua` | `D06E3DA3E40F57A6EED955DC2B0C53B7F2CE82CA66A45E18775324F21ACE16F8` |
+| `FluxCraft/NetworkInventory.lua` | `DD36CD407CC10E72BF9EA9881A2BB101D1285386EFE805AE3296BF4EF8DC0B06` |
+| `FluxCraft/Network.lua` | `C063BCA7D1824D50859DB8318B1D34F68586937946C9B907520F98690B7CAE94` |
+| `FluxCraft/NetworkFollowup.lua` | `0F34773F38E0BBAEE11FB6C184A44C22E19A16E3221242C08952A16662F9A192` |
+| `FluxCraft/NetworkUI.lua` | `1C19867BB356453B11E1466A1E246103EB37A053CE96AD07722F61CB4B9777EF` |
+| `Tests/network_orders_test.lua` | `7FDAC5792A55FFD2ED6B06A61BE7E77ABFAEACD769DF875E7C9F444CF1A304B1` |
+| `Tests/network_inventory_test.lua` | `BD7601883DF0460D12912516B9A03AA220E685435304EBD30C9FCFBDDE64DD13` |
+| `Tests/network_followup_test.lua` | `324B014C3DE760FA54476C7E7123411DF2BE4371C651B55EEA1A1DC7E5B4943A` |
+| `Tests/network_inventory_ui_test.lua` | `8EF2E1CDBA6D2CCAA47253527752BAF0BB1B5627C8609081D0B25DA6A04EAF1C` |
+
+## 12 December 2026 Stockpile assigned destination
+
+The composed desktop replay loads the actual FluxUI account service and FluxLogistics Stockpile service. The checkpoint source reports no assigned stock when the first observation is on HerbBank. The updated source shows 58 assigned units in both observation orders, excludes a sibling variant, and keeps the configured owner even when its bags are full. It shows the destination with zero observed stock and counts 22 units on the exact-item override over an explicit policy assignment. The new source and companion Stockpile and Flowcraft fixtures passed under Lua 5.1.5 and 5.4.6. Native editor and transfer checks remain pending.
+
+Source preimages and the composed replay are in `%TEMP%/Flux-stockpile-assigned-destination-2026-12-12`. The FluxLogistics history revision is `9d5ca290c40f78f9847383074d898445998ded70`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/Stockpile.lua` | `72F61CE762B25B4A55444E1A33334E2F569B54F266A0874D5B3BBA668AC0B9B9` |
+| `Tests/stockpile_cost_basis_test.lua` | `BBE8431D73A743C21A665AE64D472E1EE39F789281BABC08F96EBB36424A2A83` |
+
+## 12 December 2026 Stockpile merchant purchases
+
+The Stockpile fixture covers item and category source settings, a cold merchant index, inherited Auction House defaults, live quote limits, the market reference message, and pending or uncertain copper. The shared acquisition fixture checks the 14-copper approval, explicit merchant execution, changed prices or stock, and delayed or wrong-variant carried receipts. The composed replay runs the real Stockpile editor services, queue and merchant executor together. It confirms the 14-copper receipt only after an exact carried gain and declines safely without the cost owner. Focused fixtures, the composed replay and the runtime TOC passed on Lua 5.1.5 and 5.4.6. Native merchant interaction, rendering and receipt timing remain pending.
+
+The companion preimages are retained in `%TEMP%/Flux-stockpile-vendor-sourcing-2026-12-12/companion/before` and `%TEMP%/Flux-stockpile-vendor-sourcing-2026-12-12/runtime-before`. The verified history bundle is `%TEMP%/Flux-mail-batch-2026-12-11-58b0f7e1/FluxLogistics.bundle` at `9d5ca290c40f78f9847383074d898445998ded70`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/Stockpile.lua` | `F6E47E24668B270CDDB96D9E7C0389D4F4E68ED7F665BE6BD3C00688D00233EF` |
+| `FluxCraft/Logistics.lua` | `C14362694986CAD8719AEF4ADAE24C8AD096BB1831B091EF5BF42BCEFCDE6216` |
+| `FluxCraft/AdaptersInventory.lua` | `E5F066638024C895D181DFB8168D933FCDC82BC2A9A94B838FCB289CEB9E531D` |
+| `Tests/stockpile_cost_basis_test.lua` | `772411C16F77EEB1C351CE0CF92AE4792ADF40DCC06717FB7C91D3A581C0BD12` |
+| `Tests/logistics_test.lua` | `487B396E286F334D7ED1159F45F62D25E60024D3C19D3AFC6CB9D3F7A087643A` |
+
+## 12 December 2026 Stockpile in Account Inventory
+
+The Stockpile fixture opens the editor inside its host before the standalone frame exists, hides the host, then moves the same controls to the standalone frame and back. It checks release callback order and a single Escape registration. The Stockpile and runtime TOC fixtures passed on Lua 5.1.5 and 5.4.6. Native layout, keyboard focus and the move between hosts remain pending.
+
+The exact pre-change companion files are retained in `%TEMP%/Flux-embedded-stockpile-2026-12-12/companion/before`. The verified history bundle is `%TEMP%/Flux-mail-batch-2026-12-11-58b0f7e1/FluxLogistics.bundle` at `9d5ca290c40f78f9847383074d898445998ded70`.
+
+| Companion file | SHA-256 |
+| --- | --- |
+| `FluxCraft/Stockpile.lua` | `23A56EA3FFDBF0734315580A8037C81E46189AC67E152EE574525FEF070CE870` |
+| `FluxCraft/NetworkUI.lua` | `7B3810ED9B844F137674FDA69458C0E576C699E726B4984F292FEF07FB06472A` |
+| `Tests/stockpile_cost_basis_test.lua` | `388F1D127B5EF469DAE6F8A68764F015CE407A38995763B3A577DFF7D7F6711C` |
+
+## 12 December 2026 Local vendor acquisition costs
+
+Desktop fixtures covered priced local merchant confirmation, the exact carried variant, and a shared order that credits a single aggregate vendor cost after its full quantity arrives. The first full run exposed Lua’s top-level local limit. The final adapter-based implementation passed all 96 suites on Lua 5.1 and 5.4. The five installed sources match their packages. Native merchant and inventory timing remain pending.
+
+## 12 December 2026 Stockpile category defaults editor
+
+Desktop fixtures covered defaults on an empty category, buyer and destination assignment, invalid quantity rejection, cap and reserve overrides, and clearing a category cap. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native menu layout and interaction remain pending.
+
+## 12 December 2026 Stockpile transfer preparation
+
+Desktop fixtures covered the new Stockpile action, exact item scope, reservation-limited quantities, shared parcel preview, Pending publication and confirmed progression. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native approval and send timing are pending.
+
+## 12 December 2026 Stockpile purchase receipt provenance
+
+Desktop fixtures covered the exact legacy listing and a commodity purchase, wrong item and policy-revision changes, partial receipt reconciliation and an unknown manual auction cost. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native checkout and receipt timing remain pending.
+
+## 12 December 2026 Stockpile categories and purchasing character
+
+Desktop fixtures covered category filtering, assigning a policy to another category, scrolling through later policies and blocking checkout on the wrong character. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native layout and checkout remain pending.
+
+## 12 December 2026 Stockpile purchase and transfer history
+
+Desktop fixtures covered variant-specific purchases, true zero cost, an ineligible owner, a Warband deposit and confirmed mail. History stays inside the Stockpile panel and reuses the filtered rows on paging. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native presentation and receipt timing are pending.
+
+## 12 December 2026 Stockpile crafting commitments
+
+Desktop fixtures covered partial craft completion, held intermediates, cross-character ingredient holds and ambiguous variants. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native Stockpile rendering and queue-update timing are pending.
+
+## 12 December 2026 Stockpile transferable carried quantity
+
+Desktop fixtures tested reserve coverage, excluded queued and protected bags, and left changed observations unknown. The Stockpile panel uses the read only when rendering its selected policy. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native bag timing and display are pending.
+
+## 12 December 2026 Stockpile incoming and paid receipt counts
+
+Desktop fixtures preserved the same Stockpile shortage across confirmed purchase, provider prediction, observed mail and collection. An exact predicted listing could not duplicate the paid receipt. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native mail and checkout timing remain pending.
+
+## 12 December 2026 Stockpile market reference and current offers
+
+Desktop fixtures exercised policy menu selection, inherited provider settings, source and age rejection, and current auction depth after the planning cache was retained. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native purchase confirmation remains pending.
+
+## 12 December 2026 Stockpile historical price and budget scope
+
+The desktop fixtures kept observed historical price and the total remaining budget separate. A paid shipment counted against the budget before inbox observation. Both addons matched their five installed and packaged builds. All 96 companion suites passed on Lua 5.1 and 5.4. Native purchase timing remains pending.
+
+## 12 December 2026 Flowcraft material stockpile tooltip
+
+The desktop fixtures verified exact variant matching, observed stock and reservations, qualified market and historical prices, recorded location and the policy shortcut. Hover refresh kept one native tooltip and custom graph callbacks still fired. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native rendering remains pending.
+
+## 12 December 2026 Flowcraft remaining cash estimate
+
+Desktop fixtures reduced the same queued workbench and tooltip estimate after purchase credit and paid auction mail. The pricing replay covered linked supply, full vendor bundles, unresolved quotes and finished crafts. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native purchase timing remains pending.
+
+## 12 December 2026 Flowcraft queue tooltip cost basis
+
+The desktop fixtures verified a shared historical allowance for grouped local jobs, the cash tooltip matching the workbench and the combined recorded cost of a local and remote row. All 96 regression suites passed on Lua 5.1 and 5.4. The five installed sources match their packages. Native tooltip rendering remains pending.
+
+## 12 December 2026 Flowcraft displayed cost basis
+
+The desktop tests switched a queued craft into Additional Gold Required and back. The tooltip retained its expected yield, suppressed cost and profit in cash mode, then restored the accepted market forecast. A pricing fixture verified historical and mixed profit, including a saved legacy projection. Each of the 96 companion suites passed on Lua 5.1 and 5.4. Native tooltip verification is pending.
+
+## 12 December 2026 Legacy Mail Storage saved roots
+
+The bridge fixture checks both saved roots, layout precedence, an explicitly empty newer journal and future schemas. The paired desktop replay recovered the same portable parcel with FluxUI alone after import. Both Lua runtimes and all five simulated companion packages passed. Native upgrade is pending.
+
+
+## 12 December 2026 Aggregate character request badges
+
+The shared Account Inventory fixture now checks two ordinary requests from the same alt across bags and Mail Storage. The aggregate badge is independent of the tile's representative stack and the decrement reduces the newest editable request. Five companion suites passed on Lua 5.1 and 5.4. Native view switching remains pending.
+
+
+## 12 December 2026 Account Inventory request badges
+
+The shared Account Inventory fixture reproduces an ordinary character-specific Mail Storage request losing its badge after switching to All characters. The pooled badge now reads the saved request and a decrement releases its reservation. All 96 desktop fixtures passed in Lua 5.1 and with the compatibility functions needed by legacy fixtures in Lua 5.4. Native view switching remains pending.
+
+## 11 December 2026 managed storage pickup cost
+
+The companion fixture delegates the managed pickup exactly once. The shared owner fixture transfers 16 copper of historical cost with five items after a delayed bag update and rejects a stale selection. Native Mail Storage and relay verification are pending.
+
+## 11 December 2026 Stock request reminder
+
+The account request and UI fixtures cover two simultaneous Pending reminders, stale timer invalidation, new activity after expiry, unchanged timers on reduction, and the pooled request badge for stock in transit. Both Lua runtimes passed. Native Forever Pending and inventory verification is pending.
+
+## 11 December 2026 Stockpile purchase budgets
+
+The Shopping List fixture issues and replays a 21-copper purchase against a 30-copper limit. The budget reports nine copper before and after confirmation. The Stockpile fixture covers a cheaper partial receipt, cancellation with a submitted remainder, release after a failure, and consumption of attributed lots. Native purchase and mailbox receipt verification is pending.
+
+## 11 December 2026 stale character removal
+
+The fixtures cover order source and recipient dependencies, separate worlds, cancelled orders, and not-yet-received managed storage parcels. FluxUI tests the native deletion owner and delegated provider callback behavior. Native provider deletion and restore after a later login remain pending.
+
+## 11 December 2026 Account Inventory character details
+
+The fixture checks the current character's observed rank, an alternate character's separate profession list, a cross-interface exclusion, and rejection of an unverified scope. FluxUI checks the detail text and preserves unknown data and observed zero values. Native dialog and character-switch checks remain pending.
+
+## 11 December 2026 legacy auction sale cost review
+
+The existing legacy invoice fixture covers stale mail selections, pending invoices, inconsistent payments, missing quantities, and indistinguishable receipts. FluxUI fixtures cover exact identity confirmation, pre-sale lot ownership, partial coverage, and replays. Native mailbox review remains pending.
+
+## 11 December 2026 profession and reagent storage rules
+
+Desktop tests cover modern alternative inputs, legacy observations, a shared reagent, and exclusion of foreign, partial and cross-build entries. Fixtures also cover alternate-character outputs and reagents, stale interfaces, mismatched owners, retired recipes, unobserved buckets, duplicate aliases, and the unchanged local crafting snapshot. FluxUI applied a new catalog revision to a previously projected shared bank row. Native saved-catalog reload, route labeling, and controller navigation remain pending.
+
+
+## 11 December 2026 accepted bank offer protection
+
+Desktop cases cover the personal-bank reserve, grouping fixed supply with a crafting requirement, ordinary restock rerouting to the auction house, and permission changes before the first move. An attempted move keeps its receipt journal. Native bank confirmation remains pending.
+
+
+## 11 December 2026 Stockpile bank restock limits
+
+Desktop tests cover the bank reserve floor, stacked and charge units, tier fallback, delayed acknowledgement, a changed reserve at command time, and unchanged cadence for unmanaged bursts. Native personal and account bank movement remain pending.
+
+
+## 11 December 2026 Stockpile disenchant protection
+
+Stockpile fixture cases cover existing policies with no new field, inherited settings, a live count above and at the reserve, unavailable inventory, independent selling permission and disabled policies. FluxUI checks both addon-owned disenchant entry points. Native input, reserve timing and controller navigation remain pending.
+
+
+## 11 December 2026 personal salvage cost debits
+
+The desktop salvage receipt cases cover a partial stack, an exhausted stack, duplicate operation, stale bag publication, an inconsistent delta, a changed inventory source, and a non-carried target. No native session was used for this check.
+
+
+## 11 December 2026 confirmed crafting and sale costs
+
+The paired Lua 5.1 and Lua 5.4 craft fixture reconciled one native reagent return against the carried counts. Three reagents at 17 copper produced two items. A fixed-input Classic spell and carried product also reconciled. An inconsistent stock change left the next product cost unknown. The auction fixture debited a matching owned sold row once and ignored active rows and missing links. Native acceptance remains pending.
+
+## 11 December 2026 manual cost basis in Stockpile and Flowcraft
+
+Paired desktop fixtures on Lua 5.1 and Lua 5.4 read the actual FluxUI manual ledger into two ordinary aliases in the Flowcraft graph. Eight attributed units totalled 27 copper, including the corrected amount. Coverage of the separate variant stayed independent. Stockpile rejected a replacement estimate when cached native depth covered only part of the stock. In-client presentation and controller focus remain pending.
+
+## 11 December 2026 ordinary storage mail and historical Flowcraft
+
+A paired Lua 5.1 and Lua 5.4 replay moved five units with 17 copper attributed through the FluxUI ordinary mail ledger. Flowcraft valued two banker graph allocations at 10 and 7 copper and retained the accepted plan amounts. A confirmed consumption replay removed the first three units at 10 copper, leaving 7 copper. Native mail pickup and subsequent crafting remain pending.
+
 For the current source, desktop checks and remaining client acceptance, see the [2 December 2026 audit](IMPLEMENTATION_MATRIX.md#current-status). The observations here retain the client and addon revisions used for each historical check.
+
+## 11 December 2026 exact Stockpile listing approval
+
+The existing Shopping List fixture approved a five-unit listing at 21 copper after an explicit scan. The purchase callback rejected changed seller, total or missing identity. Stockpile checked target, budget and available bag capacity. The maintained Lua 5.1 runner passed all 95 suites and all five simulated client package loads. An in-game purchase and mailbox receipt remain pending.
 
 ## 5 December 2026 Baganator mail button during backpack resize
 
@@ -603,3 +878,7 @@ The installed Auctionator 349 callback registers for incremental price processin
 - FluxUI owner desktop tests cover the exact auction purchase through its Restock tab and a ready craft through its existing follow-up button. A merchant replay for the saved potion plan cut the dispatch after confirmed merchant index publication from three simulated frames to one, with a single issue per receipt. The changed paths still need positive in-game validation.
 - A replay using the installed FluxUI merchant modules verified that stock at zero falls back to Auction House sourcing when the matching merchant is opened or a finite slot sells out. The replay issued no purchases.
 - `lua Tests/target_load_test.lua` loads the source manifests in sequence across the supported client identities. It covers single inventory and owner-side registration, late workbench attachment, Forever input-style handoff and disabled-client behavior. It checks the absence of a separate addon Settings registration. The 2 December audit also passed the five packaged target guards.
+
+## 11 December 2026 account storage and cost basis
+
+The simulated-package gate exercises Retail, Forever, Mists, TBC Anniversary and Classic Era. Source-only runs preserve the historical Wrath capability fixtures. New native qualification is pending for both provider configurations, the standalone storage migration, the approved Stockpile purchase and its mail receipt, and the complete banker to Flowcraft workflow. [Implementation matrix](IMPLEMENTATION_MATRIX.md#11-december-2026-account-inventory-and-storage)

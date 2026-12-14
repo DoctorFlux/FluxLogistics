@@ -1,5 +1,10 @@
 local vendorItem, auctionItem, carriedItem, bankItem, inboxItem, unrelatedItem, outputItem = 3371, 13465, 3356, 3821, 3818, 2450, 13512
 local recipeID = "remote-flask"
+local stockpileIdentities = {
+    [carriedItem] = "item:" .. carriedItem .. ":42",
+    [bankItem] = "item:" .. bankItem .. ":42",
+    [inboxItem] = "item:" .. inboxItem .. ":42",
+}
 local now = 1730000000
 GetServerTime = function() return now end
 Enum = {ItemBind = {None = 0, OnEquip = 2}}
@@ -52,6 +57,9 @@ local function exercise(client, interface)
     end
     fc.NetworkInventory = {GetCurrentActor = function() return active end,
         GetActor = function(key) return directory[key] end,
+        GetItemIdentity = function(itemID, link)
+            if link == stockpileIdentities[itemID] then return link end
+        end,
         GetLocalPickupCount = carried, GetLiveLocationCount = carried,
         GetRequestCarriedCount = function(order)
             return carried(order.sourceKey, "bags", order.itemID)
@@ -59,9 +67,14 @@ local function exercise(client, interface)
         GetRequestSupplyLocation = function(order, remaining)
             return count(order.itemID) >= remaining and "bags" or order.sourceLocation
         end,
-        FindLocalMailAttachment = function(key, itemID, needed)
+        ValidateLocalMailAttachment = function(selected)
+            return open and active == requester and selected.index == 2 and selected.slot == 1
+                and selected.count == inboxStock[inboxItem]
+        end,
+        FindLocalMailAttachment = function(key, itemID, needed, _, _, identity)
             if open and active.key == key and itemID == inboxItem and inboxStock[itemID] == needed then
-                return {index = 2, slot = 1, count = needed}
+                assert(identity == stockpileIdentities[inboxItem], "the existing pickup requests the exact profile variant")
+                return {index = 2, slot = 1, count = needed, link = identity}
             end
         end,
         Snapshot = function()
@@ -72,8 +85,12 @@ local function exercise(client, interface)
                 for itemID, quantity in pairs(items) do
                     if quantity > 0 then
                         byItem[itemID] = byItem[itemID] or {}
+                        local variants
+                        if key == requester.key and stockpileIdentities[itemID] then
+                            variants = {[stockpileIdentities[itemID]] = quantity}
+                        end
                         table.insert(byItem[itemID], {characterKey = key, location = "bags", status = status,
-                            available = true, transferable = true, quantity = quantity})
+                            available = true, transferable = true, quantity = quantity, variants = variants})
                     end
                 end
             end
@@ -84,13 +101,22 @@ local function exercise(client, interface)
                     if quantity > 0 then
                         byItem[itemID] = byItem[itemID] or {}
                         table.insert(byItem[itemID], {characterKey = requester.key, location = location,
-                            status = "cached", available = true, transferable = true, quantity = quantity})
+                            status = "cached", available = true, transferable = true, quantity = quantity,
+                            link = stockpileIdentities[itemID]})
                     end
                 end
             end
             return {characters = {requester, crafter, shopper, foreign}, activeCharacter = active,
                 coverage = coverage, byItem = byItem, ready = true, provider = "fixture", revision = generation}
         end}
+    local stockpilePolicy = {enabled = true, allowCrafting = true, minimumReserve = 0}
+    fc.Stockpile = {
+        GetPolicy = function(itemID) if stockpileIdentities[itemID] then return stockpilePolicy end end,
+        GetPolicyForItem = function(row)
+            if row.identity and row.identity == stockpileIdentities[row.itemID] then return stockpilePolicy end
+        end,
+        AvailableForCraft = function(_, quantity) return quantity end,
+    }
     local auctionQuote = {itemID = auctionItem, source = "auctionator", unit = "item", unitPrice = 30, estimate = true, age = 0}
     fc.MarketAdapter = {GetQuote = function(id) if id == auctionItem then return auctionQuote end end,
         QuoteItems = function() return {[auctionItem] = auctionQuote}, {} end}
@@ -111,9 +137,10 @@ local function exercise(client, interface)
         sourceMailPickups = sourceMailPickups + 1
     end
     local slots = {[vendorItem] = 1, [auctionItem] = 2, [carriedItem] = 3, [unrelatedItem] = 4,
-        [bankItem] = 5, [inboxItem] = 6}
+        [bankItem] = 5, [inboxItem] = 6, [outputItem] = 7}
     local function live(itemID)
-        return {itemID = itemID, variantKey = "item:" .. itemID, guid = active.key .. ":" .. itemID,
+        local identity = stockpileIdentities[itemID] or "item:" .. itemID
+        return {itemID = itemID, variantKey = identity, guid = active.key .. ":" .. itemID,
             bag = 0, slot = slots[itemID], count = count(itemID), locked = false,
             protected = false, transfer = "mailable"}
     end
@@ -133,14 +160,18 @@ local function exercise(client, interface)
         Inventory = {IsBankLive = function() return bankOpen end}, RestockPolicy = {version = 1,
         GetVendorPriceEstimate = function(id) if id == vendorItem then return vendorQuote end end,
         GetActor = function() return active.key end,
-        GetAcquisitions = function(id)
-            if id == bankItem and bankOpen then return {bankOffer} end
+        GetAcquisitions = function(id, _, requestedIdentity)
+            if id == bankItem and bankOpen then
+                bankOffer.requestedIdentity = requestedIdentity
+                return {bankOffer}
+            end
             liveVendor.actorKey = active.key
             return id == vendorItem and {liveVendor} or {}
         end,
         ExecuteAcquisition = function(offer, units, authorize)
             if offer == bankOffer then
-                assert(active == requester and bankOpen and units == 4 and authorize(offer, units))
+                assert(active == requester and bankOpen and units == 4 and authorize(offer, units)
+                    and offer.requestedIdentity == stockpileIdentities[bankItem])
                 set(bankItem, count(bankItem) + units)
                 bankStock[bankItem] = bankStock[bankItem] - units
                 return true
@@ -150,6 +181,7 @@ local function exercise(client, interface)
             purchaseCalls = purchaseCalls + 1
             return true, nil, units
         end},
+        AcquisitionCosts = {GetIdentity = function(link) return link end},
         Mail = {IsDisenchantShipment = function() return true end}, Disenchant = {
         SupportsNetworkMaterialBatches = true,
         Snapshot = function()
@@ -161,8 +193,9 @@ local function exercise(client, interface)
         end,
         PrepareShipment = function(shipment, items, confirm, authorize)
             local manifest = attachments(shipment)
-            assert((active == requester or active == shopper) and shipment.sender == active.key
-                and shipment.recipient == crafter.key and #items == #manifest)
+            local finishedFill = shipment.itemID == outputItem and active == crafter and shipment.recipient == shopper.key
+            assert((finishedFill or (active == requester or active == shopper) and shipment.recipient == crafter.key)
+                and shipment.sender == active.key and #items == #manifest)
             local attached = {}
             for index, item in ipairs(items) do
                 local member = manifest[index]
@@ -183,11 +216,11 @@ local function exercise(client, interface)
             envelopes[shipment.reference] = envelope
             return report(shipment.id, {kind = "sent", confirmed = true, reference = shipment.reference,
                 itemID = shipment.itemID, quantity = shipment.quantity, attachmentCount = #manifest,
-                exactDraft = true, recipient = crafter.key})
+                exactDraft = true, recipient = shipment.recipient})
         end,
         ObserveMaterialShipment = function(shipment)
             local envelope = envelopes[shipment.reference]
-            if active ~= crafter or not envelope then return end
+            if (active ~= crafter and not (active == shopper and shipment.itemID == outputItem)) or not envelope then return end
             assert(envelope.count == #attachments(shipment) and envelope.byID[shipment.id])
             return {kind = "inbox", confirmed = true, reference = shipment.reference, itemID = shipment.itemID,
                 quantity = shipment.quantity, attachmentCount = envelope.count, exactEnvelope = true,
@@ -244,6 +277,24 @@ local function exercise(client, interface)
     fc:Emit("READY")
     local craft = assert(orders.RequestCraft(outputItem, recipeID, crafter.key, 1))
     assert(not craft.sourceQueueID and #queue.GetOpenJobs() == 0)
+    local stockpileSources = {[carriedItem] = "bags", [bankItem] = "bank", [inboxItem] = "mail"}
+    local stockpileOrders = {}
+    for _, id in ipairs(craft.dependencyIDs or {}) do
+        local supply = orders.Get(id)
+        if stockpileIdentities[supply.itemID] then stockpileOrders[supply.itemID] = supply end
+    end
+    for itemID, location in pairs(stockpileSources) do
+        local supply = assert(stockpileOrders[itemID])
+        assert(supply.requestedIdentity == stockpileIdentities[itemID]
+            and supply.sourceKey == requester.key and supply.sourceLocation == location,
+            "an accepted crafting order requests the exact Stockpile variant from its observed location")
+    end
+    local reservations = orders.GetSupplyReservations()
+    local bankKey = fc.Network.SupplyStockKey(requester.key, "bank", bankItem)
+    local mailKey = fc.Network.SupplyStockKey(requester.key, "mail", inboxItem)
+    assert(reservations[bankKey] == 4 and reservations[bankKey .. "/variant/" .. stockpileIdentities[bankItem]] == 4
+        and reservations[mailKey] == 2 and reservations[mailKey .. "/variant/" .. stockpileIdentities[inboxItem]] == 2,
+        "an accepted source reserves both total capacity and the exact observed variants")
     assert(orders.RequestCraft(outputItem, recipeID, crafter.key, 1).id == craft.id)
     local shopping = byItem(fc.Logistics.GetAuctionShoppingEntries())
     assert(shopping[vendorItem] and shopping[vendorItem].kind == "vendor" and shopping[vendorItem].quantity == 2
@@ -344,6 +395,10 @@ local function exercise(client, interface)
             shipments[attachment.itemID], references[attachment.itemID] = attachment, reference
         end
     end
+    for itemID, identity in pairs(stockpileIdentities) do
+        assert(shipments[itemID] and shipments[itemID].variant == identity,
+            "the tracked native shipment retains each accepted Stockpile material identity")
+    end
     assert(shipments[vendorItem] and shipments[vendorItem].quantity == 2 and shipments[auctionItem]
         and shipments[auctionItem].quantity == 3 and shipments[carriedItem] and shipments[carriedItem].quantity == 2
         and shipments[bankItem] and shipments[bankItem].quantity == 4
@@ -354,7 +409,8 @@ local function exercise(client, interface)
         and references[vendorItem] ~= references[unrelatedItem],
         "all five origins use one envelope for the craft")
     login(crafter)
-    assert(not orders.Get(craft.id).sourceQueueID, "shipping does not count as receipt")
+    assert(not orders.Get(craft.id).sourceQueueID and not orders.GetReceivedCraftStock(craft.id),
+        "shipping does not count as a carried Stockpile receipt")
     pending = assert(fc.NetworkFollowup.GetAction())
     assert(pending.workflowStage == "prerequisite" and pending.actorKey == crafter.key
         and (pending.phase == "collect-mail" or pending.phase == "check-mail"),
@@ -365,6 +421,10 @@ local function exercise(client, interface)
     assert(not orders.Get(craft.id).sourceQueueID, "paid receipts cannot unlock a missing carried reagent")
     assert(orders.CollectMail(shipments[carriedItem].id))
     assert(orders.CollectMail(shipments[bankItem].id))
+    local receipts = assert(orders.GetReceivedCraftStock(craft.id))
+    assert(receipts[carriedItem][stockpileIdentities[carriedItem]] == 2
+        and receipts[bankItem][stockpileIdentities[bankItem]] == 4 and not receipts[inboxItem]
+        and not receipts[vendorItem], "only carried exact dependencies can release their original Stockpile holds")
     assert(not orders.Get(craft.id).sourceQueueID, "picking up part of the shared envelope leaves the craft blocked")
     assert(orders.CollectMail(shipments[inboxItem].id))
     assert(orders.CollectMail(unrelated.id))
@@ -437,6 +497,124 @@ local function exercise(client, interface)
     local nextJob = assert(queue.GetJob(assert(orders.Get(localPurchase.id).sourceQueueID)))
     assert(nextJob.goal.networkOrderID == localPurchase.id and #queue.GetRequirements(nextJob) == 0
         and not next(envelopes), "the crafter's own purchase fulfills the request directly without any mail")
+
+    if client ~= "forever" then return end
+    assert(queue.Cancel(nextJob.id))
+    set(vendorItem, 1)
+    local output = "item:" .. outputItem
+    recipe.outputLink = output
+    recipe.reagents = {{itemID = vendorItem, quantity = 1}}
+    fc.Network.Invalidate()
+    local name = {id = "stockpiler", key = shopper.key, name = shopper.name}
+    Flux.AccountInventory = {
+        Snapshot = function()
+            local items = {}
+            for owner, inventory in pairs(bags) do
+                local quantity = inventory[outputItem] or 0
+                if quantity > 0 then
+                    items[#items + 1] = {itemID = outputItem, identity = output, link = output,
+                        owner = owner == shopper.key and name.id or owner, source = "bags", quantity = quantity}
+                end
+            end
+            return {characters = {name}, items = items}
+        end,
+        GetAssignedStorageDestination = function() return name, "stockpile" end,
+    }
+    Flux.AcquisitionCosts.GetSummary = function() end
+    fc.NetworkInventory.GetItemIdentity = function(itemID, link)
+        if link == "item:" .. itemID or link == stockpileIdentities[itemID] then return link end
+    end
+    SlashCmdList = {}
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", fc)
+    local stockpile = fc.Stockpile
+    login(requester)
+    assert(stockpile.SetPolicy(outputItem, {target = 4, link = "item:" .. outputItem .. ":42", hardCap = 4}))
+    local preview, reason = stockpile.GetCraftFill(stockpile.GetPolicy(outputItem))
+    assert(not preview and reason == "no-recipe", "a sibling output cannot become a craftable Stockpile fill")
+    assert(stockpile.SetPolicy(outputItem, {target = 4, link = output, hardCap = 2, countIncoming = false}))
+    preview, reason = stockpile.GetCraftFill(stockpile.GetPolicy(outputItem))
+    assert(not preview and reason == "budget" and not orders.GetStockpileCraftFill(outputItem))
+    assert(stockpile.SetPolicy(outputItem, {target = 4, link = output, hardCap = 4, countIncoming = false}))
+    local policy = stockpile.GetPolicy(outputItem)
+    recipe.cooldownLimited = true
+    preview, reason = stockpile.GetCraftFill(policy)
+    assert(not preview and reason == "unavailable", "a known but unavailable recipe cannot fall back to buying")
+    recipe.cooldownLimited = nil
+    preview = assert(stockpile.GetCraftFill(policy))
+    assert(preview.quantity == 4 and preview.crafterKey == crafter.key and preview.destinationKey == shopper.key
+        and preview.copper == 12 and #preview.materials == 1 and preview.materials[1].quantity == 3)
+    assert(not orders.GetStockpileCraftFill(outputItem), "reviewing does not create an order")
+    login(crafter)
+    set(vendorItem, 2)
+    login(requester)
+    assert(not stockpile.QueueCraftFill(policy, preview) and not orders.GetStockpileCraftFill(outputItem),
+        "a changed ingredient allocation invalidates an old approval without writing any orders")
+    login(crafter)
+    set(vendorItem, 1)
+    login(requester)
+    local filled = assert(stockpile.QueueCraftFill(policy, assert(stockpile.GetCraftFill(policy))))
+    assert(filled.sourceKey == crafter.key and filled.requesterKey == shopper.key and filled.requestedIdentity == output
+        and filled.stockpileFillPolicy == preview.policyKey and filled.stockpileApprover == requester.key)
+    assert(not stockpile.QueueCraftFill(policy, preview) and stockpile.GetFacts(policy).need == 0,
+        "an outstanding exact fill covers the target even when incoming stock is ignored")
+    local reloaded = {state = fc.state, NetworkInventory = fc.NetworkInventory}
+    assert(loadfile("FluxCraft/NetworkOrders.lua"))("FluxLogistics", reloaded)
+    assert(reloaded.NetworkOrders.GetStockpileCraftFill(outputItem, output).id == filled.id,
+        "the canonical saved order retains the fill identity and exclusion across addon reload")
+    local child = assert(orders.GetCraftPurchases()[1])
+    assert(child.stockpileFillPolicy == preview.policyKey and child.chainRootID == filled.id
+        and child.stockpileFillQuantity == filled.quantity and child.requesterKey == crafter.key
+        and child.quantity == 3 and child.requirement.maxTotalPrice == 12)
+    login(requester)
+    entries = byItem(procurement.GetEntries())
+    local offer = assert(entries[vendorItem])
+    local need = assert(procurement.GetNeed(offer))
+    assert(need.stockpileSpendingLimit == 12 and need.stockpilePriceRevision == preview.priceRevision)
+    assert(stockpile.SetPriceCap(policy, 2))
+    need = assert(procurement.GetNeed(offer))
+    assert(need.stockpileSpendingLimit == 8 and need.stockpilePriceRevision ~= preview.priceRevision
+        and not procurement.Begin(offer, "vendor", 3, 12, 0)
+        and orders.GetStockpileCraftFill(outputItem, output).id == filled.id,
+        "lowering the price affects the already approved fill without replacing it")
+    policy = stockpile.GetPolicy(outputItem)
+    assert(stockpile.SetPriceCap(policy, 10))
+    policy = stockpile.GetPolicy(outputItem)
+    assert(procurement.GetNeed(offer).stockpileSpendingLimit == 12,
+        "raising the price does not raise an already approved ingredient ceiling")
+    local accepted = assert(procurement.Begin(offer, "vendor", 3, 12, 0))
+    set(vendorItem, 3)
+    assert(procurement.Confirm(offer, accepted))
+    open = true
+    assert(followup.AutoStageAtMailbox() and draft.itemID == vendorItem and draft.quantity == 3
+        and draft.sender == requester.key and draft.recipient == crafter.key,
+        "the buyer uses the tracked mailbox owner to send approved ingredients to the assigned crafter")
+    login(crafter)
+    assert(orders.CollectMail(draft.id))
+    local actual = assert(queue.GetJob(assert(orders.Get(filled.id).sourceQueueID)))
+    assert(actual.goal.networkOrderID == filled.id and #queue.GetRequirements(actual) == 0)
+    local task = assert(actual.tasks[1])
+    task.completedExecutions, task.remainingExecutions, actual.status = task.executions, 0, "complete"
+    set(vendorItem, 0)
+    set(outputItem, 4)
+    orders.ReconcileSupply()
+    assert(orders.Get(filled.id).status == "ready" and orders.GetStockpileCraftFill(outputItem).outstanding == 0)
+    assert(not stockpile.QueueCraftFill(policy, preview), "a ready fill remains exclusive before native mailing")
+    open = true
+    local readyDraft = assert(orders.PrepareTrackedMail(filled.id))
+    assert(draft.recipient == shopper.key and draft.variant == output)
+    assert(orders.SendPreparedMail(filled.id, readyDraft.mail.reference))
+    login(shopper)
+    assert(orders.CollectMail(filled.id))
+    assert(orders.Get(filled.id).status == "complete" and not orders.GetStockpileCraftFill(outputItem)
+        and count(outputItem) == 4 and stockpile.GetFacts(policy).need == 0,
+        "the preferred Stockpiler receives the four verified finished items directly")
+    local purchaseDelivery = orders.HasActiveStockpilePurchaseDelivery
+    orders.HasActiveStockpilePurchaseDelivery = function(itemID, identity) return itemID == outputItem and identity == output end
+    set(outputItem, 0)
+    local after, why = stockpile.GetCraftFill(policy)
+    assert(not after and why == "pending" and stockpile.GetFacts(policy).need == 4,
+        "the direct paid route blocks a duplicate without counting its item twice")
+    orders.HasActiveStockpilePurchaseDelivery = purchaseDelivery
 end
 
 for client, interface in pairs({retail = 120107, forever = 16001, classic = 50504, anniversary = 20506, era = 11509}) do

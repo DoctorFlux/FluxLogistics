@@ -3392,6 +3392,80 @@ function Catalog.Snapshot()
     return snapshot
 end
 
+local storageProfessionIndex
+
+function Catalog.GetStorageProfessionIndex()
+    local snapshot = Catalog.Snapshot()
+    local db = Catalog.GetAccountDatabase(false)
+    local catalog = db and db.catalog
+    local characters = type(catalog) == "table" and catalog.characters or nil
+    if storageProfessionIndex and storageProfessionIndex.snapshot == snapshot
+        and storageProfessionIndex.characters == characters then
+        return storageProfessionIndex.byItem
+    end
+
+    local byItem = {}
+    local function associate(itemID, profession, name)
+        itemID = PositiveInteger(itemID)
+        if not itemID then return end
+        local associations = byItem[itemID]
+        if not associations then associations = {}; byItem[itemID] = associations end
+        local previous = associations[profession]
+        local fallback = tostring(profession)
+        if previous == nil or previous == fallback or name ~= fallback and name < previous then
+            associations[profession] = name
+        end
+    end
+
+    local function collect(recipe, characterKey, build)
+        if type(recipe) ~= "table" or recipe.learned ~= true or recipe.completeness ~= "complete"
+            or recipe.characterKey ~= characterKey or tostring(recipe.build) ~= tostring(build)
+            or recipe.supersededByRecipeID then return end
+        local profession = PositiveInteger(recipe.professionId)
+        if not profession then return end
+        local name = recipe.professionName
+        if (issecretvalue and issecretvalue(name)) or type(name) ~= "string" or name == "" then
+            name = tostring(profession)
+        end
+        if recipe.outputKind == "item" then associate(recipe.outputItemID, profession, name) end
+        for _, reagent in ipairs(recipe.reagents or {}) do associate(reagent.itemID, profession, name) end
+        for _, choice in ipairs(recipe.reagentChoices or {}) do
+            for _, reagent in ipairs(choice.reagents or {}) do associate(reagent.itemID, profession, name) end
+        end
+    end
+
+    if snapshot.characterKey and snapshot.build then
+        for id, recipe in pairs(snapshot.recipesById) do
+            if not snapshot.classicRecipeAliases[id] then collect(recipe, snapshot.characterKey, snapshot.build) end
+        end
+
+        -- These catalog buckets are written by the account's own profession
+        -- observations. Read other characters only for item classification.
+        -- Those buckets stay read-only during this character's session.
+        if type(characters) == "table" and PositiveInteger(snapshot.build) then
+            for key, character in pairs(characters) do
+                local builds = type(character) == "table" and character.builds
+                local saved = key ~= snapshot.characterKey and type(key) == "string" and key ~= ""
+                    and type(builds) == "table" and builds[snapshot.build]
+                local professions = type(saved) == "table" and saved.professions
+                for _, bucket in pairs(type(professions) == "table" and professions or {}) do
+                    local recipes = type(bucket) == "table" and bucket.observed == true and bucket.recipesById
+                    local aliases = recipes and bucket.classicRecipeAliases
+                    for id, recipe in pairs(type(recipes) == "table" and recipes or {}) do
+                        local target = type(aliases) == "table" and recipes[aliases[id]]
+                        if not (Catalog.IsUsableClassicRecipeAlias(recipe, target) and target.characterKey == key
+                            and tostring(target.build) == tostring(snapshot.build)) then
+                            collect(recipe, key, snapshot.build)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    storageProfessionIndex = { snapshot = snapshot, characters = characters, byItem = byItem }
+    return byItem
+end
+
 function Catalog.Get(recipeId)
     return Catalog.Snapshot().recipesById[recipeId]
 end

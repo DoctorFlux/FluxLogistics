@@ -1,6 +1,207 @@
 # Implementation and validation
 
+## 12 December 2026 Stockpile cards and bulk fills
+
+The Stockpile toolbar confirms either all configured targets or the selected category. Each eligible item uses the existing per-target crafting or purchase plan with its own assignment and bounds. Bulk auction lookups run in sequence. Buy actions continue in Flux Shopping List, with local merchant tasks left in the existing queue. The card grid reserves separate price and action rows and adapts to viewport size. [Client evidence](CLIENT_EVIDENCE.md#12-december-2026-stockpile-cards-and-bulk-fills)
+
+## 12 December 2026 Auction side window and active Stockpile quote refresh
+
+The Auction House Stockpile button opens the separate Flux Account Inventory host. The Stockpile List retains its own shopping scope. Repricing an active target expires the prepared quote. Explicit review can rebuild an untouched direct offer, while actual purchases require the newly displayed Buy action. Material procurers recheck the full fill cap and their individual approved spending. [Client evidence](CLIENT_EVIDENCE.md#12-december-2026-auction-side-window-and-active-stockpile-quote-refresh)
+
+## 12 December 2026 Stockpile card prices and return navigation
+
+Stockpile cards save a single per-unit cap from the gold, silver and copper fields. Pending purchase protection keeps an approved target and cap stable. The standalone Stockpile window and the embedded FluxUI editor both offer **Back to inventory**. [Client evidence](CLIENT_EVIDENCE.md#12-december-2026-stockpile-card-prices-and-return-navigation)
+
+## 12 December 2026 Account Stockpile targets and checkout
+
+Account Inventory and FluxUI Restock open the same compact Stockpile editor. Item cards show observed account stock and targets. Each card owns its purchase, transfer, settings and history. The purchase action verifies its original quote and uses the existing native owner. The crafting planner retains exact variant routing and protects shared reserves. [Client evidence](CLIENT_EVIDENCE.md#12-december-2026-account-stockpile-targets-and-checkout)
+
+## 12 December 2026 Stockpile launcher and item drops
+
+Stockpile registers its editor directly with Flux Account Inventory when the companion is ready. The editor accepts bag drops on the **Drop item** button or item field and retains the exact link. A mismatched variant or unreadable link leaves the cursor item and draft intact. Desktop regressions pass on Lua 5.1.5 and 5.4.6. The user verified the launcher and bag drop in Forever. [Client evidence](CLIENT_EVIDENCE.md#12-december-2026-stockpile-launcher-and-item-drops)
+
+## 12 December 2026 Stockpile cells and manual shopping
+
+The Stockpile editor reuses FluxUI Restock cells for its item picker. The add cell accepts drag and drop and also opens the typed item field. Stockpile and crafting use separate auction shopping views. A player can queue one Stockpile item or scan all eligible shortages, then review one row or the whole list. Every purchase keeps its own confirmation. Account crafting applies the matching Stockpile policy and one shared reserve across eligible sources. Flowcraft can estimate unpriced owned stock at the configured cap while retaining recorded costs. Desktop fixtures cover these paths. Native interaction and controller hardware acceptance remain pending.
+
+## 12 December 2026 Logistics actions in the expanded mailbox
+
+The expanded mailbox can present accepted FluxLogistics work for the current character through the optional Account Inventory bridge. It lists up to eight order actions and keeps them available after the temporary Pending reminder expires. An existing tracked draft takes priority. Each explicit action uses the companion's shared order worker and checks the latest order, mailbox and draft evidence. The companion bridge and lifecycle are desktop-tested. Native acceptance remains pending.
+
+## 12 December 2026 Tracked supply costs and Flowcraft settlement
+
+The shared FluxUI ledger holds exact tracked order lots in transit under the parcel reference. A confirmed recipient pickup moves the lots to that character and an exact return restores the sender's basis. A verified recipient envelope can recover a send whose acknowledgment was lost when the saved source lots still match. Flowcraft retains the reagent link for historical pricing, reserves the approved quantity, and assigns the confirmed FIFO cost to its output after the matching carried movement. Desktop fixtures cover the tracked mail and craft legs separately. Native acceptance remains pending.
+
+## 12 December 2026 Stockpile auction purchase and banker receipt
+
+The desktop replay connects exact Stockpile approval and auction billing to the buyer's verified mailbox gain, Account Inventory routing, and the assigned banker's confirmed receipts. The banker retains the original 23 copper after collecting two partial attachments of the exact item. A second approval keeps a separate batch ID and becomes current after the first send without attaching items or scheduling a send. The second parcel attaches only when explicitly prepared. The Stockpile target and history reflect the first purchase and transfer. The replay passed on Lua 5.1.5 and 5.4.6. Native acceptance remains pending. [Client evidence](CLIENT_EVIDENCE.md#12-december-2026-stockpile-auction-purchase-and-banker-receipt)
+
+## 12 December 2026 Exact Account Inventory stock requests
+
+Pooled and single-character Account Inventory requests reserve and display the selected item variant. Click increments and quantity entry use the variant's available stock. Shipment authorization rechecks the live variant, and bank or mailbox pickups use matching carried observations. Existing item-ID requests remain available through their existing queue and callers, and their reservations continue to count against available stock. Native acceptance remains pending.
+
+## 12 December 2026 Stockpile assigned destination
+
+The Stockpile editor shows the configured owner even when no items have been observed or the owner's bags are full. The Assigned quantity counts matching bag, bank and Mail Storage stock on that character. An exact Account Inventory assignment takes precedence over a Stockpile policy or category. Transfer preparation continues to check recipient eligibility and available space. Desktop replays passed on Lua 5.1.5 and 5.4.6. Native acceptance remains pending.
+
+## 12 December 2026 Stockpile merchant purchases
+
+Stockpile policies can use the Auction House, the current merchant or either source. Existing policies keep Auction House sourcing. Category source defaults apply to new policies and an item can override them. The editor shows an exact live merchant action within the policy, budget and carried capacity. Managed merchant purchases use an explicit action through the shared vendor workflow, with no automatic checkout or auction substitution. Exact carried receipts record the paid cost and policy provenance. Native acceptance remains pending.
+
+## 12 December 2026 Stockpile in Account Inventory
+
+Account Inventory can host the FluxLogistics Stockpile policy editor. The companion action passes the item, host and release callback to the same editor used by `/fluxstockpile` and the Flowcraft shortcut. Opening from a standalone route returns Account Inventory to its item view. Inventory, queue and policy changes refresh the editor only while it is visible or when it next appears.
+
+## 12 December 2026 Local vendor acquisition costs
+
+Local vendor acquisitions preserve the exact approved item and verified total copper in FluxUI’s cost ledger. The existing carried observation confirms the quantity and variant. A shared purchase has one receipt across jobs. Direct Stockpile vendor sourcing remains open.
+
+## 12 December 2026 Stockpile category defaults editor
+
+Stockpile categories expose direct default editing, including when empty. An explicit category price cap applies to new item policies. Item-specific overrides and existing policy values retain their own settings.
+
+## 12 December 2026 Stockpile transfer preparation
+
+Stockpile Prepare transfer opens FluxUI’s verified carried-stock preview for the selected item. Approval creates the existing Pending transfer batch and preserves the usual route, quantity, postage, cost and confirmation checks.
+
+## 12 December 2026 Stockpile purchase receipt provenance
+
+Stockpile forwards the approved policy revision to FluxUI’s checkout from the accepted purchase job. FluxUI records it only on a confirmed acquisition. History displays the provenance alongside older and manual purchases.
+
+## 12 December 2026 Stockpile categories and purchasing character
+
+Stockpile lists saved policies by FluxUI storage category and can assign each policy to a verified reachable purchasing character. The revisioned policy retains the same character key from menu selection through checkout. Category defaults still apply to newly created policies.
+
+## 12 December 2026 Stockpile purchase and transfer history
+
+Stockpile History reads qualified purchase, Warband and confirmed tracked-mail records from FluxUI through GetStockpileHistory. It uses existing history retention. Older mail with an unresolved owner is omitted.
+
+## 12 December 2026 Stockpile crafting commitments
+
+Stockpile displays committed crafting quantities within total reservations. The projection uses existing queue and order holds and leaves availability, targets and budgets on their existing paths. Generic shipments without verified craft linkage remain in the general reserved count.
+
+## 12 December 2026 Stockpile transferable carried quantity
+
+Stockpile displays eligible transfer units from current bags using the FluxUI transfer preview’s stack and protection checks. Offline stock is outside this count. The transfer preview continues to own recipient and parcel validation.
+
+## 12 December 2026 Stockpile incoming and paid receipt counts
+
+The Stockpile display separates physical and reserved stock, Mail Storage, ordinary mail, paid purchases, tracked shipments and pending acquisitions. It uses the shared receipt matcher to count the uncovered portion of current confirmed purchases.
+
+## 12 December 2026 Stockpile market reference and current offers
+
+Stockpile can select a market reference source per item or inherit it from category defaults. An explicit provider does not fall back. The purchase preview uses current auction depth.
+
+## 12 December 2026 Stockpile historical price and budget scope
+
+Stockpile historical price uses costs from the displayed stock scope. Its budget also accounts for confirmed outgoing shipments to reachable stock owners. The UI lists lifetime purchases separately.
+
+## 12 December 2026 Flowcraft material stockpile tooltip
+
+Hover a stockpiled material in the Flowcraft workbench to see observed stock, eligibility, market and historical cost, and the recorded location. Ctrl-right-click opens the item policy. Exact variant qualification prevents sharing the policy with an unrelated item variant.
+
+## 12 December 2026 Flowcraft remaining cash estimate
+
+The local queue and accepted workbench show remaining cash from the accepted purchase prices and current acquisition quantities. Ready stock reduces the amount, and an unpriced outstanding purchase stays unknown. The display leaves accepted purchase limits intact.
+
+## 12 December 2026 Flowcraft queue tooltip cost basis
+
+The queue tooltip applies the cost basis for local jobs only. Grouped local jobs share historical coverage and mixed-character groups use the costs recorded by their owners. No accepted quote or purchase limit is rewritten.
+
+## 12 December 2026 Flowcraft displayed cost basis
+
+The Flowcraft workbench applies the selected display cost to the average-yield material cost and profit. Accepted job forecasts and spending limits remain intact when changing the display.
+
+## 12 December 2026 Aggregate character request badges
+
+The selected-character Account Inventory aggregate combines ordinary requests across sources and edits the same saved quantities. Physical and filtered views keep their source scope. Native acceptance remains pending.
+
+
+## 12 December 2026 Account Inventory request badges
+
+Ordinary item requests created while viewing a specific character are visible and editable in All characters. The unified stock badge and pooled decrement use the same order quantities. Native acceptance remains pending.
+
+## 12 December 2026 shared Mail Storage expiry
+
+The companion tests read the FluxUI storage projection. Offline browsing excludes expired and relay-only parcels while retaining their observations. An open idle mailbox has one expiry wake, performs no periodic scans and cancels that wake on close. Unrelated or failed item data leaves it in place. All 96 desktop suites passed on Lua 5.1. Retail, Forever, Mists Classic, Anniversary and Era archives passed simulated loads. Live timing remains pending.
+
+
+## 11 December 2026 managed storage pickup cost
+
+The desktop fixtures verify automatic managed pickup, delayed inventory proof, exact and ordinary cost lots, and replay rejection. Native interactions and complete relay custody remain open.
+
+## 11 December 2026 Stock request reminder
+
+The order and inventory fixtures verify one shared stock-request deadline, preservation of open quantities after expiry, and display when the stock has only a transit row. Native Pending and mailbox views remain open.
+
+## 11 December 2026 Stockpile purchase budgets
+
+The exact-listing checkout and Stockpile fixtures cover an existing queued commitment, partial confirmation, receipt replay, cancellation and consumed stock. Native checkout and purchase receipt timing remain open.
+
+## 11 December 2026 stale character removal
+
+Cached character removal is available through FluxUI and the installed provider's public deletion action. Open requests, active shipments, and Stockpile destinations can block the removal. Completed and accepted order records stay in the Logistics store. Native deletion and provider handoff remain open.
+
+## 11 December 2026 Account Inventory character details
+
+Account Inventory now shows selected character details, including observed professions from the optional catalog. The profile uses the existing actor identity mapping and read-only profession records. Native character-switch and controller acceptance remain open.
+
+## 11 December 2026 legacy auction sale cost review
+
+The legacy seller invoice can now back a player-confirmed exact identity debit. Unqualified or indistinguishable invoices stay unresolved. Native invoice and controller review remain open.
+
+## 11 December 2026 profession and reagent storage rules
+
+Storage rules support qualified native reagent types and observed profession associations across the account's same-interface catalogs. The optional catalog bridge supplies classification to the FluxUI storage owner. Native saved-catalog reload and menu checks remain open.
+
+
+## 11 December 2026 accepted bank offer protection
+
+Accepted bank offer and grouped withdrawal protection is implemented. Both order projection and action validation apply the relevant Stockpile permission. Native bank scenarios remain open.
+
+
+## 11 December 2026 Stockpile bank restock limits
+
+Stockpile permission and reserve are active for the ordinary bank mover, including tier selection and linked auction follow-up quantities. Accepted offer protection is covered above. Native validation remains open.
+
+
+## 11 December 2026 Stockpile disenchant protection
+
+Stockpile disenchant protection and its independent user exception are implemented. The paired desktop cases exercise the policy, reserve floor, direct action, overlay, and junk restoration. The separate disenchant cost receipt and native acceptance remain open.
+
+
+## 11 December 2026 personal salvage cost debits
+
+The personal professions single-cast salvage disposition is implemented and desktop-tested. Native receipt ordering, the separate bag-overlay disenchant owner, and cost allocation among salvage outputs remain open.
+
+
+## 11 December 2026 crafted output and sold lot basis
+
+Desktop cases cover resource returns, fixed-input Classic casting, disputed consumption, source-generation changes, duplicate operations, and exact sold rows. Native result timing and name-only legacy sale reconciliation remain open.
+
+## 11 December 2026 manual acquisition cost
+
+Desktop UI and ledger fixtures cover manual quantity and copper entry, zero-cost stock, stale evidence, and a recorded correction. Flowcraft uses one coverage allowance across qualified aliases, and Stockpile replacement estimates require enough exact cached depth. Native dialogs and tooltip rendering remain pending.
+
+## 11 December 2026 mail cost custody
+
+The paired desktop fixture covers ordinary parcel cost custody, exact receipt and return, and display of received lots in the existing Flowcraft graph. Native receipt attribution, crafting consumption, and fallback recovery for unresolved parcels remain pending.
+
+## 11 December 2026 account inventory and storage
+
+| Area | Source and desktop scope | Remaining verification |
+| --- | --- | --- |
+| Account Inventory and Mail Storage | Owner facade, role overlays, portable storage modules and migration bridge load through the paired manifests. Existing parcel, relay, packing and inbox fixtures read the FluxUI files. | Retail and Forever migration with copied settings, reload, Baganator entry points, COD and returned parcels. |
+| Stockpile | Desktop fixtures cover fixed and relative thresholds, incoming coverage, bounded commodity depth, exact listing identity through checkout, budget, bag space and scan cancellation. | Native commodity and indivisible listing purchases, mailbox receipts and complete banker routing. |
+| Flowcraft | Four display bases recalculate estimates without replacing the accepted plan. The fixture checks known, partial and zero-cash results. | Verify real acquired cost through vendor, tracked mail and confirmed crafting across clients. |
+| Packaging | The maintained Lua 5.1 suite and packaged-loader fixtures exercised Retail, Forever, Mists, Anniversary and Era. | No new Wrath qualification or native acceptance. |
+
+[Ownership, migration and compatibility](INTEGRATION.md#account-inventory-and-stockpile-upgrade)
+
+
 ## Bag-limited crafting and restock
+
+11 December 2026. A fixed-yield Forever intermediate stopped by a profession change can recover from a matching output increase and exact debits for every reagent from the same carried inventory source. The saved Free Action Potion regression credits one Blackmouth Oil, keeps the remaining order, and checks that confirmed consumption opens the next mailbox wave. Linked Mail Storage craft pickups use that same capacity planner and the mailbox free-slot setting. Live continuation is pending.
 
 The 5 December 2026 update plans each stage from carried stacks, accepted recipe dependencies, vendor quantities and paid mail. The planner tests output room before each cast and counts verified reagent slots as they empty. A carried craft can precede intake when it creates room for a larger final batch. Pending uses the result to size merchant purchases, whole mail attachments, and Auction House offers. The explicit Shopping List still covers the full queue.
 

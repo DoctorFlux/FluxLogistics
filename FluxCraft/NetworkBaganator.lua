@@ -6,8 +6,6 @@ local attached
 local hooked = setmetatable({}, {__mode = "k"})
 local badges = setmetatable({}, {__mode = "k"})
 local mailHosts = setmetatable({}, {__mode = "k"})
-local characterLists = setmetatable({}, {__mode = "k"})
-local characterRows = setmetatable({}, {__mode = "k"})
 local combatRefresh
 local refreshQueued, waitingForView
 
@@ -173,11 +171,6 @@ local function hasMail(ui, actorKey)
     return actorKey and ui and ui.HasCharacterMail and ui.HasCharacterMail(actorKey) == true
 end
 
-local function closeMail(backpack)
-    local ui = FC.NetworkUI
-    if ui and ui.CloseBaganatorMail then ui.CloseBaganatorMail(backpack) end
-end
-
 local function newMailButton(backpack)
     local button = CreateFrame("Button", nil, backpack, "UIPanelButtonTemplate")
     local icon = button:CreateTexture(nil, "ARTWORK")
@@ -188,8 +181,8 @@ local function newMailButton(backpack)
     button:SetScript("OnClick", function()
         if InCombatLockdown and InCombatLockdown() or not backpack:IsVisible() then return end
         local actor, ui = actorFor(backpack.lastCharacter), FC.NetworkUI
-        if actor and hasMail(ui, actor.key) and ui.ToggleBaganatorMail then
-            ui.ToggleBaganatorMail(actor.key, backpack)
+        if actor and hasMail(ui, actor.key) and ui.OpenAllCharacterStock then
+            ui.OpenAllCharacterStock(actor.key, backpack, "mail")
         end
     end)
     button:SetScript("OnEnter", function(self)
@@ -258,14 +251,13 @@ local function positionMailButton(backpack, button)
     return true
 end
 
-local refreshMailHosts, refreshCharacterLists
+local refreshMailHosts
 local function refreshAfterCombat()
     if not combatRefresh then
         combatRefresh = CreateFrame("Frame")
         combatRefresh:SetScript("OnEvent", function(self)
             self:UnregisterEvent("PLAYER_REGEN_ENABLED")
             refreshMailHosts()
-            refreshCharacterLists()
         end)
     end
     combatRefresh:RegisterEvent("PLAYER_REGEN_ENABLED")
@@ -287,14 +279,7 @@ local function refreshMailHost(backpack)
         actorKey, state.providerKey = actor and actor.key, providerKey
     end
     local visibleMail = hasMail(ui, actorKey)
-    if visibleMail then
-        if (actorKey ~= state.actorKey or not state.visibleMail) and ui.UpdateBaganatorMail then
-            ui.UpdateBaganatorMail(actorKey, backpack)
-        end
-        if not state.button then state.button = newMailButton(backpack) end
-    elseif state.visibleMail or actorKey ~= state.actorKey then
-        closeMail(backpack)
-    end
+    if visibleMail and not state.button then state.button = newMailButton(backpack) end
     state.actorKey, state.visibleMail = actorKey, visibleMail
     if state.button then state.button:SetShown(visibleMail == true and positionMailButton(backpack, state.button)) end
 end
@@ -323,7 +308,6 @@ local function addMailHost(details)
     backpack:HookScript("OnDragStop", refreshMailHost)
     backpack:HookScript("OnHide", function(self)
         mailHosts[self].actorKey, mailHosts[self].visibleMail = nil, nil
-        closeMail(self)
     end)
     if hooksecurefunc then
         hooksecurefunc(backpack, "UpdateForCharacter", function(self)
@@ -335,124 +319,11 @@ local function addMailHost(details)
     refreshMailHost(backpack)
 end
 
-local function characterMouseDown(row, mouseButton)
-    if mouseButton ~= "RightButton" then return end
-    characterRows[row].down = isPublicString(row.fullName) and row.fullName or nil
-end
-
-local function characterMouseUp(row, mouseButton)
-    if mouseButton ~= "RightButton" then return end
-    local state, providerKey = characterRows[row], row.fullName
-    local down = state.down
-    state.down = nil
-    if not row:IsVisible() or row.IsMouseOver and not row:IsMouseOver() or not isPublicString(providerKey) or providerKey ~= down
-        or InCombatLockdown and InCombatLockdown() then return end
-    local actor, ui = actorFor(providerKey), FC.NetworkUI
-    if actor and ui and ui.OpenAllCharacterStock then ui.OpenAllCharacterStock(actor.key, state.panel) end
-end
-
-local function refreshCharacterRow(row)
-    local state = characterRows[row]
-    local disabled = row.IsEnabled and not row:IsEnabled()
-    if InCombatLockdown and InCombatLockdown() then
-        if disabled and not state.mouse then refreshAfterCombat() end
-        return
-    end
-    if disabled and not state.mouse then
-        -- Baganator disables the selected row, so its normal mouse scripts
-        -- cannot run. An ordinary child accepts right-click until that row
-        -- becomes selectable again.
-        local mouse = CreateFrame("Frame", nil, row)
-        mouse:SetAllPoints()
-        mouse:EnableMouse(true)
-        if mouse.SetPropagateMouseMotion then mouse:SetPropagateMouseMotion(true) end
-        mouse:SetScript("OnMouseDown", function(_, button) characterMouseDown(row, button) end)
-        mouse:SetScript("OnMouseUp", function(_, button) characterMouseUp(row, button) end)
-        state.mouse = mouse
-    end
-    if state.mouse then state.mouse:SetShown(disabled == true) end
-end
-
-local function hookCharacterRow(panel, row)
-    if not row or not row.HookScript or not row.IsVisible or row.IsProtected and row:IsProtected() then return end
-    if not characterRows[row] then
-        characterRows[row] = {panel = panel}
-        row:HookScript("OnMouseDown", characterMouseDown)
-        row:HookScript("OnMouseUp", characterMouseUp)
-        row:HookScript("OnEnable", refreshCharacterRow)
-        row:HookScript("OnDisable", refreshCharacterRow)
-        row:HookScript("OnHide", function(self) characterRows[self].down = nil end)
-    end
-    refreshCharacterRow(row)
-end
-
-local function setupCharacterList(panel)
-    if not panel:IsVisible() then return end
-    if InCombatLockdown and InCombatLockdown() then refreshAfterCombat(); return end
-    local state, scrollBox = characterLists[panel], panel.ScrollBox
-    if not state.button then
-        local locale = FC.L and FC.L.network
-        local button = CreateFrame("Button", nil, panel)
-        button:SetHeight(20)
-        button:SetPoint("TOPLEFT", panel.SearchBox, "BOTTOMLEFT", 0, -4)
-        button:SetPoint("TOPRIGHT", panel.SearchBox, "BOTTOMRIGHT", 0, -4)
-        if button.SetHighlightAtlas then button:SetHighlightAtlas("search-highlight") end
-        button:SetNormalFontObject(GameFontHighlight)
-        button:SetText(locale and locale.accountStock or "Account stock")
-        local label = button:GetFontString()
-        label:ClearAllPoints()
-        label:SetPoint("LEFT", 8, 0)
-        label:SetPoint("RIGHT", -8, 0)
-        label:SetJustifyH("LEFT")
-        button:SetScript("OnClick", function()
-            local ui = FC.NetworkUI
-            if ui and ui.OpenAccountStock and not (InCombatLockdown and InCombatLockdown()) then
-                ui.OpenAccountStock(panel)
-            end
-        end)
-        state.button = button
-
-        local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        hint:SetPoint("TOPLEFT", button, "BOTTOMLEFT", 0, -4)
-        hint:SetPoint("TOPRIGHT", button, "BOTTOMRIGHT", 0, -4)
-        hint:SetText(locale and locale.baganatorCharacterStockHint or "Right-click a character for all storage.")
-        panel.ScrollBar:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -12, -95)
-        scrollBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 0, -90)
-        if ScrollUtil and ScrollUtil.AddInitializedFrameCallback then
-            ScrollUtil.AddInitializedFrameCallback(scrollBox, function(_, row) hookCharacterRow(panel, row) end, panel)
-        elseif hooksecurefunc and scrollBox.Update then
-            hooksecurefunc(scrollBox, "Update", function()
-                for _, row in ipairs(scrollBox:GetFrames()) do hookCharacterRow(panel, row) end
-            end)
-        end
-    end
-    for _, row in ipairs(scrollBox:GetFrames()) do hookCharacterRow(panel, row) end
-end
-
-function refreshCharacterLists()
-    for panel in pairs(characterLists) do setupCharacterList(panel) end
-end
-
-local function addCharacterList(details)
-    local panel = details.region
-    if details.regionType ~= "ButtonFrame" or characterLists[panel] or not panel.SearchBox
-        or not panel.ScrollBox or not panel.ScrollBox.GetFrames or not panel.ScrollBar or not panel.ManageCharactersButton
-        or not panel.HookScript or not panel.IsVisible or not CreateFrame then return end
-    if not hasMethod(panel, "BaganatorCharacterSelectMixin", "UpdateList") then
-        local name = panel.GetName and panel:GetName()
-        if not isPublicString(name) or not name:find("^Baganator_CharacterSelectFrame") then return end
-    end
-    characterLists[panel] = {}
-    panel:HookScript("OnShow", setupCharacterList)
-    setupCharacterList(panel)
-end
-
 local function hookFrame(details)
     if type(details) ~= "table" then return end
     local button = details.region
     if type(button) ~= "table" and type(button) ~= "userdata" then return end
     addMailHost(details)
-    addCharacterList(details)
     if not button or hooked[button] or type(button.HookScript) ~= "function"
         or not button.GetParent or not button.IsVisible or not isCached(button)
         or button.IsProtected and button:IsProtected() then return end

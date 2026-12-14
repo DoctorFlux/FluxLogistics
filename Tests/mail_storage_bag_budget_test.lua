@@ -1,5 +1,5 @@
 local FC = {}
-assert(loadfile("FluxCraft/MailStorageTransfer.lua"))("FluxLogistics", FC)
+assert(loadfile("../_FluxUI/Mail/MailStorageTransfer.lua"))("_FluxUI", { MailStorageContext = FC, Flux = {} })
 local Transfer = assert(FC.MailStorageTransfer)
 
 Enum = {BagIndex = {ReagentBag = 5}}

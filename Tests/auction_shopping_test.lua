@@ -90,7 +90,15 @@ local function fixture(target, ownerName, professionName)
             local total = ctx.liveOffer and ctx.liveOffer.totalCopper or request.stackMaxTotalPrice or units
             assert(not authorize(request, quantity + 1, units), "an owner cannot buy more than the exact accepted amount")
             assert(not authorize(request, units, request.maxUnitPrice * units + 1), "unit price cap must still apply at purchase")
-            assert(authorize(request, units, total))
+            local listing = ctx.liveListing
+            if request.exactItemLink then
+                assert(listing and not authorize(request, units, total), "a listing buy requires live identity")
+                assert(not authorize(request, units, total, {
+                    itemLink = listing.itemLink, auctionID = listing.auctionID, seller = "Different Seller",
+                }))
+                assert(not authorize(request, units, total - 1, listing), "changed price requires a fresh review")
+            end
+            assert(authorize(request, units, total, listing))
             local receipt = {jobId = request.jobId, id = request.id, planRevision = request.planRevision,
                 groupRevision = request.groupRevision,
                 itemID = request.itemID, quantity = units, totalCopper = total, attemptID = #ctx.purchases + 1}
@@ -199,6 +207,442 @@ local function buy(ctx, pane, jobID, quoteQuantity, purchasedQuantity)
     assert(#ctx.purchases == before + 1 and ctx.purchases[#ctx.purchases].jobId == jobID
         and ctx.purchases[#ctx.purchases].quantity == purchasedQuantity,
         "each native Buy press may make exactly one authorized purchase")
+end
+
+
+local function runStockpilePriceRefresh(target, auctionName, profession, commodity)
+    local ctx = fixture(target, auctionName, profession)
+    local logistics = ctx.ns.Logistics
+    ctx:open(false)
+    local browse
+    if commodity then
+        local house = ctx.house
+        browse = CreateFrame("Frame", nil, house)
+        browse.ItemList = CreateFrame("Frame", nil, browse)
+        browse.ItemList:SetHeight(340)
+        house.BrowseResultsFrame = browse
+        ctx.events.AUCTION_HOUSE_SHOW:Fire("OnEvent", "AUCTION_HOUSE_SHOW")
+        ctx.flush()
+    end
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", ctx.ns)
+    local stockpile = ctx.ns.Stockpile
+    local itemID, link, policyKey = 610, commodity and "item:610" or "item:610:2", "stockpile/610/1"
+    local quantity, oldUnit, newUnit = commodity and 2 or 5, commodity and 449 or 600, commodity and 475 or 800
+    Flux.AccountInventory = {Snapshot = function() return {items = {}, characters = {}} end}
+    Flux.AcquisitionCosts = {GetIdentity = function(itemLink) return itemLink end, GetSummary = function() end}
+    ctx.ns.Clients.GetCraftBagCapacity = function() return quantity end
+    ctx.ns.InventoryAdapter.CraftVariantKey = function(id, itemLink)
+        assert(id == itemID and itemLink == link)
+        return link
+    end
+    ctx.ns.InventoryAdapter.CountVariant = function(id, key)
+        assert(id == itemID and key == link)
+        return 0
+    end
+    ctx.ns.Network = ctx.ns.Network or {}
+    ctx.ns.Network.CanAuctionItem = function(id, itemLink)
+        return id == itemID and (itemLink == nil or itemLink == link)
+    end
+    assert(stockpile.SetPolicy(itemID, {target = 10, hardCap = commodity and 1000 or 600, link = link}))
+    local oldListing = not commodity and {itemLink = link, seller = "Seller-One", quantity = quantity, total = oldUnit * quantity}
+    local freshListing = not commodity and {itemLink = link, seller = "Seller-Two", quantity = quantity, total = newUnit * quantity}
+    local function book(unit, listing)
+        local offer = commodity and {quantity = 12001, unitPrice = unit} or listing
+        return {[itemID] = {itemID = itemID, complete = true, commodity = commodity == true, offers = {offer}}}
+    end
+    local old, respond, scans = nil, nil, 0
+    FluxAuctionRestock.ScanLogisticsEquipmentBooks = function(items, callback, replaces)
+        assert(#items == 1 and items[1] == itemID)
+        scans = scans + 1
+        if not old then
+            assert(replaces == nil)
+            callback(book(oldUnit, oldListing))
+        else
+            assert(replaces and replaces.jobId == old.id and replaces.stockpilePolicy == policyKey)
+            respond = callback
+        end
+        return true
+    end
+    assert(logistics.ScanFinishedPurchasePrice(itemID, link, function(found) assert(found) end, true))
+    old = assert(logistics.QueueFinishedPurchase(itemID, quantity, link, oldUnit * quantity, policyKey, oldListing or nil))
+    local selected = {jobId = old.id, id = 1, itemID = itemID, planRevision = old.planRevision}
+    assert(ctx.ui.OpenAuctionShopping(ctx.house, selected, "stockpile"))
+    local pane = ctx.ui.auctionShopping
+    local row = assert(visibleRow(pane, itemID))
+    local labels, format = ctx.ns.L, ctx.ns.Pricing.FormatCopper
+    local function limitText(copper) return labels.shoppingBudget:format(format(copper)) end
+    local action = row.action
+    assert(row.limit:GetText() == limitText((commodity and 1000 or 600) * quantity))
+    assert(action:GetText() == labels.shoppingFindOffer and #ctx.requests == 0 and not pane.reviewAll:IsVisible(),
+        "selecting a Stockpile row after reload waits for an item-specific Find offer")
+    assert(logistics.SelectStockpileCheckout(old), "the editor may explicitly prepare its original approved quote")
+    ctx.liveListing = oldListing or nil
+    ctx.liveOffer = {quantity = quantity, totalCopper = oldUnit * quantity}
+    ctx:settleQuote("ready")
+    assert(action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(quantity))
+    if commodity then
+        ctx:settleQuote(nil, "noOffer")
+        assert(action.enabled and action:GetText() == ctx.ns.L.shoppingFindOffer and #ctx.requests == 1,
+            "a stale commodity offer with the same cap revision can be refreshed explicitly")
+    else
+        local currentNeed = logistics.GetAuctionNeed
+        logistics.GetAuctionNeed = function(entry, ...)
+            local need = currentNeed(entry, ...)
+            if need and entry.job == old then need.stockpileCheckoutBlocked = true end
+            return need
+        end
+        ctx.ns:Emit("STOCKPILE_CHANGED", itemID)
+        assert(not action.enabled and action:GetText() == ctx.ns.L.shoppingFindOffer
+            and pane.status:GetText() == ctx.ns.L.auctionFeedback.invalid,
+            "an unavailable Stockpile cap disables a previously prepared offer")
+        action:Fire("OnClick")
+        assert(scans == 1 and #ctx.purchases == 0)
+        logistics.GetAuctionNeed = currentNeed
+        ctx.ns:Emit("STOCKPILE_CHANGED", itemID)
+        assert(action.enabled and action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(quantity))
+        action:Fire("OnMouseDown", "LeftButton")
+        local originalBudget = old.requirements[1].maxTotalPrice
+        local observedPrice = logistics.GetObservedAuctionPrice
+        logistics.GetObservedAuctionPrice = function() end
+        assert(stockpile.SetPriceCap(stockpile.GetPolicy(itemID), 1000))
+        assert(action:GetText() == labels.shoppingFindOffer and #ctx.requests == 1 and #ctx.purchases == 0
+            and row.limit:GetText() == limitText(1000 * quantity)
+            and pane.budgetText:GetText() == labels.shoppingBudgetLabel:format(limitText(1000 * quantity))
+            and old.requirements[1].maxTotalPrice == originalBudget and not old.acquisition,
+            "a live policy edit changes the visible cap and invalidates the quote without rewriting its approval")
+        logistics.GetObservedAuctionPrice = observedPrice
+        action:Fire("OnClick")
+        assert(scans == 1 and #ctx.purchases == 0, "a held Buy click cannot act after the saved price changes")
+    end
+
+    local requestsBefore, scansBefore, originalRevision = #ctx.requests, scans, old.planRevision
+    local freshScans = commodity and 0 or 1
+    action:Fire("OnClick")
+    ctx.flush()
+    assert(scans == scansBefore + freshScans and action:GetText() == ctx.ns.L.pending and #ctx.purchases == 0)
+    action:Fire("OnClick")
+    assert(scans == scansBefore + freshScans and #ctx.purchases == 0, "a pending refresh cannot be started a second time")
+    if not commodity then respond(book(newUnit, freshListing)); ctx.flush() end
+    local replacement = pane.entry.job
+    assert((commodity and replacement == old and replacement.planRevision ~= originalRevision
+        or not commodity and replacement ~= old) and #ctx.requests == requestsBefore + 1 and #ctx.purchases == 0
+        and ctx.quote.request.jobId == replacement.id
+        and ctx.quote.request.maxUnitPrice == (commodity and 1000 or newUnit)
+        and ctx.quote.request.maxTotalPrice == (commodity and quantity * 1000 or quantity * newUnit)
+        and ctx.quote.request.exactSeller == (freshListing and freshListing.seller or nil)
+        and replacement.goal.stockpileQuotePriceRevision == stockpile.GetPurchasePriceRevision(policyKey),
+        "the native pane follows the new offer qualified against the current cap")
+    ctx.liveListing = freshListing or nil
+    ctx.liveOffer = {quantity = quantity, totalCopper = newUnit * quantity}
+    if browse then
+        assert(pane:GetParent() == UIParent and action:GetText() == ctx.ns.L.pending
+            and pane.primary.action:GetText() == ctx.ns.L.pending)
+        browse:Hide()
+        ctx.flush()
+        assert(pane:IsVisible())
+        browse:Show()
+        ctx.flush()
+        assert(pane:IsVisible() and pane:GetParent() == UIParent and pane.entry.job == replacement
+            and rowAction(pane, itemID):GetText() == ctx.ns.L.pending,
+            "native tab changes retain the separate Stockpile checkout while its quote is pending")
+    end
+    ctx:settleQuote("ready")
+    assert(rowAction(pane, itemID):GetText() == ctx.ns.L.shoppingBuyQuantity:format(quantity)
+        and pane.primary.action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(quantity)
+        and #ctx.purchases == 0, "the delayed ready event repaints both Buy controls without another click")
+    if commodity then
+        old = replacement
+        ctx:settleQuote(nil, "noOffer")
+        local beforeRetry = #ctx.requests
+        pane.primary.action:Fire("OnClick")
+        ctx.flush()
+        assert(scans == scansBefore and #ctx.purchases == 0)
+        assert(pane.entry.job == replacement and ctx.quote and ctx.quote.request.jobId == replacement.id
+            and #ctx.requests == beforeRetry + 1,
+            "the same qualified commodity job selects its refreshed native quote")
+        ctx:settleQuote("ready")
+        assert(action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(quantity) and #ctx.purchases == 0)
+    end
+    action:Fire("OnClick")
+    ctx.flush()
+    assert(#ctx.purchases == 1 and ctx.purchases[1].jobId == replacement.id
+        and ctx.purchases[1].totalCopper == newUnit * quantity,
+        "a separate Buy click purchases the replacement offer displayed within the edited cap")
+    ctx:close()
+end
+
+runStockpilePriceRefresh("forever", "AuctionHouseFrame", "ProfessionsFrame")
+runStockpilePriceRefresh("classic", "AuctionFrame", "TradeSkillFrame")
+runStockpilePriceRefresh("forever", "AuctionHouseFrame", "ProfessionsFrame", true)
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local ns, ui = ctx.ns, ctx.ui
+    local logistics = ns.Logistics
+    ctx:open(false)
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", ns)
+    local stockpile = ns.Stockpile
+    local id, link, key = 610, "item:610", "stockpile/610/1"
+    local carried, money = 0, 600
+    GetMoney = function() return money end
+    Flux.AccountInventory = {Snapshot = function()
+        return {items = {{itemID = id, identity = link, source = "bags", quantity = carried}}, characters = {}}
+    end, GetStorageDestination = function() end}
+    Flux.AcquisitionCosts = {GetIdentity = function(itemLink) return itemLink end, GetSummary = function() end}
+    ns.Clients.GetCraftBagCapacity = function() return 2 end
+    ns.Network = {CanAuctionItem = function(itemID) return itemID == id end}
+    local scans = 0
+    FluxAuctionRestock.ScanLogisticsEquipmentBooks = function(items, callback)
+        assert(#items == 1 and items[1] == id)
+        scans = scans + 1
+        callback({[id] = {itemID = id, complete = true, commodity = true, offers = {{quantity = 10, unitPrice = 50}}}})
+        return true
+    end
+    assert(stockpile.SetPolicy(id, {target = 2, hardCap = 500, sessionCopper = 600, link = link}))
+    assert(logistics.ScanFinishedPurchasePrice(id, link, function(found) assert(found) end, true))
+    local job = assert(logistics.QueueFinishedPurchase(id, 2, link, 100, key))
+    local requirement = job.requirements[1]
+    requirement.remaining, requirement.auctionSpent, requirement.baseline, carried = 1, 50, 1, 1
+    ctx.stock[id] = carried
+    local confirmed = {kind = "auction", index = 1, status = "confirmed", quantity = 1}
+    job.lastAcquisition = confirmed
+    stockpile.RecordPurchase(job, 1, 50)
+
+    assert(ui.OpenAuctionShopping(ctx.house, nil, "stockpile"))
+    local pane = ui.auctionShopping
+    local row = assert(visibleRow(pane, id))
+    local plan = job.planRevision
+    local initialTerms = requirement.maxTotalPrice
+    assert(stockpile.SetPriceCap(stockpile.GetPolicy(id), 0))
+    assert(stockpile.GetPolicy(id).hardCap == nil)
+    assert(row.limit:GetText() == "No max price" and row.action.enabled and scans == 1
+        and #ctx.purchases == 0 and #ctx.requests == 0
+        and requirement.maxTotalPrice == initialTerms and job.planRevision == plan,
+        "an unlimited edit immediately repaints the existing fill without authorizing or looking up any purchase")
+    row.action:Fire("OnClick")
+    assert(ctx.quote and ctx.quote.request.jobId == job.id and ctx.quote.quantity == 1
+        and ctx.quote.request.maxTotalPrice == 550 and ctx.quote.request.maxUnitPrice == 550
+        and requirement.auctionSpent == 50 and requirement.maxTotalPrice == 600
+        and job.lastAcquisition == confirmed and #ctx.purchases == 0 and scans == 1,
+        "Find quotes the existing unpaid quantity using the remaining configured spending budget and preserving paid receipts")
+    ctx.liveOffer = {quantity = 1, totalCopper = 525}
+    ctx:settleQuote("ready")
+    assert(row.action:GetText() == ns.L.shoppingBuyQuantity:format(1))
+    money = 524
+    assert(not ctx.quote.authorize(ctx.quote.request, 1, 525),
+        "spend is still limited by the actual wallet after finding the offer")
+    money = 600
+    row.action:Fire("OnMouseDown", "LeftButton")
+    ctx.liveOffer.totalCopper = 526
+    ctx:settleQuote("ready")
+    row.action:Fire("OnClick")
+    assert(#ctx.purchases == 0, "an unlimited policy still rejects a changed quote during the Buy gesture")
+    ctx.liveOffer.totalCopper = 525
+    ctx:settleQuote("ready")
+    row.action:Fire("OnClick")
+    assert(#ctx.purchases == 1 and ctx.purchases[1].totalCopper == 525 and requirement.auctionSpent == 575,
+        "a new explicit Buy approves the exact live total even if it exceeds the removed unit cap")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local ns, ui = ctx.ns, ctx.ui
+    local logistics = ns.Logistics
+    local fillPolicy, sharedLimit = "stockpile/610/1", 60
+    local jobs = {ctx:accept(611, 3), ctx:accept(611, 4), ctx:accept(612, 1)}
+    local entries, approved = {}, {50, 45, 70}
+    for index, job in ipairs(jobs) do
+        local entry = assert(ns.Queue.GetRequirements(job)[1])
+        entry.procurementKey = tostring(job.id)
+        entry.procurementRecipient = "Fixture crafter"
+        entry.stockpileFillPolicy = fillPolicy
+        entry.craftOrderID = 33
+        entry.kind = "vendor"
+        entries[index] = entry
+    end
+    local function need(entry)
+        local childApproval
+        for index, candidate in ipairs(entries) do
+            if candidate == entry then childApproval = approved[index]; break end
+        end
+        local limit = math.min(sharedLimit, assert(childApproval))
+        return {toBuy = entry.quantity, remaining = entry.quantity, mailUsable = true, vendorPreferred = true,
+            vendorBundleSize = 1, vendorBundlePrice = 4, vendorExactQuantity = true, craftingOrder = true,
+            maxUnitPrice = 4, maxTotalPrice = limit, stockpileSpendingLimit = limit,
+            stockpileRemainingBudget = sharedLimit}
+    end
+    logistics.GetAuctionNeed = need
+    logistics.GetAuctionShoppingEntries = function()
+        local needs = {}
+        for _, entry in ipairs(entries) do needs[entry] = need(entry) end
+        return entries, needs
+    end
+    ctx:open(false)
+    assert(ui.OpenAuctionShopping(ctx.house, nil, "stockpile"))
+    local pane = ui.auctionShopping
+    local function limit(copper) return ns.L.shoppingBudget:format(ns.Pricing.FormatCopper(copper)) end
+    local merged, single = assert(visibleRow(pane, 611)), assert(visibleRow(pane, 612))
+    assert(merged.entry.vendorMerged and merged.limit:GetText() == limit(60)
+        and single.limit:GetText() == limit(60) and pane.budgetText:GetText() == "",
+        "shared craft ceilings are limited once for merged merchant rows and not added again in the list budget")
+    local scans, purchases = #ctx.requests, #ctx.purchases
+    sharedLimit = 31
+    ns:Emit("STOCKPILE_CHANGED", 610)
+    assert(merged.limit:GetText() == limit(31) and single.limit:GetText() == limit(31)
+        and #ctx.requests == scans and #ctx.purchases == purchases,
+        "an output cap edit updates both ingredient rows without preparing a quote")
+    local originalScope = ui.AuctionShoppingScope
+    ui.AuctionShoppingScope = function(entry)
+        if entry and entry.stockpileFillPolicy == fillPolicy then return "crafting" end
+        return originalScope(entry)
+    end
+    assert(ui.OpenAuctionShopping(ctx.house, nil, "crafting"))
+    sharedLimit = 80
+    ns:Emit("STOCKPILE_CHANGED", 610)
+    assert(visibleRow(pane, 611).limit:GetText() == limit(80)
+        and visibleRow(pane, 612).limit:GetText() == limit(70)
+        and #ctx.requests == scans and #ctx.purchases == purchases,
+        "the regular Shopping List also refreshes matching output policy rows without increasing accepted child spend")
+    ctx:close()
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local logistics = ctx.ns.Logistics
+    local direct, material = ctx:accept(610, 3), ctx:accept(611, 2)
+    ctx.ns.Stockpile = {
+        GetPurchasePolicyKey = function(job) return job == direct and "stockpile/610/1" or nil end,
+        ValidatePurchase = function(key) assert(key == nil); return true end,
+    }
+    local getNeed = logistics.GetAuctionNeed
+    logistics.GetAuctionNeed = function(entry, ...)
+        local need = getNeed(entry, ...)
+        if need and entry.job == direct then need.stockpileCanRefresh = true end
+        return need
+    end
+    local getEntries = logistics.GetAuctionShoppingEntries
+    logistics.GetAuctionShoppingEntries = function(...)
+        local entries, needs = getEntries(...)
+        for _, entry in ipairs(entries) do
+            if entry.job == material then entry.stockpileFillPolicy = "stockpile/610/1" end
+        end
+        return entries, needs
+    end
+    ctx:open(false)
+    assert(ctx.ui.OpenAuctionShopping(ctx.house, nil, "stockpile"))
+    local pane = ctx.ui.auctionShopping
+    assert(pane.entries[1].entry.job == direct and pane.reviewAll:IsVisible()
+        and rowAction(pane, 610):GetText() == ctx.ns.L.shoppingFindOffer)
+    pane.reviewAll:Fire("OnClick")
+    ctx.flush()
+    assert(ctx.quote and ctx.quote.request.jobId == material.id and #ctx.requests == 1 and #ctx.purchases == 0,
+        "Review all prepares the other scoped material while the direct Stockpile row waits for its own Find")
+    ctx:close()
+end
+
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    local logistics = ctx.ns.Logistics
+    local itemID, link, key = 610, "item:610", "stockpile/610/1"
+    ctx:open(false)
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", ctx.ns)
+    local stockpile = ctx.ns.Stockpile
+    Flux.AccountInventory = {Snapshot = function() return {items = {}, characters = {}} end}
+    Flux.AcquisitionCosts = {GetIdentity = function(itemLink) return itemLink end, GetSummary = function() end}
+    ctx.ns.Clients.GetCraftBagCapacity = function() return 2 end
+    ctx.ns.Network = ctx.ns.Network or {}
+    ctx.ns.Network.CanAuctionItem = function(id, itemLink)
+        return id == itemID and (itemLink == nil or itemLink == link)
+    end
+    local scans = 0
+    FluxAuctionRestock.ScanLogisticsEquipmentBooks = function(ids, callback)
+        assert(#ids == 1 and ids[1] == itemID)
+        scans = scans + 1
+        callback({[itemID] = {itemID = itemID, complete = true, commodity = true,
+            offers = {{quantity = 12001, unitPrice = 444}}}})
+        return true
+    end
+    assert(stockpile.SetPolicy(itemID, {target = 10, hardCap = 1000, link = link}))
+    assert(logistics.ScanFinishedPurchasePrice(itemID, link, function(found) assert(found) end, true))
+    local job = assert(logistics.QueueFinishedPurchase(itemID, 2, link, 888, key))
+    local requirement = job.requirements[1]
+    requirement.maxUnitPrice = 1000
+    local selected = {jobId = job.id, id = 1, itemID = itemID, planRevision = job.planRevision}
+    assert(ctx.ui.OpenAuctionShopping(ctx.house, selected, "stockpile"))
+    local pane = ctx.ui.auctionShopping
+    local action = rowAction(pane, itemID)
+    assert(logistics.SelectStockpileCheckout(job))
+    ctx.liveOffer = {quantity = 1, totalCopper = 487}
+    ctx:settleQuote("ready")
+    action:Fire("OnClick")
+    ctx.flush()
+    assert(#ctx.purchases == 1 and requirement.auctionSpent == 487 and requirement.auctionAwaiting == 1)
+    local priorRevision = job.planRevision
+    assert(#ctx.requests == 1 and not ctx.quote and action:GetText() == ctx.ns.L.shoppingFindOffer,
+        "an acknowledged partial purchase holds the remaining Stockpile units for explicit Find")
+
+    local dialogs, showPopup, prompt = StaticPopupDialogs, StaticPopup_Show, nil
+    StaticPopupDialogs = {}
+    StaticPopup_Show = function(name, description, _, data)
+        prompt = {dialog = assert(StaticPopupDialogs[name]), data = data, description = description}
+    end
+    local uncertain = {status = "uncertain", kind = "auction", index = 1, quantity = 1,
+        authorized = {quantity = 1, totalCopper = 401}}
+    job.acquisition = uncertain
+    local fallbackJob = {goal = {finishedPurchase = key}, status = "paused", characterKey = job.characterKey}
+    local catalogue = {job = fallbackJob, itemID = itemID, id = 1, quantity = 1, kind = "auction",
+        requirement = {itemID = itemID, kind = "manual", quantity = 1, maxUnitPrice = 467}}
+    logistics.GetAuctionShoppingEntries = function()
+        return {catalogue}, {[catalogue] = {toBuy = 1, maxUnitPrice = 467, maxTotalPrice = 467}}
+    end
+    ctx.ns:Emit("QUEUE_CHANGED")
+    ctx.flush()
+    local selectedRow = assert(visibleRow(pane, itemID))
+    assert(#pane.entries == 1 and pane.entry.job == job and action.enabled and action:GetText() == ctx.ns.L.uncertain
+        and selectedRow.price:GetText() == ctx.ns.Pricing.FormatCopper(401)
+        and pane.primary.action:GetText() == ctx.ns.L.uncertain and #ctx.requests == 1
+        and not pane.search:IsEnabled() and not pane.reviewAll:IsVisible(),
+        "independent recovery replaces the same item catalogue fallback when the queue projection omits its job")
+    action:Fire("OnClick")
+    assert(prompt and prompt.data.action == uncertain and prompt.description:find(ctx.ns.Pricing.FormatCopper(401), 1, true))
+    if prompt.dialog.OnCancel then prompt.dialog.OnCancel(nil, prompt.data) end
+    assert(job.acquisition == uncertain and #ctx.requests == 1 and #ctx.purchases == 1,
+        "Cancel retains the uncertain action and its confirmed incoming unit")
+    local other = {status = "uncertain", kind = "auction", index = 1, quantity = 1}
+    job.acquisition = other
+    prompt.dialog.OnAccept(nil, prompt.data)
+    assert(job.acquisition == other and #ctx.requests == 1, "an older review cannot retire a different attempt")
+    job.acquisition = uncertain
+    pane.primary.action:Fire("OnClick")
+    prompt.dialog.OnAccept(nil, prompt.data)
+    ctx.flush()
+    StaticPopupDialogs, StaticPopup_Show = dialogs, showPopup
+    assert(not job.acquisition and uncertain.stockpileReviewedNotPurchased and requirement.auctionSpent == 487
+        and requirement.auctionAwaiting == 1 and #ctx.requests == 1 and #ctx.purchases == 1
+        and #pane.entries == 1 and pane.entry.job == job and action:GetText() == ctx.ns.L.shoppingFindOffer,
+        "the accepted direct row survives the catalogue fallback after review and awaits explicit Find")
+
+    action:Fire("OnClick")
+    ctx.flush()
+    assert(scans == 1 and #ctx.requests == 2 and #ctx.purchases == 1 and pane.entry.job == job and ctx.quote
+        and ctx.quote.request.jobId == job.id and ctx.quote.request.planRevision == job.planRevision
+        and job.planRevision ~= priorRevision and ctx.quote.quantity == 1
+        and ctx.quote.request.maxTotalPrice == 1000 and requirement.auctionSpent == 487
+        and requirement.auctionAwaiting == 1 and pane.primary.action:GetText() == ctx.ns.L.pending,
+        "the same job prepares its one unpaid unit under the current cap without changing the prior receipt")
+    ctx.liveOffer = {quantity = 1, totalCopper = 475}
+    ctx:settleQuote("ready")
+    assert(action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(1)
+        and pane.primary.action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(1) and #ctx.purchases == 1,
+        "the delayed readiness observer repaints the retained job at its current plan revision")
+    pane.primary.action:Fire("OnClick")
+    ctx.flush()
+    assert(#ctx.purchases == 2 and ctx.purchases[2].jobId == job.id and ctx.purchases[2].totalCopper == 475
+        and requirement.auctionSpent == 962 and requirement.auctionAwaiting == 2,
+        "the remainder is paid only on its own Buy click and keeps the first receipt")
+    ctx:close()
 end
 
 local function runDuringCraft(target, ownerName, professionName)
@@ -1019,6 +1463,167 @@ do
     assert(logistics.ScanFinishedPurchasePrice(610, nil, function(found) checked = found end))
     assert(checked and scans == 1 and logistics.GetObservedAuctionBook(610).offers[1].quantity == 5)
     assert(not logistics.ScanFinishedPurchasePrice(610, nil, function() error("a fresh book should be reused") end))
+    local listing = {itemLink = "item:610:2", seller = "Seller-One", quantity = 5, total = 21}
+    FluxAuctionRestock.ScanLogisticsEquipmentBooks = function(items, callback)
+        assert(#items == 1 and items[1] == 610)
+        callback({[610] = {itemID = 610, complete = true, commodity = false, offers = {
+            {itemLink = "item:610:3", seller = "Seller-Other", quantity = 5, total = 20}, listing,
+        }}})
+        return true
+    end
+    assert(not logistics.QueueFinishedPurchase(610, 5, listing.itemLink, 21, "stockpile/610/1", listing))
+    assert(logistics.ScanFinishedPurchasePrice(610, listing.itemLink, function(found) assert(found) end, true))
+    local rejected = {itemLink = listing.itemLink, seller = "Seller-Other", quantity = 5, total = 21}
+    assert(not logistics.QueueFinishedPurchase(610, 5, listing.itemLink, 21, "stockpile/610/1", rejected))
+    local job, reason = logistics.QueueFinishedPurchase(610, 5, listing.itemLink, 21, "stockpile/610/1", listing)
+    assert(job, tostring(reason))
+    assert(job.goal.stockpileListing.seller == "Seller-One" and job.requirements[1].maxTotalPrice == 21
+        and job.requirements[1].maxUnitPrice == 5 and #ctx.purchases == 0)
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", ctx.ns)
+    local stockpile, historical = ctx.ns.Stockpile, 0
+    Flux.AccountInventory = {Snapshot = function() return {items = {}, characters = {}} end}
+    Flux.AcquisitionCosts = {
+        GetIdentity = function(link) return link end,
+        GetSummary = function() return {remainingCopper = historical} end,
+    }
+    ctx.ns.Clients.GetCraftBagCapacity = function() return 5 end
+    local exactCarried = 2
+    ctx.stock[610] = exactCarried
+    ctx.ns.InventoryAdapter.CraftVariantKey = function(id, link)
+        assert(id == 610 and link == listing.itemLink)
+        return link
+    end
+    ctx.ns.InventoryAdapter.CountVariant = function(id, key)
+        assert(id == 610 and key == listing.itemLink)
+        return exactCarried
+    end
+    assert(stockpile.SetPolicy(610, {target = 10, hardCap = 5, link = listing.itemLink, budget = 30,
+        sessionQuantity = 10, sessionCopper = 30}))
+    local policy = stockpile.GetPolicy(610)
+    assert(stockpile.GetFacts(policy).budget == 9)
+    ctx.mail[610] = 5
+    local unbought = logistics.GetAuctionNeed(ctx.ns.Queue.GetRequirements(job)[1])
+    assert(unbought.toBuy == 5 and unbought.pendingIncoming == 0, "ID-only mail cannot fill an exact listing request")
+    ctx.mail[610] = 0
+    assert(ctx.ui.OpenAuctionShopping(ctx.house, nil, "stockpile"))
+    local pane = ctx.ui.auctionShopping
+    pane.primary.action:Fire("OnClick")
+    local prepared = assert(ctx.quote, "a synchronous Find response starts native preparation in the same click")
+    local request = prepared.request
+    assert(request.jobId == job.id and prepared.quantity == 5
+        and request.exactItemLink == listing.itemLink and request.exactSeller == listing.seller
+        and request.stackSize == 5 and request.stackMaxTotalPrice == 21
+        and request.stockpilePolicy == "stockpile/610/1", "the native request retains the approved policy revision")
+    assert(pane.primary.action:GetText() == ctx.ns.L.pending and #ctx.purchases == 0)
+    ctx.liveListing, ctx.deferConfirmation = listing, true
+    ctx:settleQuote("ready")
+    assert(pane.primary.action:GetText() == ctx.ns.L.shoppingBuyQuantity:format(5)
+        and rowAction(pane, 610):GetText() == ctx.ns.L.shoppingBuyQuantity:format(5) and #ctx.purchases == 0,
+        "asynchronous native readiness repaints a synchronously started checkout")
+    pane.primary.action:Fire("OnClick")
+    ctx.flush()
+    assert(ctx.purchases[1].totalCopper == 21 and stockpile.GetFacts(policy).budget == 9)
+    historical = 21
+    ctx.confirmPurchase()
+    ctx.confirmPurchase()
+    assert(stockpile.GetFacts(policy).budget == 9 and stockpile.GetFacts(policy).need == 5,
+        "the live checkout callback books one confirmed receipt without double charging stock or session budgets")
+    local receipt = job.requirements[1]
+    local observed, unknown = 0, 0
+    Flux.Inventory.Mail.GetObservedVariantCount = function(id, link)
+        assert(id == 610 and link == listing.itemLink)
+        return observed, unknown
+    end
+    local entry = ctx.ns.Queue.GetRequirements(job)[1]
+    ctx.mail[610], unknown = 5, 5
+    local wrong = logistics.GetAuctionNeed(entry)
+    assert(wrong.pendingMail == 0 and wrong.pendingIncoming == 5 and wrong.toBuy == 0,
+        "linkless inbox rows cannot count as observed exact receipts or reopen checkout")
+    observed, unknown = 3, 0
+    local matching = logistics.GetAuctionNeed(entry)
+    assert(matching.pendingMail == 3 and matching.pendingIncoming == 5,
+        "only observed matching variant units count as arrived")
+    ctx.stock[610] = 7
+    ctx:inventoryChanged()
+    assert(receipt.auctionAwaiting == 5 and receipt.remaining == 5,
+        "an unrelated variant cannot satisfy the acknowledged listing")
+    exactCarried, ctx.stock[610] = nil, 8
+    ctx:inventoryChanged()
+    assert(receipt.auctionAwaiting == 5, "missing variant evidence cannot fall back to the total")
+    exactCarried, ctx.stock[610] = 4, 9
+    ctx:inventoryChanged()
+    assert(receipt.auctionAwaiting == 3 and receipt.remaining == 3,
+        "only the increase in the purchased variant settles a partial receipt")
+    ctx:inventoryChanged()
+    assert(receipt.auctionAwaiting == 3, "an unchanged bag observation cannot settle the same units again")
+    exactCarried, ctx.stock[610] = 7, 12
+    ctx:inventoryChanged()
+    assert(receipt.auctionAwaiting == 0 and receipt.remaining == 0 and job.status == "complete",
+        "collecting the rest of the purchased variant closes the listing")
+    local result, lateReply
+    FluxAuctionRestock.ScanLogisticsEquipmentBooks = function(_, callback)
+        lateReply = callback
+        return true
+    end
+    assert(logistics.ScanFinishedPurchasePrice(610, listing.itemLink, function(found, incomplete, why)
+        assert(not found and incomplete and why == "openAH" and not result)
+        result = true
+    end, true))
+    ctx:close()
+    assert(result, "closing the Auction House clears the Stockpile scan state")
+    lateReply({[610] = {itemID = 610, complete = true, commodity = false, offers = {listing}}})
+    assert(not logistics.GetObservedAuctionBook(610, true))
+end
+
+do
+    local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", ctx.ns)
+    Flux.AccountInventory = {Snapshot = function() return {items = {}, characters = {}} end}
+    Flux.AcquisitionCosts = {GetIdentity = function(link) return link end, GetSummary = function() end}
+    assert(ctx.ns.Stockpile.SetPolicy(610, {target = 10, hardCap = 10}))
+    assert(ctx.ns.Stockpile.SetPolicy(611, {target = 10, hardCap = 10}))
+    local craft, stock = ctx:accept(610, 3), ctx:accept(610, 5)
+    stock.goal.finishedPurchase = "stockpile/610/1"
+    local nextStock = ctx:accept(611, 2)
+    nextStock.goal.finishedPurchase = "stockpile/611/1"
+    local pane = assert(ctx:open(false))
+    assert(pane.scope == "crafting" and #pane.entries == 1 and findItem(pane, 610).quantity == 3)
+    assert(pane.title:GetText() == ctx.ns.L.auctionCraftingShopping and #ctx.requests == 0 and #ctx.purchases == 0)
+    assert(ctx.ui.OpenAuctionShopping(ctx.house, nil, "stockpile") and ctx.ui.auctionShopping == pane)
+    assert(pane.scope == "stockpile" and #pane.entries == 2 and findItem(pane, 610).quantity == 5
+        and pane.title:GetText() == ctx.ns.L.auctionStockpileShopping and #ctx.requests == 0 and #ctx.purchases == 0)
+    pane.search:Fire("OnClick")
+    local terms = assert(ctx.searches[1])
+    assert(#terms == 2 and terms[1].quantity == 5 and terms[2].quantity == 2,
+        "the stockpile comparison must not include the crafting order's material")
+    assert(pane.reviewAll:IsVisible() and pane.reviewAll.enabled)
+    pane.reviewAll:Fire("OnClick")
+    assert(ctx.quote and ctx.quote.request.jobId == stock.id and ctx.quote.request.stockpilePolicy == "stockpile/610/1"
+        and #ctx.purchases == 0, "Review all asks for a scoped offer without buying")
+    local selected = {jobId = stock.id, id = 1, itemID = 610, planRevision = stock.planRevision}
+    assert(not ctx.ui.OpenAuctionShopping(ctx.house, selected, "crafting"), "mismatched explicit scope refuses the selection")
+    ctx:settleQuote("ready")
+    local cancelled
+    FluxAuctionRestock.Invalidate = function(reason)
+        assert(reason == "changed" and ctx.quote.request.jobId == stock.id)
+        cancelled, ctx.quote = true, nil
+    end
+    pane.primary.action:Fire("OnMouseDown", "LeftButton")
+    assert(ctx.ui.OpenAuctionShopping(ctx.house))
+    assert(cancelled and not ctx.quote and pane.scope == "crafting" and pane.entry.job == craft and #pane.entries == 1)
+    pane.primary.action:Fire("OnClick")
+    ctx.ns:Emit("ACQUISITION_CHANGED", "auctionPurchased", ctx.ns.Queue.GetRequirements(stock)[1])
+    ctx.ns:Emit("RESTOCK_AUCTION_CHECK", true, nil, stock)
+    ctx.flush()
+    assert(pane.scope == "crafting" and not pane.continueOffers and #ctx.requests == 1 and #ctx.purchases == 0,
+        "a prior scope's press and callbacks cannot act on the newly selected list")
+    pane.reviewAll:Fire("OnClick")
+    assert(ctx.quote and ctx.quote.request.jobId == craft.id and not ctx.quote.request.stockpilePolicy
+        and #ctx.purchases == 0)
+    FluxAuctionRestock.transaction = {}
+    assert(ctx.ui.OpenAuctionShopping(ctx.house, selected) and pane.scope == "stockpile",
+        "an exact Stockpile requirement opens its own shopping list")
+    FluxAuctionRestock.transaction = nil
     ctx:close()
 end
 
@@ -1954,6 +2559,189 @@ end
 
 runEmbeddedShopping("forever", "AuctionHouseFrame", "ProfessionsFrame")
 runEmbeddedShopping("classic", "AuctionFrame", "TradeSkillFrame")
+
+local function runNativeStockpileNavigation(target, auctionName, profession)
+    AuctionHouseFrame, AuctionFrame = nil, nil
+    local ctx = fixture(target, auctionName, profession)
+    local legacy = auctionName == "AuctionFrame"
+    local house = CreateFrame("Frame", nil, UIParent)
+    house:SetSize(800, 538)
+    house.CloseButton = CreateFrame("Button", nil, house)
+    local browse = CreateFrame("Frame", nil, house)
+    local search = CreateFrame("EditBox", nil, house)
+    local tab = CreateFrame("Button", nil, house)
+    local sideWindow = CreateFrame("Frame", nil, UIParent)
+    sideWindow:Hide()
+    local opens, fallbacks, inventoryOpens = 0, 0, 0
+    Flux.AccountInventory = {Open = function()
+        inventoryOpens = inventoryOpens + 1
+        sideWindow:Show()
+        return true
+    end, OpenStockpile = function(item, beside)
+        assert(item == nil and beside == house, "Account Inventory receives the native Auction House as its location reference")
+        opens = opens + 1
+        sideWindow:Show()
+        return true
+    end}
+    local dropdown = FluxBlizzardDropdown
+    FluxBlizzardDropdown = {Create = function(owner)
+        local menu = CreateFrame("Frame", nil, owner)
+        menu.FluxSetText = menu.SetText
+        function menu:FluxSetMenu(entries) self.menu = entries end
+        return menu
+    end}
+    house.TitleText = house:CreateFontString()
+    house.TitleText:SetText("Auction House")
+    ctx.ns.Stockpile = {Open = function(item, host, release)
+        assert(not item and not host and not release, "fallback opens the existing independent editor")
+        fallbacks = fallbacks + 1
+        return true
+    end}
+    if legacy then
+        AuctionFrameBrowse, BrowseName, AuctionFrameTab1 = browse, search, tab
+        tab:SetScript("OnClick", function() browse:Show() end)
+    else
+        local filter = CreateFrame("Button", nil, house)
+        search.left, filter.left = 240, 578
+        search:SetWidth(240)
+        house.SearchBar = {SearchBox = search, FilterButton = filter}
+        house.BrowseResultsFrame, house.BuyTab = browse, tab
+        house.BuyTab.displayMode = {}
+        function house:SetDisplayMode(mode)
+            browse:SetShown(mode == self.BuyTab.displayMode)
+        end
+    end
+    _G[auctionName], ctx.house = house, house
+    _G[profession]:Hide()
+    ctx.events.AUCTION_HOUSE_SHOW:Fire("OnEvent", "AUCTION_HOUSE_SHOW")
+    ctx.flush()
+    local host = assert(ctx.ui.GetNativeAuctionShoppingHost(house))
+    local labels = ctx.ns.L
+    assert(host.stockpile:GetParent() == house and host.stockpileList:GetParent() == house
+        and host.stockpile:IsVisible() and host.stockpileList:IsVisible() and not ctx.ui.auctionShopping
+        and host.stockpile:GetText() == labels.auctionStockpile and host.stockpileList:GetText() == labels.auctionStockpileListButton
+        and host.stockpile.points.TOPLEFT[1] == house and host.stockpile.points.TOPLEFT[3] == 66
+        and host.stockpileList.points.LEFT[1] == host.stockpile
+        and host.stockpile.points.TOPLEFT[3] + host.stockpile:GetWidth() + host.stockpileList:GetWidth() + 4
+            < house:GetWidth() / 2 - house.TitleText:GetStringWidth() / 2,
+        "the native launchers are available before the first purchase and leave the search controls alone")
+    if not legacy then
+        search:SetWidth(270)
+        ctx.flush()
+        assert(host.stockpileList.points.LEFT[1] == host.stockpile and host.toggle.points.RIGHT[1] == house.CloseButton,
+            "the title fallback for Crafting Shopping leaves the Stockpile pair by the portrait")
+        house.TitleText:SetText(("Auctionator "):rep(4))
+        ctx.ui.PositionNativeAuctionShoppingToggle(house, host)
+        assert(not host.stockpile:IsVisible() and host.stockpileMenu:IsVisible(),
+            "a longer Auctionator tab title uses the compact menu without covering the title")
+        house.TitleText:SetText("Auction House")
+        ctx.ui.PositionNativeAuctionShoppingToggle(house, host)
+        assert(host.stockpile:IsVisible() and not host.stockpileMenu:IsVisible())
+    end
+
+    search:SetText("Existing search")
+    host.stockpileList:Fire("OnClick")
+    ctx.flush()
+    local pane = assert(ctx.ui.auctionShopping)
+    assert(pane:IsVisible() and pane:GetParent() == UIParent and pane.scope == "stockpile"
+        and pane.header:IsVisible() and pane.inventory:IsVisible() and search:GetText() == "Existing search"
+        and pane.inventory:GetText() == "Flux Account Inventory"
+        and pane.empty:IsVisible() and pane.empty:GetText() == labels.auctionStockpileShoppingEmpty
+        and host.stockpileList:GetText() == labels.closeAuctionStockpileList
+        and host.toggle:GetText() == labels.auctionShopping,
+        "Stockpile opens as a movable list without resetting the native results")
+    local moves = 0
+    pane.StartMoving = function() moves = moves + 1 end
+    pane.StopMovingOrSizing = function() moves = moves + 1 end
+    pane.header:Fire("OnDragStart")
+    pane:ClearAllPoints()
+    pane:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 120, -220)
+    pane.header:Fire("OnDragStop")
+    ctx.ui.OpenAuctionShopping(house, nil, "stockpile")
+    ctx.flush()
+    assert(moves == 2 and pane.points.TOPLEFT[3] == 120,
+        "refresh keeps the position chosen by dragging the header")
+    pane.inventory:Fire("OnClick")
+    assert(inventoryOpens == 1 and sideWindow:IsVisible() and not pane:IsVisible() and house:IsVisible(),
+        "Flux Account Inventory replaces only the shopping pane")
+    host.stockpileList:Fire("OnClick")
+    host.stockpile:Fire("OnClick")
+    ctx.flush()
+    assert(opens == 1 and fallbacks == 0 and not host.stockpileEditor
+        and sideWindow:GetParent() == UIParent and sideWindow:IsVisible() and pane:IsVisible()
+        and host.stockpile:GetText() == labels.auctionStockpile,
+        "the separate Stockpile editor leaves the shopping pane open")
+    host.stockpile:Fire("OnClick")
+    assert(opens == 2 and sideWindow:IsVisible(), "a repeat click reuses the Account Inventory entry")
+    tab:Fire("OnClick")
+    assert(sideWindow:IsVisible(), "native auction tab navigation leaves the separate viewer open")
+
+    local material = ctx:accept(301, 3)
+    local normal = ctx:accept(300, 6)
+    local shoppingEntries = ctx.ns.Logistics.GetAuctionShoppingEntries
+    ctx.ns.Logistics.GetAuctionShoppingEntries = function(...)
+        local entries, needs = shoppingEntries(...)
+        for _, entry in ipairs(entries) do
+            if entry.job.id == material.id then
+                entry.stockpileFillPolicy = "stockpile/610/1"
+            end
+        end
+        return entries, needs
+    end
+    assert(sideWindow:IsVisible() and ctx.ui.OpenAuctionShopping(house, nil, "stockpile"))
+    ctx.flush()
+    assert(sideWindow:IsVisible() and ctx.ui.auctionShopping == pane and pane.scope == "stockpile"
+        and #pane.entries == 1 and findItem(pane, 301).quantity == 3 and not findItem(pane, 300),
+        "the Stockpile editor opens the same pane with only its accepted craft material work")
+    host.toggle:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and pane.scope == "crafting" and not pane.inventory:IsVisible() and #pane.entries == 1
+        and findItem(pane, 300).entry.job == normal and not findItem(pane, 301),
+        "the existing Crafting toggle switches to its own work without making a second pane")
+    host.stockpileList:Fire("OnClick")
+    ctx.flush()
+    assert(pane:IsVisible() and pane.scope == "stockpile")
+    host.stockpileList:Fire("OnClick")
+    ctx.flush()
+    assert(not pane:IsVisible() and #ctx.requests == 0 and #ctx.purchases == 0,
+        "opening or switching lists does not prepare a quote or purchase")
+
+    house.BuyDialog = CreateFrame("Frame", nil, house)
+    host.stockpile:Fire("OnClick")
+    host.stockpileList:Fire("OnClick")
+    assert(opens == 2 and not pane:IsVisible(), "an open native confirmation keeps its current owner")
+    house.BuyDialog:Hide()
+    house:SetSize(590, 420)
+    ctx.flush()
+    local previousOpens = opens
+    local compact = assert(host.stockpileMenu)
+    local menu = compact.menu()
+    assert(compact:IsVisible() and not host.stockpile:IsVisible() and not host.stockpileList:IsVisible()
+        and menu[1].text == labels.auctionStockpile and menu[2].text == labels.auctionStockpileShopping)
+    menu[2].func()
+    assert(pane:IsVisible() and pane.scope == "stockpile", "the compact launcher exposes the same Stockpile list")
+    menu[1].func()
+    assert(opens == previousOpens + 1 and fallbacks == 0 and sideWindow:IsVisible() and pane:IsVisible(),
+        "compact navigation uses the same side window and leaves the selected Auction House page active")
+    local account = Flux.AccountInventory
+    Flux.AccountInventory = nil
+    menu[1].func()
+    assert(fallbacks == 1 and pane:IsVisible(), "older FluxUI falls back without changing the Auction House page")
+    Flux.AccountInventory = account
+    house:SetSize(800, 538)
+    ctx.flush()
+    host.stockpile:Fire("OnClick")
+    assert(sideWindow:IsVisible() and opens == previousOpens + 2)
+    ctx:close()
+    assert(sideWindow:IsVisible() and not pane:IsVisible(),
+        "the separate viewer remains open while the Auction House closes its own shopping pane")
+    if legacy then AuctionFrameBrowse, BrowseName, AuctionFrameTab1 = nil, nil, nil end
+    FluxBlizzardDropdown = dropdown
+end
+
+runNativeStockpileNavigation("forever", "AuctionHouseFrame", "ProfessionsFrame")
+runNativeStockpileNavigation("retail", "AuctionHouseFrame", "ProfessionsFrame")
+runNativeStockpileNavigation("classic", "AuctionFrame", "TradeSkillFrame")
 do
     AuctionHouseFrame, AuctionFrame = nil, nil
     local ctx = fixture("forever", "AuctionHouseFrame", "ProfessionsFrame")

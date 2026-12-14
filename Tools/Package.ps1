@@ -1,11 +1,12 @@
 param(
     [ValidateSet('retail', 'forever', 'classic', 'anniversary', 'era', 'all')]
-    [string] $Target = 'all'
+    [string] $Target = 'all',
+    [string] $Output
 )
 
 $ErrorActionPreference = 'Stop'
 $workspaceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$distDir = Join-Path $workspaceRoot 'dist'
+$distDir = if ($Output) { [IO.Path]::GetFullPath($Output) } else { Join-Path $workspaceRoot 'dist' }
 $targets = if ($Target -eq 'all') {
     @('retail', 'forever', 'classic', 'anniversary', 'era')
 } else { @($Target) }

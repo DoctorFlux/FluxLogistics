@@ -17,15 +17,13 @@ local function read(recipe, at)
     return catalog and catalog.GetCooldown and catalog.GetCooldown(recipe, at)
 end
 
-local function duration(seconds, compact)
+local function duration(seconds)
     seconds = math.max(0, math.ceil(seconds))
     local days = math.floor(seconds / 86400)
     local hours = math.floor(seconds / 3600) % 24
     local minutes, remainder = math.floor(seconds / 60) % 60, seconds % 60
-    if compact and days > 0 then return L.cooldownShortDays:format(days, hours) end
-    if compact and hours > 0 then return L.cooldownShortHours:format(hours, minutes) end
-    if days > 0 then return L.cooldownDaysClock:format(days, hours, minutes, remainder) end
-    if hours > 0 then return ("%d:%02d:%02d"):format(hours, minutes, remainder) end
+    if days > 0 then return L.cooldownShortDays:format(days, hours) end
+    if hours > 0 then return L.cooldownShortHours:format(hours) end
     return ("%d:%02d"):format(minutes, remainder)
 end
 
@@ -95,7 +93,7 @@ function View.Text(recipe, at, showFullDuration)
         text = L.cooldownChargeCount:format(state.charges or 0, state.maxCharges)
     end
     if state.seconds and state.seconds > 0 then text = L.cooldownNext:format(text, duration(state.seconds)) end
-    if showFullDuration and state.duration then text = L.cooldownFull:format(text, duration(state.duration, true)) end
+    if showFullDuration and state.duration then text = L.cooldownFull:format(text, duration(state.duration)) end
     if state.estimated and state.known then text = L.cooldownRecorded:format(text) end
     return text
 end
@@ -214,7 +212,7 @@ local function updateTile(tile, at)
     local state = record and View.TileState(record.cooldownCandidates, record.cooldownRecipe, at)
     if not state or not at then stopTile(tile); return end
     local charges = state.chargeMode and state.known and tostring(state.charges) or nil
-    local text = state.seconds and duration(state.seconds, true)
+    local text = state.seconds and duration(state.seconds)
         or state.charges == 0 and (state.unknown and "?" or L.cooldownBlockedShort) or nil
     if not (charges or text or state.readyAt) then stopTile(tile); return end
     if not tile.cooldownText then createTileCooldown(tile) end

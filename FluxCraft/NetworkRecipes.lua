@@ -142,6 +142,36 @@ local function sourcesForBuild(records, interface, ownCatalogKey, actor)
     return sources
 end
 
+function NetworkRecipes.GetCharacterProfessions(providerKey, guid)
+    local inventory = FC.NetworkInventory
+    local actor = inventory and inventory.GetActorByProviderKey and inventory.GetActorByProviderKey(providerKey)
+    local interface = currentInterface()
+    if not (actor and actor.scopeVerified == true and interface) then return end
+    for _, source in ipairs(sourcesForBuild(savedCatalog(), interface, currentCatalogKey(), currentActor())) do
+        local savedGUID = source.catalogKey:match("^Player%-%d+%-%x+$")
+        if source.actor.key == actor.key and (not stringValue(guid) or not savedGUID or savedGUID == guid) then
+            local byID, rows = {}, {}
+            local roster, professions = source.build.networkProfessions, source.build.professions
+            for id, name in pairs(type(roster) == "table" and roster or {}) do
+                if positiveInteger(id) and stringValue(name) then byID[id] = {name = name} end
+            end
+            for _, bucket in pairs(type(professions) == "table" and professions or {}) do
+                local id = type(bucket) == "table" and positiveInteger(bucket.id)
+                local name = id and stringValue(bucket.name)
+                if name and (bucket.observed == true or byID[id]) then
+                    local row = byID[id] or {name = name}
+                    local rank, maximum = positiveInteger(bucket.skillRank), positiveInteger(bucket.skillMax)
+                    if rank and maximum and rank <= maximum then row.rank, row.maximum = rank, maximum end
+                    byID[id] = row
+                end
+            end
+            for _, row in pairs(byID) do rows[#rows + 1] = row end
+            table.sort(rows, function(left, right) return left.name < right.name end)
+            return rows
+        end
+    end
+end
+
 local function signature(sources, interface)
     local parts = {tostring(interface)}
     for _, source in ipairs(sources) do

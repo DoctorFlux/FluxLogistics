@@ -75,6 +75,11 @@ local function checkManifest(name, target)
         assert(loadfile(folder .. "/" .. path))
     end
     local init = assert(modules["FluxCraft/Init.lua"])
+    assert(modules["FluxCraft/MailStorageBridge.lua"] == init + 1, "the owner bridge must follow companion initialization")
+    for path in pairs(modules) do
+        assert(not path:match("^FluxCraft/MailStorage") or path == "FluxCraft/MailStorageBridge.lua",
+            "the companion no longer loads a physical Mail Storage implementation")
+    end
     local tools = assert(modules["FluxCraft/ClassicToolRequirements.lua"])
     local stations = assert(modules["FluxCraft/ClassicStationRequirements.lua"])
     local catalog = assert(modules["FluxCraft/Catalog.lua"])

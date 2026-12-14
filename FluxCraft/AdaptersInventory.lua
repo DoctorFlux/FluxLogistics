@@ -97,7 +97,7 @@ function Adapter.Start(callback)
         boundInventory.Unregister(listenerKey)
     end
     boundInventory = inv
-    inv.Register(listenerKey, HandleChange, { tier = "light", regions = { "bags", "bank", "professions", "mail" } })
+    inv.Register(listenerKey, HandleChange, { tier = "light", regions = { "bags", "bank", "warband", "professions", "mail" } })
     local source = type(inv.GetSource) == "function" and inv.GetSource() or "none"
     if newInventory or source ~= lastSource then
         lastSource = source
@@ -201,6 +201,101 @@ function Adapter.CountVariant(itemID, variantKey)
     if Inventory() ~= inv or not current.reliable or current.source ~= status.source
         or current.sourceGeneration ~= status.sourceGeneration or current.bagGeneration ~= status.bagGeneration then return end
     return exact
+end
+
+-- Keep one claim per native purchase, even when several jobs share its units.
+function Adapter.CaptureVendorCost(claim, live, units, copper, before, observation, job, stockpilePolicy)
+    if claim == false then return false end
+    local flux = rawget(_G, "Flux")
+    local costs = flux and flux.AcquisitionCosts
+    if not (costs and costs.RecordAcquisition and costs.NewTransactionID and costs.GetIdentity and costs.GetCurrentOwner and GetServerTime
+        and Adapter.CraftVariantKey and Adapter.CountVariant and wholeCount(copper)) then return false end
+    local identity = costs.GetIdentity(live.itemLink)
+    if claim then
+        if identity ~= claim.identity or live.marketContext ~= claim.market then return false end
+    else
+        local current = Adapter.GetStatus()
+        if not (identity and observation.reliable and observation.source ~= "none" and current.reliable
+            and current.source == observation.source and current.sourceGeneration == observation.sourceGeneration
+            and Adapter.Count(live.itemID) == before) then return false end
+        local variant = Adapter.CraftVariantKey(live.itemID, live.itemLink)
+        local variantBefore = variant and Adapter.CountVariant(live.itemID, variant)
+        local at, owner = GetServerTime(), costs.GetCurrentOwner()
+        if not (wholeCount(variantBefore) and wholeCount(at) and at > 0 and owner) then return false end
+        local id = costs.NewTransactionID()
+        if not id then return false end
+        claim = {id = id, owner = owner, identity = identity, variant = variant, market = live.marketContext,
+            before = before, variantBefore = variantBefore, sourceGeneration = current.sourceGeneration,
+            at = at, job = job, policy = stockpilePolicy, quantity = 0, copper = 0}
+    end
+    claim.quantity, claim.copper = claim.quantity + units, claim.copper + copper
+    return claim
+end
+
+function Adapter.ConfirmVendorCost(claim, itemID, count, status)
+    if claim.recorded or not status.reliable or status.sourceGeneration ~= claim.sourceGeneration
+        or count ~= claim.before + claim.quantity then return end
+    local flux = rawget(_G, "Flux")
+    local costs = flux and flux.AcquisitionCosts
+    local at = GetServerTime and GetServerTime()
+    if not (wholeCount(at) and at >= claim.at and at - claim.at <= 15 and costs and costs.RecordAcquisition
+        and costs.GetCurrentOwner and costs.GetCurrentOwner() == claim.owner
+        and Adapter.CountVariant(itemID, claim.variant) == claim.variantBefore + claim.quantity) then return end
+    claim.recorded = costs.RecordAcquisition({id = claim.id, owner = claim.owner, identity = claim.identity,
+        quantity = claim.quantity, copper = claim.copper, at = claim.at, source = "vendor",
+        market = claim.market, policy = claim.policy, job = claim.job,
+        evidence = "carried-vendor-receipt", confirmed = true}) or nil
+end
+
+-- Verify just the recipe's carried item IDs in one native slot pass.
+function Adapter.CaptureCraftCostStock(itemIDs)
+    local flux = rawget(_G, "Flux")
+    local inv, container, ledger = flux and flux.Inventory, flux and flux.Container, flux and flux.AcquisitionCosts
+    local containers = inv and inv.Containers
+    local status = Status(inv)
+    if not (status.reliable and containers and containers.GetCarriedBagIDs and ledger and ledger.GetIdentity
+        and container and container.GetNumSlots and container.GetItemInfo) then return end
+    local bags = containers.GetCarriedBagIDs()
+    if type(bags) ~= "table" or #bags == 0 then return end
+    local counts, seen = {}, {}
+    for itemID in pairs(itemIDs) do counts[itemID] = {quantity = 0} end
+    for _, bag in ipairs(bags) do
+        if not readable(bag) or type(bag) ~= "number" or bag % 1 ~= 0 or seen[bag] then return end
+        seen[bag] = true
+        local slots = container.GetNumSlots(bag)
+        if not wholeCount(slots) then return end
+        for slot = 1, slots do
+            local info, empty = container.GetItemInfo(bag, slot)
+            if not readable(info) then return end
+            if info then
+                if type(info) ~= "table" or not wholeCount(info.itemID) or info.itemID == 0 then return end
+                local entry = counts[info.itemID]
+                if entry then
+                    local identity, quantity = ledger.GetIdentity(info.hyperlink), info.stackCount
+                    if not identity or tonumber(identity:match("^item:(%d+)")) ~= info.itemID
+                        or not wholeCount(quantity) or quantity == 0 then return end
+                    if not entry.variants and entry.identity and entry.identity ~= identity then
+                        entry.mixed = true
+                        entry.variants = {[entry.identity] = entry.quantity}
+                    end
+                    if entry.variants then
+                        entry.variants[identity] = (entry.variants[identity] or 0) + quantity
+                    end
+                    entry.identity = identity
+                    entry.quantity = entry.quantity + quantity
+                end
+            elseif empty == false then
+                return
+            end
+        end
+    end
+    for itemID, entry in pairs(counts) do
+        if entry.quantity ~= CarriedCount(inv, itemID) then return end
+    end
+    local current = Status(Inventory())
+    if Inventory() ~= inv or not current.reliable or current.source ~= status.source
+        or current.sourceGeneration ~= status.sourceGeneration or current.bagGeneration ~= status.bagGeneration then return end
+    return counts, current
 end
 
 -- Returns a detached map. No direct Syndicator or FluxUI snapshot handles escape.

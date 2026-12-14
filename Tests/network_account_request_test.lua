@@ -117,6 +117,14 @@ local cleared = assert(orders.AdjustAccountStockRequest(cloth, nil, true))
 assert(cleared.cleared == 27 and cleared.quantity == 5 and orders.Get(sent.id).status == "sent",
     "clearing account stock keeps an issued delivery")
 
+local bulk = assert(orders.AdjustAccountStockRequest(cloth, 11))
+assert(bulk.quantity == 16, "incrementing reserves fresh stock alongside the issued mail")
+local reduced = assert(orders.AdjustAccountStockRequest(cloth, -10))
+assert(reduced.removed == 10 and reduced.quantity == 6 and reduced.cleared == nil)
+reduced = assert(orders.AdjustAccountStockRequest(cloth, -10))
+assert(reduced.removed == 1 and reduced.quantity == 5 and orders.Get(sent.id).status == "sent",
+    "subtracting past zero cancels editable stock while preserving the issued delivery")
+
 local ownBank = assert(orders.AdjustStockRequest(leather, "A", "bank", 2))
 available, pending = orders.GetAccountStockRequest(leather)
 assert(available == 15 and pending == 0, "an earlier direct request still limits the source quantity")
@@ -126,6 +134,10 @@ assert(#localPlan.orders == 3 and localPlan.orders[1].id == ownBank.id and local
     and localPlan.orders[2].quantity == 3 and localPlan.orders[2].localRetrieval
     and localPlan.orders[3].sourceKey == "B" and localPlan.orders[3].quantity == 1,
     "local bank and mailbox are independent pickups, and no local bag stock is reserved")
+local direct = assert(orders.AdjustStockRequest(leather, "A", "bank", -1))
+assert(direct.quantity == 3 and direct.removed == 1 and orders.GetRequestedAccountStock()[leather] == 6,
+    "a direct decrease releases the direct portion before touching the pooled reservation")
+assert(orders.AdjustStockRequest(leather, "A", "bank", 1))
 local clearedLocal = assert(orders.AdjustAccountStockRequest(leather, nil, true))
 assert(clearedLocal.cleared == 6 and clearedLocal.quantity == 0 and orders.Get(ownBank.id).quantity == 2
     and orders.Get(ownBank.id).status == "requested",
@@ -216,4 +228,106 @@ assert(not blocked and why == "saved-unavailable" and orders.Get(ownBank.id).qua
     and orders.GetRevision() == revision and not orders.GetRequestedAccountStock()[leather],
     "a failed new-order reservation leaves earlier proposed edits untouched")
 
-print("Account stock requests use the smallest eligible character first and reserve exact quantities")
+do
+    ns.state.db = {}
+    local clock, timers, refreshes = 1000, {}, 0
+    GetServerTime = function() return clock end
+    C_Timer = {After = function(delay, callback) timers[#timers + 1] = {clock + delay, callback} end}
+    ns.NetworkUI = {RefreshPendingCharacterAction = function() refreshes = refreshes + 1 end}
+    assert(loadfile("FluxCraft/NetworkFollowup.lua"))("FluxLogistics", ns)
+    local followup = ns.NetworkFollowup
+    local first = assert(orders.AdjustStockRequest(cloth, "B", "bags", 2))
+    assert(followup.GetAction().expiresAt == 1030 and timers[1][1] == 1030)
+    clock = 1025
+    assert(orders.AdjustAccountStockRequest(leather, 2, false, "bags"))
+    local actions = followup.GetActions()
+    assert(#actions == 2 and actions[1].expiresAt == 1055 and actions[2].expiresAt == 1055,
+        "adding to any request gives the whole stock list the same new reminder deadline")
+    clock = 1030
+    timers[1][2]()
+    assert(refreshes == 0 and #followup.GetActions() == 2, "the previous timer leaves both reminders active")
+    clock = 1055
+    timers[2][2]()
+    assert(refreshes == 1 and #followup.GetActions() == 0, "expiry hides only the Pending reminders")
+    assert(orders.Get(first.id).status == "requested" and orders.GetRequestedStock("B", "bags")[cloth] == 2
+        and orders.GetRequestedAccountStock()[leather] == 2, "both requested quantities survive reminder expiry")
+    clock = 1057
+    assert(orders.AdjustStockRequest(cloth, "B", "bags", 1))
+    actions = followup.GetActions()
+    assert(#actions == 2 and actions[1].expiresAt == 1087 and actions[2].expiresAt == 1087,
+        "increasing an existing request brings the entire list back")
+    clock = 1060
+    assert(orders.AdjustAccountStockRequest(leather, -1))
+    actions = followup.GetActions()
+    assert(#actions == 2 and actions[1].expiresAt == 1087 and actions[2].expiresAt == 1087,
+        "reducing a request leaves the deadline unchanged")
+end
+
+do
+    ns.state.db = {}
+    local clock, timers, refreshes = 2000, {}, 0
+    GetServerTime = function() return clock end
+    C_Timer = {After = function(delay, callback) timers[#timers + 1] = {clock + delay, callback} end}
+    ns.NetworkUI.RefreshPendingCharacterAction = function() refreshes = refreshes + 1 end
+    assert(loadfile("FluxCraft/NetworkFollowup.lua"))("FluxLogistics", ns)
+    local followup = ns.NetworkFollowup
+    local localBank = assert(orders.AdjustStockRequest(leather, "A", "bank", 2))
+    local first = assert(followup.GetAction())
+    assert(first.phase == "retrieve-bank" and first.expiresAt == 2030 and timers[1][1] == 2030,
+        "an own-bank request has a Pending reminder deadline")
+    clock = 2025
+    assert(orders.AdjustStockRequest(cloth, "B", "bags", 1))
+    first = assert(followup.GetAction())
+    assert(first.orderID == localBank.id and first.expiresAt == 2055 and timers[2][1] == 2055,
+        "adding a remote item extends the own-bank reminder")
+    clock = 2030
+    timers[1][2]()
+    assert(refreshes == 0 and followup.GetAction().orderID == localBank.id)
+    clock = 2055
+    timers[2][2]()
+    assert(refreshes == 1 and not followup.GetAction() and not followup.Click(first))
+    assert(orders.Get(localBank.id).status == "requested" and orders.GetRequestedStock("A", "bank")[leather] == 2,
+        "hiding the own-bank reminder preserves the request")
+    clock = 2057
+    assert(orders.AdjustStockRequest(leather, "A", "bank", 1))
+    first = assert(followup.GetAction())
+    assert(first.quantity == 3 and first.expiresAt == 2087,
+        "adding to an expired local reminder brings it back with the original requested quantity")
+end
+
+do
+    ns.state.db = {}
+    local clock = 3000
+    GetServerTime = function() return clock end
+    C_Timer = nil
+    assert(loadfile("FluxCraft/NetworkFollowup.lua"))("FluxLogistics", ns)
+    local followup = ns.NetworkFollowup
+    local first = assert(orders.AdjustStockRequest(cloth, "B", "bags", 4))
+    local journal = ns.state.db.networkOrders
+    local _, partition = next(journal.worlds)
+    local partial = partition.orders[first.id]
+    partial.status, partial.readyAt, partial.receivedQuantity = "ready", 3001, 2
+    partial.mail = {state = "collected", quantity = 2, collectedAt = 3005}
+    clock = 3005
+    local action = assert(followup.GetAction())
+    assert(action.quantity == 2, "the reminder shows only the unfulfilled part")
+
+    clock = 3036
+    assert(not followup.GetAction(), "the old reminder expires")
+    assert(orders.GetRequestedStock("B", "bags")[cloth] == 2, "expiry preserves the unfulfilled quantity")
+    assert(orders.AdjustStockRequest(leather, "B", "bags", 1))
+    local actions = followup.GetActions()
+    assert(#actions == 2 and actions[1].orderID == first.id and actions[1].quantity == 2
+        and actions[1].expiresAt == 3066 and actions[2].expiresAt == 3066,
+        "new stock requests also refresh reminders for partially fulfilled orders")
+
+    clock = 3066
+    local revision = orders.GetRevision()
+    assert(#followup.GetActions() == 0 and orders.GetRevision() == revision)
+    assert(orders.GetRequestedStock("B", "bags")[cloth] == 2
+        and orders.GetRequestedStock("B", "bags")[leather] == 1
+        and orders.Get(first.id).mail.state == "collected",
+        "the shared expiry changes neither request quantities nor the retained mail receipt")
+end
+
+print("Account stock requests reserve exact quantities and retain them after Pending reminders expire")

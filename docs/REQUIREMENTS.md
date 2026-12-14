@@ -1,5 +1,10 @@
 # FluxLogistics Milestone 1 requirements
 
+## Account storage expansion
+
+The 11 December requirements add one FluxUI account inventory and mail owner, companion Stockpile policies, and historical Flowcraft display pricing. The purchase and crafting acceptance contracts remain in effect. Stockpile prepares a bounded commodity quote or an exact indivisible listing through Shopping List. The native purchase action requires current price, quantity, money, budget and bag evidence. The implementation and client gaps are tracked in the [matrix](IMPLEMENTATION_MATRIX.md#11-december-2026-account-inventory-and-storage).
+
+
 The crafting baseline follows the 21 November 2026 FluxLogistics concept.
 
 The goal is to take a desired crafting output through material sourcing, a saved plan, verified crafting and, where requested, delivery. The local milestone follows the current character through that process. Later milestones extend it to other characters and sustained account stock. See the [current requirement status](IMPLEMENTATION_MATRIX.md#current-status) and [account milestone backlog](BACKLOG.md).

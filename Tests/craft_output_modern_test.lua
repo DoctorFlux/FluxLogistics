@@ -810,3 +810,76 @@ do
 end
 
 print("modern craft output and temporary profession buffs passed")
+
+
+do
+    local actor, build = "category-crafter", 120107
+    local chemistry = {id = 9400, learned = true, outputKind = "item", outputItemID = 9401, professionId = 171,
+        professionName = "Alchemy", characterKey = actor, build = build, completeness = "complete",
+        reagents = {{itemID = 9402, quantity = 1}},
+        reagentChoices = {{reagents = {{itemID = 9402, quantity = 1}}}, {reagents = {{itemID = 9403, quantity = 1}}}}}
+    local cloth = {id = "legacy:spell:9404", learned = true, outputKind = "item", outputItemID = 9405,
+        professionId = 197, professionName = "Tailoring", characterKey = actor, build = build, completeness = "complete",
+        reagents = {{itemID = "9402", quantity = 2}}}
+    local water = {id = 9406, learned = true, outputKind = "item", outputItemID = 9407, professionId = 171,
+        characterKey = "another-character", build = build, completeness = "complete"}
+    local cold = {id = 9408, learned = true, outputKind = "item", outputItemID = 9409, professionId = 171,
+        characterKey = actor, build = build, completeness = "partial"}
+    local previousBuild = {id = 9410, learned = true, outputKind = "item", outputItemID = 9411, professionId = 171,
+        characterKey = actor, build = build - 1, completeness = "complete"}
+    local store = {revision = 1, professions = {
+        ["171"] = {id = 171, recipesById = {[chemistry.id] = chemistry, [water.id] = water,
+            [cold.id] = cold, [previousBuild.id] = previousBuild}},
+        ["197"] = {id = 197, recipesById = {[cloth.id] = cloth}},
+    }}
+    local altKey = "other-crafter"
+    local function altRecipe(id, output, characterKey, interface)
+        return {id = id, learned = true, outputKind = "item", outputItemID = output, professionId = 333,
+            professionName = "Enchanting", characterKey = characterKey, build = interface, completeness = "complete"}
+    end
+    local enchant = altRecipe(9412, 9413, altKey, build)
+    enchant.reagents = {{itemID = 9402, quantity = 1}}
+    enchant.reagentChoices = {{reagents = {{itemID = 9414, quantity = 1}}}}
+    local alias = altRecipe(9415, 9416, altKey, build)
+    local foreign = altRecipe(9417, 9418, actor, build)
+    local retired = altRecipe(9419, 9420, altKey, build)
+    retired.learned = false
+    local unobserved = altRecipe(9421, 9422, altKey, build)
+    local obsolete = altRecipe(9423, 9424, altKey, build - 1)
+    local altStore = {professions = {
+        [333] = {observed = true, recipesById = {[enchant.id] = enchant, [alias.id] = alias,
+            [foreign.id] = foreign, [retired.id] = retired}, classicRecipeAliases = {[alias.id] = enchant.id}},
+        [444] = {recipesById = {[unobserved.id] = unobserved}},
+    }}
+    local db = {catalog = {characters = {[actor] = {builds = {[build] = store}},
+        [altKey] = {builds = {[build] = altStore, [build - 1] = {professions = {
+            [333] = {observed = true, recipesById = {[obsolete.id] = obsolete}},
+        }}}},
+    }}}
+    local owner = {L = namespace.L, state = {characterKey = actor, build = build, catalogBuildStore = store, db = db}}
+    assert(loadfile("FluxCraft/Catalog.lua"))("FluxLogistics", owner)
+    local catalog = owner.Catalog
+    local index = catalog.GetStorageProfessionIndex()
+    assert(index == catalog.GetStorageProfessionIndex(), "repeat reads reuse the account index")
+    assert(index[9401][171] == "Alchemy" and index[9402][171] == "Alchemy" and index[9402][197] == "Tailoring")
+    assert(index[9403][171] == "Alchemy" and index[9405][197] == "Tailoring",
+        "alternate reagent choices and verified legacy observations join the same index")
+    assert(index[9407] == nil and index[9409] == nil and index[9411] == nil,
+        "foreign, partial and cross-build evidence cannot supply an association")
+    assert(index[9413][333] == "Enchanting" and index[9414][333] == "Enchanting" and index[9402][333] == "Enchanting",
+        "saved alt observations add outputs, shared reagents and alternate inputs")
+    assert(not index[9416] and not index[9418] and not index[9420] and not index[9422] and not index[9424],
+        "duplicate aliases, misattributed, retired, unobserved and stale interface records are excluded")
+    assert(not catalog.Snapshot().recipesById[enchant.id] and not catalog.Snapshot().byOutput[9413],
+        "storage classification cannot promote an alt recipe into local crafting")
+    assert(altStore.professions[333].recipesById[enchant.id] == enchant and altStore.revision == nil,
+        "reading alt storage evidence does not write into saved recipes")
+    chemistry.learned, store.revision = false, store.revision + 1
+    local refreshed = catalog.GetStorageProfessionIndex()
+    assert(refreshed ~= index and not refreshed[9403] and refreshed[9402][197] == "Tailoring"
+        and refreshed[9402][333] == "Enchanting")
+    db.catalog.characters = {}
+    local replaced = catalog.GetStorageProfessionIndex()
+    assert(replaced ~= refreshed and not replaced[9413] and replaced[9402][197] == "Tailoring",
+        "replacing the saved catalog invalidates alt evidence even when the current character's store is stable")
+end

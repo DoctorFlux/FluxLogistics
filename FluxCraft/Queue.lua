@@ -336,6 +336,7 @@ local function signature(plan, replacementOrderID)
         for _, route in ipairs(routes or {}) do
             parts[#parts + 1] = table.concat({route.kind, route.itemID, route.quantity, route.sourceKey,
                 route.sourceLocation, tostring(route.recipeId)}, ":")
+            if route.requestedIdentity then parts[#parts + 1] = "variant=" .. route.requestedIdentity end
             supplyRoutes(route.dependencies)
             parts[#parts + 1] = "/"
         end
@@ -990,6 +991,14 @@ function Queue.CancelAccountCraft(row)
     return true
 end
 
+local function remainingCraftExecutions(task, actor, activeOnly)
+    if task.actorKey and task.actorKey ~= actor then return 0 end
+    if task.status ~= "in_flight" and task.status ~= "uncertain" and (task.status ~= "pending" or activeOnly) then
+        return 0
+    end
+    return task.remainingExecutions or (task.executions or 0) - (task.completedExecutions or 0)
+end
+
 -- The set belongs to the queue. Consumers may read its numeric item IDs.
 function Queue.GetCraftMaterialIDs()
     local actor = FC.state and FC.state.characterKey
@@ -1009,9 +1018,7 @@ function Queue.GetCraftMaterialIDs()
             or job.status == "running" or job.status == "paused" or job.status == "uncertain") then
             local activeOnly = Queue.IsClearing(job) or job.invalidatedAfterAction
             for _, task in ipairs(job.tasks or {}) do
-                local remaining = task.remainingExecutions or (task.executions or 0) - (task.completedExecutions or 0)
-                if remaining > 0 and (not task.actorKey or task.actorKey == actor)
-                    and (task.status == "in_flight" or task.status == "uncertain" or task.status == "pending" and not activeOnly) then
+                if remainingCraftExecutions(task, actor, activeOnly) > 0 then
                     for _, input in ipairs(task.inputs or {}) do
                         local itemID = tonumber(input.itemID)
                         if itemID and itemID > 0 and itemID < math.huge and itemID % 1 == 0
@@ -1058,6 +1065,42 @@ function Queue.Reserved(exceptJob, batchOrders, exceptOrderID, itemKey)
         end
     end
     return reserved
+end
+
+-- Attribute only existing holds to uncompleted craft inputs.
+function Queue.GetCraftReservations()
+    local committed = {}
+    local actor = FC.state and FC.state.characterKey
+    if not (state and actor) then return committed end
+    local build = tostring(FC.state.build)
+    for _, job in ipairs(Queue.GetOpenJobs()) do
+        if job.characterKey == actor and job.build == build and (job.rootRecipeId or job.outputKind == "enchant")
+            and (job.status == "queued" or job.status == "running" or job.status == "paused" or job.status == "uncertain") then
+            local required = {}
+            local activeOnly = Queue.IsClearing(job) or job.invalidatedAfterAction
+            for _, task in ipairs(job.tasks or {}) do
+                local remaining = remainingCraftExecutions(task, actor, activeOnly)
+                local executions = task.executions or 0
+                if remaining > 0 and executions > 0 then
+                    for _, input in ipairs(task.inputs or {}) do
+                        if input.itemID and input.quantity then
+                            addCount(required, input.itemID, math.floor(input.quantity * math.min(remaining, executions) / executions))
+                        end
+                    end
+                end
+            end
+            for key, quantity in pairs(required) do
+                local held = (job.reservations and job.reservations[key] or 0)
+                    + (job.producedReservations and job.producedReservations[key] or 0)
+                if held > 0 then addCount(committed, key, math.min(held, quantity)) end
+            end
+        end
+    end
+    local orders = FC.NetworkOrders
+    if orders and orders.GetCarriedSupplyHolds then
+        addReservations(committed, orders.GetCarriedSupplyHolds(nil, true))
+    end
+    return committed
 end
 
 function Queue.AvailableCount(itemID, physicalCount, job, exceptOrderID)
@@ -3180,6 +3223,19 @@ local function finishCraft(job, task, completed, outputCount)
     settleAfterCraft(job, task)
 end
 
+local function recordCraftCost(job, task, completed, outputCount)
+    local costs = Flux and Flux.AcquisitionCosts
+    local owner = costs and costs.RecordCraftResult and GetServerTime and costs.GetCurrentOwner()
+    local evidence = task.evidence
+    local receipt = evidence and evidence.costReceipt
+    if not owner or not receipt or receipt.casts ~= completed or not wholeCount(outputCount)
+        or not wholeCount(evidence.beforeOutput) or receipt.quantity ~= outputCount - evidence.beforeOutput then return end
+    local output = receipt.identity and {identity = receipt.identity, quantity = receipt.quantity}
+    costs.RecordCraftResult({id = table.concat({"craft-basis", owner, job.build, job.id, task.taskId,
+        task.completedExecutions or 0}, ":"), at = GetServerTime(), confirmed = true, owner = owner,
+        inputs = receipt.inputs, output = output, job = job.id})
+end
+
 local function finish(job, task, completed, outputCount)
     local evidence = task.evidence
     if isDeliveryFollower(evidence) then return false end
@@ -3191,6 +3247,7 @@ local function finish(job, task, completed, outputCount)
         evidence.afterOutput = outputCount
         evidence.settledExecutions = completed
         task.deliveryBatchReceipt = evidence
+        recordCraftCost(job, task, completed, outputCount)
         local remaining = completed
         for _, member in ipairs(batch) do
             local casts = math.min(member.casts, remaining)
@@ -3204,6 +3261,7 @@ local function finish(job, task, completed, outputCount)
             end
         end
     else
+        recordCraftCost(job, task, completed, outputCount)
         finishCraft(job, task, completed, outputCount)
     end
     changed()
@@ -3502,10 +3560,15 @@ function Queue.ReconcileSavedCraft(job, source, countItem, countVariant)
         or stock.itemID ~= task.outputItemID then return false end
     local witnessed = wholeCount(stock.executions) and stock.executions <= evidence.batch and stock.executions or 0
     local exact = exactSavedRootResult(job, task, evidence)
-    -- A same-source inventory read can corroborate the preserved result after a profession change.
-    -- A provider change can still settle an older complete witness without using new inventory.
-    local closed = not canConfirm and exact and task.blocker == (FC.L or {}).execClosed
-    if (canConfirm or closed) and stock.source == source and type(countItem) == "function"
+    -- A profession change can arrive before the intermediate craft's native result.
+    -- For that case require the fixed output and every reagent to corroborate the same batch size.
+    local closed = task.blocker and task.blocker == (FC.L or {}).execClosed
+    local closedRoot = closed and exact
+    local closedIntermediate = closed and task.recipeId ~= job.rootRecipeId and task.outputItemID ~= job.rootItemID
+        and evidence.dispatch == "process" and evidence.sawCraftEvent == false
+        and (evidence.exactPlayerCastCount or 0) == 0 and (evidence.matchedExecutions or 0) == 0
+        and not evidence.reportedOutput and not evidence.deliveryMembers and not evidence.uncappedYield
+    if (canConfirm or closedRoot or closedIntermediate) and stock.source == source and type(countItem) == "function"
         and not evidence.stockAttributionLost and matchesCraftStockInputs(task, evidence.batch, stock.inputs) then
         local output = countItem(task.outputItemID)
         local made = wholeCount(output) and (output - evidence.beforeOutput) / task.yield
@@ -3514,10 +3577,10 @@ function Queue.ReconcileSavedCraft(job, source, countItem, countVariant)
         -- Exact saved player casts and the full per-craft reagent receipt must agree.
         local movedOutput = made and wholeCount(castCount) and castCount > 0 and castCount <= evidence.batch
             and made < castCount and (evidence.matchedExecutions or 0) <= castCount and isCarriedRoot(job, task)
-        if closed and wholeCount(output) then made = exact
+        if closedRoot and wholeCount(output) then made = closedRoot
         elseif movedOutput then made = castCount end
-        if wholeCount(made) and made > witnessed
-            and made <= evidence.batch and (castCount == made or confirmedCrafts(task, output) == made) then
+        if wholeCount(made) and made > witnessed and made <= evidence.batch
+            and (closedIntermediate or castCount == made or confirmedCrafts(task, output) == made) then
             local corroborated = true
             for itemID, input in pairs(stock.inputs) do
                 local carried = countItem(itemID)
@@ -3753,6 +3816,33 @@ function Queue.CreditAcquisition(job, index, count, physical, externalReceipt, o
         changed()
     end
     return received
+end
+
+function Queue.ReviewStockpileCommodityRemainder(job)
+    local stockpile = FC.Stockpile
+    local terms = stockpile and stockpile.GetCommodityPurchaseTerms and stockpile.GetCommodityPurchaseTerms(job)
+    -- Native commodity search always needs finite bounds even when the policy
+    -- has no maximum price. The reviewed wallet/budget limit supplies them.
+    if not terms or not wholeCount(terms.quantity) or terms.quantity == 0
+        or not wholeCount(terms.maxUnitPrice) or terms.maxUnitPrice == 0
+        or not wholeCount(terms.maxTotalPrice) or terms.maxTotalPrice == 0 then return end
+    local goal, requirement = job.goal, job.requirements[1]
+    local priceRevision = stockpile.GetPurchasePriceRevision(goal.finishedPurchase)
+    local spent = requirement.auctionSpent or 0
+    if priceRevision == nil or not wholeCount(spent) then return end
+    local total = spent + terms.maxTotalPrice
+    if not wholeCount(total) then return end
+    if goal.stockpileQuotePriceRevision ~= priceRevision or not goal.stockpileCommodityReview
+        or goal.stockpileCommodityQuoteQuantity ~= terms.quantity or requirement.auctionNeedsReplan
+        or requirement.maxUnitPrice ~= terms.maxUnitPrice or requirement.maxTotalPrice ~= total then
+        job.planRevision = ("stockpile-quote/%d/%d"):format(job.id, Queue.GetRevision() + 1)
+        goal.stockpileQuotePriceRevision, goal.stockpileCommodityReview = priceRevision, true
+        goal.stockpileCommodityQuoteQuantity = terms.quantity
+        requirement.maxUnitPrice, requirement.maxTotalPrice = terms.maxUnitPrice, total
+        requirement.auctionNeedsReplan = nil
+        changed(true)
+    end
+    return terms
 end
 
 function Queue.CloseAcquisition(job, action)

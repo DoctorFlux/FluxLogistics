@@ -9,6 +9,8 @@ local bagSize, lockBags, genericSendAck = 12, false, false
 local bagStackLimits = { [501] = 20, [502] = 20 }
 local quietInbox, temporaryPickupFailures, nativeMail, portableWire
 local slotCalls, wholeCalls = 0, 0
+local pickupSpeed, nativeDispatches
+local priceStorage, delayStorageBag, delayedAttachment
 local function link(id) return "|cffffffff|Hitem:" .. id .. ":0:0|h[Material]|h|r" end
 local function item(id, count) return { id = id, count = count } end
 local function receive(recipient, mail) table.insert(inboxes[recipient], mail) end
@@ -105,6 +107,7 @@ local function addToBags(attachment)
     end
 end
 function TakeInboxItem(index, slot)
+    if nativeDispatches then nativeDispatches[#nativeDispatches + 1] = {kind = "take", at = monotonic} end
     slotCalls = slotCalls + 1
     if failPickup then emit("MAIL_FAILED"); return end
     if temporaryPickupFailures and temporaryPickupFailures > 0 then
@@ -113,7 +116,8 @@ function TakeInboxItem(index, slot)
         return
     end
     local entry = mail(index)
-    addToBags(entry.items[slot])
+    if delayStorageBag then delayedAttachment = entry.items[slot]
+    else addToBags(entry.items[slot]) end
     entry.items[slot] = nil
     if not next(entry.items) and not nativeMail then table.remove(inboxes[character], index) end
     if not quietInbox then
@@ -163,6 +167,7 @@ function GetSendMailItemLink(slot)
     return draft[slot] and link(draft[slot].id)
 end
 function SendMail(recipient, subject, body)
+    if nativeDispatches then nativeDispatches[#nativeDispatches + 1] = {kind = "send", at = monotonic} end
     assert(body == "", "storage and relay sends leave the native body empty")
     if failSend then emit("MAIL_FAILED"); return end
     sends = sends + 1
@@ -183,10 +188,11 @@ local function login(name)
     local ns = { target = clientScope, enchantingTarget = clientScope, state = { db = db, characterKey = "player-" .. name } }
     function ns:On(event, fn) callbacks[event] = fn end
     function ns:Emit() end
-    assert(loadfile("FluxCraft/Locale.lua"))("FluxLogistics", ns)
-    assert(loadfile("FluxCraft/MailStorageTransfer.lua"))("FluxLogistics", ns)
-    assert(loadfile("FluxCraft/MailStorageRecipients.lua"))("FluxLogistics", ns)
-    assert(loadfile("FluxCraft/MailStoragePacking.lua"))("FluxLogistics", ns)
+    ns.L = {}
+    assert(loadfile("../_FluxUI/Mail/StorageLocale.lua"))("_FluxUI", { MailStorageContext = ns })
+    assert(loadfile("../_FluxUI/Mail/MailStorageTransfer.lua"))("_FluxUI", { MailStorageContext = ns, Flux = {} })
+    assert(loadfile("../_FluxUI/Mail/MailStorageRecipients.lua"))("_FluxUI", { MailStorageContext = ns, Flux = {} })
+    assert(loadfile("../_FluxUI/Mail/MailStoragePacking.lua"))("_FluxUI", { MailStorageContext = ns, Flux = {} })
     if workPlanBuilds then
         local build = ns.MailStoragePacking.BuildMailboxPlan
         ns.MailStoragePacking.BuildMailboxPlan = function(...)
@@ -198,12 +204,33 @@ local function login(name)
             return build(...)
         end
     end
-    assert(loadfile("FluxCraft/MailStorageRelayChoice.lua"))("FluxLogistics", ns)
-    assert(loadfile("FluxCraft/MailStorageEnvelope.lua"))("FluxLogistics", ns)
-    if portableWire then assert(loadfile("FluxCraft/MailStorageWire.lua"))("FluxLogistics", ns) end
-    assert(loadfile("FluxCraft/MailStorage.lua"))("FluxLogistics", ns)
+    assert(loadfile("../_FluxUI/Mail/MailStorageRelayChoice.lua"))("_FluxUI", { MailStorageContext = ns, Flux = {} })
+    assert(loadfile("../_FluxUI/Mail/MailStorageEnvelope.lua"))("_FluxUI", { MailStorageContext = ns, Flux = {} })
+    if portableWire then assert(loadfile("../_FluxUI/Mail/MailStorageWire.lua"))("_FluxUI", { MailStorageContext = ns, Flux = {} }) end
+    local account = { GetCharacters = function()
+        return { { key = "Courier-TestRealm", guid = "player-Courier", roles = { banker = true } } }
+    end }
+    local inventory = { Store = { ResolveAccountRecipient = function(address) return address end } }
+    local last
+    local mail = pickupSpeed and {
+        NotePickup = function() last = monotonic end,
+        GetPickupDelay = function() return last and math.max(0, last + pickupSpeed - monotonic) or 0 end,
+    }
+    local owner = { MailStorageContext = ns, Flux = { AccountInventory = account, Inventory = inventory, Mail = mail } }
+    if priceStorage then
+        local guids = {["player-Smith"] = "Player-1-00000001", ["player-Banker"] = "Player-1-00000002"}
+        UnitGUID = function() return guids["player-" .. character] end
+        inventory.Store.GetSyncDB = function() return db end
+        owner.Flux.Client = {branch = "live"}
+        owner.Flux.Item = {GetInfo = function(id) return "Material", link(id) end}
+        assert(loadfile("../_FluxUI/Inventory/AcquisitionCosts.lua"))("_FluxUI", owner)
+        local costs = owner.Flux.AcquisitionCosts
+        local ownerForGUID = costs.OwnerForGUID
+        costs.OwnerForGUID = function(key) return ownerForGUID(guids[key] or key) end
+    end
+    assert(loadfile("../_FluxUI/Mail/MailStorage.lua"))("_FluxUI", owner)
     callbacks.READY()
-    return ns.MailStorage, ns.MailStorageWire
+    return ns.MailStorage, ns.MailStorageWire, owner.Flux.AcquisitionCosts
 end
 local function openMailbox(frames)
     emit("MAIL_SHOW")
@@ -220,6 +247,11 @@ assert(not smith.Deposit("Other"), "only an account character may receive a stor
 assert(smith.Deposit("Banker"), "deposit includes the native draft's final attachment slot")
 pulse()
 assert(sends == 1 and #inboxes.Banker == 1)
+assert(smith.HasCharacterDependencies({key = "Banker-TestRealm", name = "Banker", realm = "TestRealm"})
+    and smith.HasCharacterDependencies({guid = "player-Smith"})
+    and not smith.HasCharacterDependencies({guid = "player-Stranger"})
+    and not smith.HasCharacterDependencies({key = "Stranger-TestRealm", name = "Stranger", realm = "TestRealm"}),
+    "a sent storage parcel protects its two participants before the receiver opens mail")
 emit("MAIL_CLOSED")
 
 local original = inboxes.Banker[1]
@@ -709,7 +741,7 @@ assert(#contactRoster == 2 and contactRoster[1].name == "Faraway" and not contac
     and contactRoster[2].name == "Courier" and contactRoster[2].eligible
     and contactRoster[2].label == "Courier-TestRealm [Same realm]", "the menu keeps FluxUI's rows, labels and order")
 assert(#smith.Recipients() == 1 and not smith.Deposit("Outsider"))
-assert(smith.DepositSelf(), "an alt already confirmed by FluxUI needs no prior FluxLogistics login")
+assert(smith.DepositSelf(), "an assigned alt already confirmed by FluxUI needs no prior mailbox visit")
 pulse()
 assert(smith.GetRelayActions()[1].alt == "Courier-TestRealm" and not db.mailStorage.characters["player-Courier"])
 emit("MAIL_CLOSED")
@@ -759,9 +791,13 @@ assert(banker.View().entries == storedEntries, "unchanged parcels preserve the b
 local stack = banker.FindCollectibleAttachment(55, 33)
 assert(stack.index == 23 and stack.slot == 5 and stack.count == 33, "crafting finds and verifies one cached stack")
 assert(headers == 201 and attachments == 1201)
+local expiryWake = timers[1]
+assert(#timers == 1 and expiryWake.due > monotonic + 29 * day, "only the parcel expiry can wake the idle mailbox")
 pulse(100)
-assert(headers == 201 and attachments == 1201 and #timers == 0, "an idle mailbox performs no background scans")
+assert(headers == 201 and attachments == 1201 and #timers == 1 and timers[1] == expiryWake,
+    "an idle mailbox performs no background scans or periodic wakes")
 emit("MAIL_CLOSED")
+assert(expiryWake.cancelled, "closing the mailbox cancels the expiry wake")
 
 -- Reproduce the Anniversary account's legacy recipient shape with a delegated overlay.
 clientScope, realmScope = "anniversary", "ExampleRealm"
@@ -833,11 +869,14 @@ end}
 bagSize, bags[1] = 1, item(702, 2)
 local beforeCold, beforeColdSlots = sends, slotCalls
 openMailbox()
-assert(sends == beforeCold and slotCalls == beforeColdSlots and #timers == 0,
-    "unknown merge capacity leaves an otherwise complete returned parcel idle")
+local coldExpiryWake = timers[1]
+assert(sends == beforeCold and slotCalls == beforeColdSlots and #timers == 1
+    and coldExpiryWake.due > monotonic + 29 * day,
+    "unknown merge capacity leaves the returned parcel idle until expiry or matching item data")
 emit("GET_ITEM_INFO_RECEIVED", 703, true)
 emit("GET_ITEM_INFO_RECEIVED", 702, false)
-assert(#timers == 0, "unrelated or failed item data does not wake the blocked transfer")
+assert(#timers == 1 and timers[1] == coldExpiryWake and not coldExpiryWake.cancelled,
+    "unrelated or failed item data leaves the expiry wake unchanged")
 itemDataReady = true
 emit("GET_ITEM_INFO_RECEIVED", 702, true)
 pulse()
@@ -853,6 +892,8 @@ local function seedOilRelay(last)
     clientScope, realmScope = "anniversary", "ExampleRealm"
     db, inboxes = {}, {Smith = {}, Banker = {}}
     login("Banker")
+    openMailbox()
+    emit("MAIL_CLOSED")
     local home = login("Smith")
     openMailbox()
     for slot = 1, 12 do draft[slot] = slot == 12 and last or item(oilID, 1) end
@@ -1049,6 +1090,8 @@ do
     FluxUI_GetMailAlts = nil
     db, inboxes = {}, { Smith = {}, Banker = {} }
     login("Banker")
+    openMailbox()
+    emit("MAIL_CLOSED")
     local home, wire = login("Smith")
     openMailbox()
     draft[1], draft[12] = item(firstItem, 7), item(secondItem, 3)
@@ -1161,4 +1204,161 @@ do
     assert(not sender.SendNormal("Unconfirmed-Elsewhere") and clicks == 1)
 end
 
+for _, speed in ipairs({0, 0.75}) do
+    db, inboxes = {}, {Smith = {}, Banker = {}}
+    SendMailFrame, SendMailNameEditBox, SendMailSubjectEditBox, SendMailBodyEditBox, SendMailMailButton = nil, nil, nil, nil, nil
+    pickupSpeed, AutoLootMailItem = speed, nil
+    login("Banker")
+    openMailbox()
+    emit("MAIL_CLOSED")
+    local sender = login("Smith")
+    openMailbox()
+    draft[1], draft[2] = item(501, 2), item(502, 2)
+    assert(sender.DepositSelf())
+    pulse()
+    emit("MAIL_CLOSED")
+    login("Banker")
+    nativeDispatches = {}
+    openMailbox(24)
+    assert(#nativeDispatches == 3 and nativeDispatches[1].kind == "take"
+        and nativeDispatches[2].kind == "take" and nativeDispatches[3].kind == "send",
+        "the relay issues two verified pickups and one send")
+    for step = 2, #nativeDispatches do
+        assert(nativeDispatches[step].at - nativeDispatches[step - 1].at == math.max(0.25, speed),
+            "relay pickup and forwarding use the configured delay or the next available frame")
+    end
+    nativeDispatches = nil
+    emit("MAIL_CLOSED")
+end
+do
+    db, inboxes = {}, {Smith = {}, Banker = {}}
+    priceStorage, pickupSpeed, portableWire = true, nil, nil
+    login("Banker")
+    local sender, _, costs = login("Smith")
+    local smithOwner, exact = costs.GetCurrentOwner(), costs.GetIdentity(link(501))
+    assert(costs.RecordAcquisition({id = "exact-buy", owner = smithOwner, identity = exact,
+        copper = 7, quantity = 2, at = now, confirmed = true, source = "auction"}))
+    assert(costs.RecordAcquisition({id = "ordinary-buy", owner = smithOwner, identity = "item:501",
+        copper = 13, quantity = 4, at = now, confirmed = true, source = "auction"}))
+    openMailbox()
+    draft[1] = item(501, 5)
+    assert(sender.Deposit("Banker"))
+    pulse(16)
+    emit("MAIL_CLOSED")
+
+    local receiver, _, ledger = login("Banker")
+    openMailbox(16)
+    local bankerOwner = ledger.GetCurrentOwner()
+    local attachment = assert(receiver.FindCollectibleAttachment(501, 5))
+    assert(attachment.storageID and attachment.count == 5)
+    local other = {index = attachment.index, slot = attachment.slot, count = 4, storageID = attachment.storageID}
+    assert(receiver.TakeForSupply(other) == false, "a changed stack cannot dispatch a managed take")
+    delayStorageBag = true
+    assert(receiver.TakeForSupply(attachment), "the supply pickup uses the same native Mail Storage command")
+    pulse(4)
+    assert(receiver.IsBusy() and ledger.GetStockSummary(exact, bankerOwner).known == 0,
+        "an inbox update alone does not award acquisition cost before the bag delta")
+    addToBags(delayedAttachment)
+    delayStorageBag, delayedAttachment = nil, nil
+    emit("BAG_UPDATE_DELAYED")
+    pulse(8)
+    local result = ledger.GetStockSummary(exact, bankerOwner)
+    assert(result.known == 5 and result.remainingCopper == 16,
+        "the automatic pickup preserves matching exact and ordinary lots after evidence settles")
+    assert(ledger.GetStockSummary(exact, smithOwner).remainingCopper == 4)
+    assert(receiver.TakeForSupply(attachment) == false and ledger.GetStockSummary(exact, bankerOwner).known == 5,
+        "a repeated selection cannot transfer a second receipt")
+    emit("MAIL_CLOSED")
+end
+do
+    db, inboxes = {}, {Smith = {}, Banker = {}}
+    portableWire, bagSize, lootLimit, AutoLootMailItem = true, 24, 12, autoLootNative
+    local _, _, altLedger = login("Banker")
+    openMailbox()
+    emit("MAIL_CLOSED")
+    local altOwner = altLedger.GetCurrentOwner()
+    local first, second = altLedger.GetIdentity(link(501)), altLedger.GetIdentity(link(502))
+    assert(altLedger.RecordAcquisition({id = "alt-stock", owner = altOwner, identity = first,
+        quantity = 30, copper = 900, at = now, confirmed = true, source = "auction"}))
+    local sender, wire, costs = login("Smith")
+    local home = costs.GetCurrentOwner()
+    assert(costs.RecordAcquisition({id = "home-stock-first", owner = home, identity = first,
+        quantity = 245, copper = 491, at = now, confirmed = true, source = "auction"}))
+    assert(costs.RecordAcquisition({id = "home-stock-second", owner = home, identity = second,
+        quantity = 240, copper = 721, at = now, confirmed = true, source = "auction"}))
+    openMailbox()
+    for _ = 1, 2 do
+        for slot = 1, 12 do draft[slot] = item(slot <= 6 and 501 or 502, 20) end
+        assert(sender.DepositSelf())
+        pulse(12)
+    end
+    assert(costs.GetSummary(first, home).known == 5 and costs.GetSummary(first, home).remainingCopper == 11
+        and costs.GetSummary(second, home).known == 0 and costs.HasPendingMailTransfer(home),
+        "confirmation reserves only the relayed quantities without exposing them as available stock")
+    emit("MAIL_CLOSED")
+
+    login("Banker")
+    openMailbox(120)
+    assert(#inboxes.Smith == 2 and #inboxes.Banker == 0)
+    for _, envelope in ipairs(inboxes.Smith) do
+        assert(wire.Decode(envelope.subject).kind == "H", "partial-source returns still identify the self relay")
+    end
+    assert(costs.GetSummary(first, altOwner).remainingCopper == 900 and costs.GetSummary(first, home).known == 5,
+        "forwarding keeps the escrow with its original owner")
+    emit("MAIL_CLOSED")
+
+    local receiver, _, finalLedger = login("Smith")
+    openMailbox(20)
+    local renewal
+    for _, entry in ipairs(receiver.View().entries) do
+        if entry.items[1].itemID == 502 then renewal = entry.id end
+    end
+    assert(renewal and receiver.Renew(renewal), "the returned relay parcel can renew before its items are claimed")
+    pulse(16)
+    emit("MAIL_CLOSED")
+    login("Banker")
+    openMailbox(90)
+    emit("MAIL_CLOSED")
+    receiver, _, finalLedger = login("Smith")
+    openMailbox(20)
+    assert(#inboxes.Smith == 2 and receiver.GetParcelTiming(renewal),
+        "renewing a relay delivery preserves the original receipt identity")
+    local function collect(itemID)
+        local attachment = assert(receiver.FindCollectibleAttachment(itemID, 20))
+        assert(receiver.TakeForSupply(attachment))
+        pulse(8)
+        return attachment
+    end
+    local attachment = collect(501)
+    assert(not receiver.TakeForSupply(attachment), "an emptied attachment slot cannot credit the cost twice")
+    assert(finalLedger.GetSummary(first, home).known == 25 and finalLedger.GetSummary(first, altOwner).known == 30)
+    emit("MAIL_CLOSED")
+    local carried = bags
+    receiver, _, finalLedger = login("Smith")
+    bags = carried
+    openMailbox(20)
+    for _ = 2, 12 do collect(501) end
+    for _ = 1, 12 do collect(502) end
+    assert(finalLedger.GetSummary(first, home).known == 245 and finalLedger.GetSummary(first, home).remainingCopper == 491
+        and finalLedger.GetSummary(second, home).known == 240 and finalLedger.GetSummary(second, home).remainingCopper == 721
+        and not finalLedger.HasPendingMailTransfer(home),
+        "all cost and rounding follow two repacked return parcels across reload")
+    assert(finalLedger.GetSummary(first, altOwner).known == 30 and finalLedger.GetSummary(first, altOwner).remainingCopper == 900,
+        "receiving a self relay never debits the alt's identical stock")
+
+    local older = assert(wire.Encode(("%d-991-999991"):format(now), "H", "Banker-TestRealm", "Smith-TestRealm"))
+    receive("Smith", {sender = "Banker", subject = older, expiresAt = now + 30 * day, items = {item(501, 1)}})
+    emit("MAIL_INBOX_UPDATE")
+    pulse(16)
+    collect(501)
+    assert(finalLedger.GetSummary(first, home).known == 245 and finalLedger.GetSummary(first, altOwner).known == 30,
+        "an older or imported relay without local costs neither invents basis nor charges the alt")
+    draft[1], failSend = item(501, 1), true
+    assert(receiver.DepositSelf())
+    pulse(16)
+    failSend = false
+    assert(finalLedger.GetSummary(first, home).remainingCopper == 491 and not finalLedger.HasPendingMailTransfer(home),
+        "a failed native send leaves the original cost available")
+    emit("MAIL_CLOSED")
+end
 print("mail_storage_test passed")

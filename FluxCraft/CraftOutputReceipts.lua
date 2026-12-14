@@ -141,6 +141,22 @@ local function recordSettled(attempt)
     end
 end
 
+local function reconcileSalvageCost(attempt)
+    local stock = attempt.costStock
+    if not (stock and type(attempt.guid) == "string" and attempt.guid ~= "" and ownsSession()) then return end
+    local flux = rawget(_G, "Flux")
+    local costs = flux and flux.AcquisitionCosts
+    if costs ~= stock.ledger or costs.GetCurrentOwner() ~= stock.owner then return end
+    local counts, status = FC.InventoryAdapter.CaptureCraftCostStock(stock.ids)
+    if not (counts and status.source ~= "none" and status.source == stock.source
+        and status.sourceGeneration == stock.sourceGeneration and status.bagGeneration > stock.bagGeneration) then return end
+    local remaining = counts[attempt.inputItemID]
+    if remaining.mixed or (remaining.quantity > 0 and remaining.identity ~= stock.identity)
+        or stock.before - remaining.quantity ~= stock.quantity then return end
+    costs.RecordDisposition({id = "salvage:" .. stock.owner .. ":" .. attempt.guid, owner = stock.owner,
+        identity = stock.identity, quantity = stock.quantity, at = GetServerTime(), confirmed = true, source = "salvage"})
+end
+
 local function settle(attempt)
     if attempt.mode == "classic-variable" then return settleClassicVariable(attempt) end
     if not (attempt.receiptID and attempt.succeeded and (attempt.mode == "classic" or attempt.began)) then return end
@@ -164,6 +180,7 @@ local function settle(attempt)
                 recordVariableTotals(attempt.recipeID, totals, attempt.variableContext)
             else
                 FC.Catalog.RecordSalvageOutput(attempt.recipeID, attempt.inputItemID, attempt.outputs)
+                reconcileSalvageCost(attempt)
             end
         end
         C_Timer.After(resultIdleTime, saveSample)
@@ -395,6 +412,31 @@ function Receipts.GetSalvageSelection(form)
     return info.recipeID, itemID, positive(quantity) and quantity or nil, call(target, "GetItemGUID", target)
 end
 
+local function captureSalvageCost(itemTarget, itemID, quantity)
+    local flux = rawget(_G, "Flux")
+    local costs, inventory = flux and flux.AcquisitionCosts, flux and flux.Inventory
+    local containers, adapter = inventory and inventory.Containers, FC.InventoryAdapter
+    if not (quantity and GetServerTime and costs and costs.RecordDisposition and costs.GetCurrentOwner
+        and costs.GetIdentity and containers and containers.GetCarriedBagIDs and adapter and adapter.CaptureCraftCostStock
+        and readableTable(itemTarget) and call(itemTarget, "IsBagAndSlot", itemTarget) == true) then return end
+    local bag = call(itemTarget, "GetBagAndSlot", itemTarget)
+    local carried
+    for _, carriedBag in ipairs(containers.GetCarriedBagIDs() or {}) do
+        if bag == carriedBag then carried = true; break end
+    end
+    if not carried then return end
+    local owner = costs.GetCurrentOwner()
+    local identity = costs.GetIdentity(call(C_Item, "GetItemLink", itemTarget))
+    if type(owner) ~= "string" or owner == "" or not identity then return end
+    local ids = {[itemID] = true}
+    local counts, status = adapter.CaptureCraftCostStock(ids)
+    if not (counts and status.source ~= "none") then return end
+    local entry = counts[itemID]
+    if entry.mixed or entry.identity ~= identity or entry.quantity < quantity then return end
+    return {ledger = costs, owner = owner, ids = ids, identity = identity, before = entry.quantity, quantity = quantity,
+        source = status.source, sourceGeneration = status.sourceGeneration, bagGeneration = status.bagGeneration}
+end
+
 local function submittedSalvage(spellID, count, itemTarget)
     local overlap, earlyBegin, earlySent = pending, latestBegin, latestSent
     pending, latestBegin, latestSent = nil, nil, nil
@@ -404,11 +446,12 @@ local function submittedSalvage(spellID, count, itemTarget)
     local page = host and host.CraftingPage
     if not (host and host.IsVisible and host:IsVisible() and page and page.IsVisible and page:IsVisible())
         or (Professions and Professions.InLocalCraftingMode and call(Professions, "InLocalCraftingMode") ~= true) then return end
-    local recipeID, inputItemID, _, guid = Receipts.GetSalvageSelection(page.SchematicForm)
+    local recipeID, inputItemID, inputQuantity, guid = Receipts.GetSalvageSelection(page.SchematicForm)
     if recipeID ~= spellID or type(guid) ~= "string" or guid == "" or guid ~= call(C_Item, "GetItemGUID", itemTarget)
         or inputItemID ~= call(C_Item, "GetItemID", itemTarget) then return end
     local attempt = {mode = "salvage", recipeID = spellID, spellID = spellID, inputItemID = inputItemID,
         outputs = {}, rows = {}, began = earlyBegin and earlyBegin.spellID == spellID and GetTime() - earlyBegin.at <= 1}
+    attempt.costStock = captureSalvageCost(itemTarget, inputItemID, inputQuantity)
     if FC.target == "forever" then
         local profile = call(FC.CraftOutputSalvage, "Read", recipeID, inputItemID)
         attempt.comprehension = profile and profile.comprehension ~= nil

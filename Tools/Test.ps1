@@ -1,4 +1,4 @@
-param([string] $Lua = 'lua', [string] $Compiler = 'luac', [switch] $Package)
+param([string] $Lua = 'lua', [string] $Compiler = 'luac', [switch] $Package, [string] $PackageOutput)
 
 $ErrorActionPreference = 'Stop'
 $workspace = Split-Path -Parent $PSScriptRoot
@@ -15,9 +15,10 @@ try {
     }
     Write-Output "$($tests.Count) FluxLogistics desktop suites passed."
     if ($Package) {
-        & (Join-Path $PSScriptRoot 'Package.ps1') -Target all
+        $dist = if ($PackageOutput) { [IO.Path]::GetFullPath($PackageOutput) } else { Join-Path $workspace 'dist' }
+        & (Join-Path $PSScriptRoot 'Package.ps1') -Target all -Output $dist
         foreach ($target in 'retail', 'forever', 'classic', 'anniversary', 'era') {
-            & $Lua Tests/target_load_test.lua "dist/$target/FluxLogistics" $target
+            & $Lua Tests/target_load_test.lua (Join-Path $dist "$target/FluxLogistics") $target
             if ($LASTEXITCODE -ne 0) { throw "Release manifest check failed for $target." }
         }
     }

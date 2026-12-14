@@ -70,6 +70,10 @@ end
 
 local function describe(providerKey, record, current, scope, keyOnly)
     local details = type(record) == "table" and type(record.details) == "table" and record.details or {}
+    local observedClient, observedRegion = publicText(details.client), whole(details.region, 1)
+    if not current and (details.sameAccount == false or details.scopeVerified == false
+        or observedClient and observedClient ~= scope.client
+        or observedRegion and scope.region and observedRegion ~= scope.region) then return end
     local keyName, keyRealm
     if providerKey then
         if scope.regional then keyName, keyRealm = providerKey:match("^(.+)%-(.+)$")
@@ -86,7 +90,7 @@ local function describe(providerKey, record, current, scope, keyOnly)
     if not name or not realm then return end
 
     local trustedRealm = true
-    if scope.regional then
+    if scope.client == "forever" then
         local savedRule = publicText(details.goldRuleset)
         local liveRule = current and scope.getRuleset and publicText(scope.getRuleset())
         local keyRule = keyRealm and rulesets[keyRealm:lower()]
@@ -116,8 +120,8 @@ local function describe(providerKey, record, current, scope, keyOnly)
     if keyOnly then return key, trustedRealm end
     return {key = key, providerKey = providerKey, name = name, realm = realm, realmName = realmName,
         faction = faction, class = class,
-        race = race, sex = sex,
-        client = scope.client, interface = scope.interface, region = scope.region, currentlyActive = current,
+        race = race, sex = sex, selfFound = details.selfFound == true,
+        client = scope.client, interface = scope.interface, region = scope.region or observedRegion, currentlyActive = current,
         scopeVerified = trustedRealm, hidden = isHidden,
         mailRecipient = mailRecipient}, rank
 end
@@ -196,7 +200,9 @@ local function directory(inv, source, store, tick)
     for _, entry in ipairs(storage and storage.Characters and storage.Characters(true) or {}) do
         local key, name, realm = publicText(entry.key), publicText(entry.name), publicText(entry.networkRealm or entry.realm)
         if key and name and realm then
-            local actor = describe(name .. "-" .. realm, nil, false, scope)
+            local details = {faction = entry.faction, selfFound = entry.selfFound, client = entry.client,
+                region = entry.region, sameAccount = entry.sameAccount, scopeVerified = entry.scopeVerified}
+            local actor = describe(name .. "-" .. realm, {details = details}, entry.current == true, scope)
             if actor and actor.scopeVerified then
                 actor.providerKey = nil
                 if not actors[actor.key] then actors[actor.key] = actor end
@@ -219,6 +225,13 @@ function Network.GetActor(key)
     return directory(inv, source, store, clock()).actors[key]
 end
 
+function Network.GetActorByStorageOwner(key)
+    if not publicText(key) then return end
+    local inv, source, store = provider()
+    local roster = directory(inv, source, store, clock())
+    return roster.actors[roster.storageOwners[key]]
+end
+
 function Network.GetActorByProviderKey(fullName)
     if not publicText(fullName) then return end
     local inv, source, store = provider()
@@ -234,6 +247,20 @@ local function itemData(record)
     if id and count then return id, count, link end
 end
 
+-- Use the same identity as Account Inventory and the acquisition ledger.
+function Network.GetItemIdentity(itemID, link)
+    local flux = _G.Flux
+    local costs = flux and flux.AcquisitionCosts
+    local identity = costs and costs.GetIdentity and publicText(link) and costs.GetIdentity(link)
+    if type(identity) == "string" and tonumber(identity:match("^item:(%d+)")) == itemID then return identity end
+end
+
+function Network.GetStockIdentityQuantity(itemID, stock, identity)
+    if identity == nil then return stock.quantity end
+    if stock.variants then return stock.variants[identity] or 0 end
+    return Network.GetItemIdentity(itemID, stock.link) == identity and stock.quantity or 0
+end
+
 local function itemIcon(record)
     local value = record.iconTexture or record.iconFileID or record.icon
     return whole(value, 1) or publicText(value)
@@ -246,12 +273,13 @@ local function addStock(snapshot, id, stock)
     if stock.available then snapshot.availableTotals[id] = (snapshot.availableTotals[id] or 0) + stock.quantity end
 end
 
-local function addContainers(snapshot, actorKey, location, status, containers, getCapacity)
+local function addContainers(snapshot, actorKey, location, status, containers, getCapacity, allowItem)
     if type(containers) ~= "table" then return end
     local amounts, free = {}, 0
     local checkCapacity = status == "live" or status == "cached"
     local known, missing
     local function addItem(record)
+        if allowItem and not allowItem(record) then return end
         local id, count, link = itemData(record)
         if not id then return end
         local bound = record.isBound
@@ -260,10 +288,12 @@ local function addContainers(snapshot, actorKey, location, status, containers, g
         local stock = amounts[key]
         if not stock then
             stock = {itemID = id, isBound = bound, characterKey = actorKey, location = location, status = status,
-                available = status == "live" or status == "cached", quantity = 0}
+                available = status == "live" or status == "cached", quantity = 0, variants = {}}
             amounts[key] = stock
         end
         stock.quantity, stock.link = stock.quantity + count, stock.link or link
+        local identity = link and Network.GetItemIdentity(id, link)
+        if identity then stock.variants[identity] = (stock.variants[identity] or 0) + count end
         stock.quality = stock.quality or whole(record.quality, 0)
         stock.icon = stock.icon or itemIcon(record)
     end
@@ -365,7 +395,7 @@ local function builtinBankGeometry(inv, live)
     end
 end
 
-local function addMail(snapshot, actor, mail, mailbox, mailLive, now, storage)
+local function addMail(snapshot, actor, mail, mailbox, mailLive, now, storage, allowItem)
     if type(mail) ~= "table" then return end
     local observed = {}
     local function add(id, count, link, expires, status, record)
@@ -374,7 +404,8 @@ local function addMail(snapshot, actor, mail, mailbox, mailLive, now, storage)
             quality = whole(record.quality, 0), icon = itemIcon(record)})
     end
     for _, record in ipairs(mail) do
-        local id, count, link = itemData(record)
+        local id, count, link
+        if not allowItem or allowItem(record) then id, count, link = itemData(record) end
         local expires = id and whole(record.expirationTime, 1)
         local pool = id and storage and storage[id]
         if pool and (not expires or not now or expires > now) and not (record.auctionDelivery or record.networkReference) then
@@ -433,15 +464,17 @@ local function addMail(snapshot, actor, mail, mailbox, mailLive, now, storage)
     end
 end
 
-local function addStorageMail(snapshot, roster, now)
+local function addStorageMail(snapshot, roster, now, allowItem)
     local storage = FC.MailStorage
     local seen = {}
     for _, item in ipairs(storage and storage.Inventory and storage.Inventory() or {}) do
         local owner = roster.storageOwners[item.owner]
         local actor = roster.actors[owner]
         local id, count, expires = whole(item.itemID, 1), whole(item.count, 1), whole(item.expiresAt, 1)
-        if actor and actor.scopeVerified and (actor.currentlyActive or not actor.hidden)
-            and id and count and expires and now and expires > now then
+        local mode = not snapshot.exchangeOwners and "ordinary" or snapshot.exchangeOwners and snapshot.exchangeOwners[owner]
+        if mode and actor and actor.scopeVerified and (actor.currentlyActive or not actor.hidden)
+            and id and count and expires and now and expires > now
+            and (mode ~= "account" or allowItem and allowItem(item)) then
             local link = publicText(item.link or item.itemLink)
             local byItem = seen[owner]
             if not byItem then byItem = {}; seen[owner] = byItem end
@@ -474,10 +507,16 @@ end
 -- after the source character withdraws or collects it.
 function Network.GetRequestCarriedCount(order)
     local carried = Network.GetLiveLocationCount(order.sourceKey, "bags", order.itemID)
+    local exact
+    if order.requestedIdentity then
+        exact = Network.GetLiveLocationCount(order.sourceKey, "bags", order.itemID, order.requestedIdentity)
+        if exact == nil then return end
+    end
     local queue = FC.Queue
     if carried ~= nil and queue and queue.AvailableCount then
-        return queue.AvailableCount(order.itemID, carried, nil, order.id)
+        carried = queue.AvailableCount(order.itemID, carried, nil, order.id)
     end
+    if carried ~= nil and exact ~= nil then return math.min(carried, exact) end
     return carried
 end
 
@@ -495,7 +534,8 @@ function Network.GetRequestSupplyLocation(order, remaining)
         local location = stock.location
         if storageLocation[location] and (stock.characterKey == order.sourceKey or location == "warband")
             and (stock.status == "live" or stock.status == "cached") then
-            counts[location] = (counts[location] or 0) + stock.quantity
+            local quantity = Network.GetStockIdentityQuantity(order.itemID, stock, order.requestedIdentity)
+            if quantity > 0 then counts[location] = (counts[location] or 0) + quantity end
         end
     end
     if combined then
@@ -554,7 +594,17 @@ local countOptions = {
     warband = {bags = false, bank = false, warband = true, equipped = false, mail = false, void = false, auctions = false, guild = false},
 }
 
-local function mailboxStock(itemID, needed, storageOnly)
+local function eligibleLocalMail(subject, price, days, gm)
+    return price == 0 and days > 0 and not gm and not subject:match("^FL%-NET%-%d+%-%d+$")
+        and not subject:match("^FL%-DE%-%d+$")
+end
+
+local function pickupLink(index, slot)
+    local link = GetInboxItemLink and GetInboxItemLink(index, slot)
+    if not (issecretvalue and issecretvalue(link)) and type(link) == "string" then return link end
+end
+
+local function mailboxStock(itemID, needed, storageOnly, accepts, identity, includeIdentities)
     local frame = _G.MailFrame
     local visible = frame and (frame.IsVisible or frame.IsShown)
     if not (visible and visible(frame) and GetInboxNumItems and GetInboxHeaderInfo and GetInboxItem) then return end
@@ -564,9 +614,10 @@ local function mailboxStock(itemID, needed, storageOnly)
     local canCollect = storage and storage.CanCollect
     if storageOnly and not canCollect then return end
     local held, chosen, known = itemID and 0 or {}, nil, true
+    local variants = includeIdentities and {counts = {}, unknown = {}}
     for index = 1, rows do
         if not storageOnly or canCollect(index) then
-            local _, _, _, subject, _, cod, days, attachments, _, _, _, _, gm = GetInboxHeaderInfo(index)
+            local _, _, sender, subject, _, cod, days, attachments, _, returned, _, _, gm = GetInboxHeaderInfo(index)
             local name = not (issecretvalue and issecretvalue(subject)) and type(subject) == "string" and subject
             local price, slots = whole(cod, 0), whole(attachments, 0)
             -- Tracked envelopes belong to the original Network order even when
@@ -574,8 +625,7 @@ local function mailboxStock(itemID, needed, storageOnly)
             if not name or price == nil or (issecretvalue and (issecretvalue(days) or issecretvalue(gm)))
                 or type(days) ~= "number" then
                 known = false
-            elseif price == 0 and slots ~= 0 and days > 0 and not gm and not name:match("^FL%-NET%-%d+%-%d+$")
-                and not name:match("^FL%-DE%-%d+$") then
+            elseif slots ~= 0 and eligibleLocalMail(name, price, days, gm) then
                 local verified = 0
                 for slot = 1, ATTACHMENTS_MAX_RECEIVE or 16 do
                     local _, item, _, count = GetInboxItem(index, slot)
@@ -584,11 +634,30 @@ local function mailboxStock(itemID, needed, storageOnly)
                         verified = verified + 1
                         if not itemID then
                             held[item] = (held[item] or 0) + count
+                            if variants then
+                                local exact = Network.GetItemIdentity(item, pickupLink(index, slot))
+                                if exact then
+                                    variants.counts[exact] = (variants.counts[exact] or 0) + count
+                                else
+                                    variants.unknown[item] = true
+                                end
+                            end
                         elseif item == itemID then
-                            held = held + count
-                            if needed and (not chosen or (count <= needed and (chosen.count > needed or count > chosen.count))
-                                or (count > needed and chosen.count > needed and count < chosen.count)) then
-                                chosen = {index = index, slot = slot, count = count}
+                            local link = identity and pickupLink(index, slot)
+                            local exact = identity and Network.GetItemIdentity(item, link)
+                            if identity and not exact then known = false end
+                            if not identity or exact == identity then
+                                held = held + count
+                                if needed and (not chosen or (count <= needed and (chosen.count > needed or count > chosen.count))
+                                    or (count > needed and chosen.count > needed and count < chosen.count))
+                                    and not (issecretvalue and (issecretvalue(sender) or issecretvalue(returned)))
+                                    and type(sender) == "string" then
+                                    link = link or accepts and pickupLink(index, slot)
+                                    if not accepts or (link or not GetInboxItemLink) and accepts(count, link or nil) then
+                                        chosen = {index = index, slot = slot, count = count, itemID = item, sender = sender,
+                                            subject = name, returned = returned == true, link = link or nil}
+                                    end
+                                end
                             end
                         end
                         if slots and verified == slots then break end
@@ -598,7 +667,7 @@ local function mailboxStock(itemID, needed, storageOnly)
             end
         end
     end
-    if known then return held, chosen end
+    if known then return held, chosen, variants end
 end
 
 local function ownsActor(actorKey)
@@ -610,24 +679,51 @@ local function ownsActor(actorKey)
     return actor and actor.scopeVerified and actor.key == actorKey
 end
 
-function Network.GetLocalMailCounts(actorKey)
-    if ownsActor(actorKey) then return (mailboxStock()) end
+function Network.GetLocalMailCounts(actorKey, includeIdentities)
+    if not ownsActor(actorKey) then return end
+    local counts, _, variants = mailboxStock(nil, nil, nil, nil, nil, includeIdentities)
+    return counts, variants
 end
 
-function Network.FindLocalMailAttachment(actorKey, itemID, needed, storageOnly)
+function Network.FindLocalMailAttachment(actorKey, itemID, needed, storageOnly, accepts, identity)
     if not whole(itemID, 1) or not whole(needed, 1) or not ownsActor(actorKey) then return end
     local storage = storageOnly and FC.MailStorage
-    if storage and storage.FindCollectibleAttachment then return storage.FindCollectibleAttachment(itemID, needed) end
-    local _, attachment = mailboxStock(itemID, needed, storageOnly)
+    if storage and storage.FindCollectibleAttachment then
+        local admit = accepts
+        if identity then
+            admit = function(quantity, link)
+                return Network.GetItemIdentity(itemID, link) == identity and (not accepts or accepts(quantity, link))
+            end
+        end
+        return storage.FindCollectibleAttachment(itemID, needed, admit)
+    end
+    local _, attachment = mailboxStock(itemID, needed, storageOnly, accepts, identity)
+    if attachment and not attachment.link and GetInboxItemLink then
+        attachment.link = pickupLink(attachment.index, attachment.slot)
+        if not attachment.link then return end
+    end
     return attachment
+end
+
+function Network.ValidateLocalMailAttachment(attachment)
+    local _, _, sender, subject, _, cod, days, _, _, returned, _, _, gm = GetInboxHeaderInfo(attachment.index)
+    if issecretvalue and (issecretvalue(sender) or issecretvalue(subject) or issecretvalue(days)
+        or issecretvalue(returned) or issecretvalue(gm)) then return false end
+    if sender ~= attachment.sender or subject ~= attachment.subject or (returned == true) ~= attachment.returned
+        or type(days) ~= "number" or not eligibleLocalMail(subject, whole(cod, 0), days, gm) then return false end
+    local _, itemID, _, count = GetInboxItem(attachment.index, attachment.slot)
+    if whole(itemID, 1) ~= attachment.itemID or whole(count, 1) ~= attachment.count then return false end
+    if not GetInboxItemLink then return attachment.link == nil end
+    local link = GetInboxItemLink(attachment.index, attachment.slot)
+    return not (issecretvalue and issecretvalue(link)) and type(link) == "string" and link == attachment.link
 end
 
 -- Check that the selected provider and its region stay coherent around the
 -- count. Local mailbox pickups inspect native attachments, while Network
 -- shipments use their own envelope-specific proof.
-function Network.GetLiveLocationCount(actorKey, location, itemID)
+function Network.GetLiveLocationCount(actorKey, location, itemID, identity)
     if location == "mail" and whole(itemID, 1) then
-        if ownsActor(actorKey) then return (mailboxStock(itemID)) end
+        if ownsActor(actorKey) then return (mailboxStock(itemID, nil, nil, nil, identity)) end
         return
     end
     local opts = countOptions[location]
@@ -639,14 +735,28 @@ function Network.GetLiveLocationCount(actorKey, location, itemID)
     local started = whole(inv.GetSnapshotGeneration(location), 1)
     if not started then return end
     local count = whole(inv.GetCount(itemID, opts), 0)
+    if identity and count and count > 0 then
+        local total, matching, qualified = 0, 0, 0
+        for _, stock in ipairs(Network.Snapshot().byItem[itemID] or {}) do
+            if stock.location == location and stock.status == "live"
+                and (location == "warband" or stock.characterKey == actorKey) then
+                total = total + stock.quantity
+                matching = matching + Network.GetStockIdentityQuantity(itemID, stock, identity)
+                for _, quantity in pairs(stock.variants or {}) do qualified = qualified + quantity end
+            end
+        end
+        -- A missing item link can hide any variant of the same item ID.
+        if total ~= count or qualified ~= total then return end
+        count = matching
+    end
     local currentInv, currentSource, currentStore = provider()
     if currentInv == inv and currentSource == source and currentStore == store
         and inv.GetSnapshotGeneration(location) == started and inv.IsReliable() then return count end
 end
 
-function Network.GetLocalPickupCount(actorKey, location, itemID)
-    local count = Network.GetLiveLocationCount(actorKey, location, itemID)
-    if count ~= nil or location ~= "bags" then return count end
+function Network.GetLocalPickupCount(actorKey, location, itemID, identity)
+    local count = Network.GetLiveLocationCount(actorKey, location, itemID, identity)
+    if count ~= nil or location ~= "bags" or identity ~= nil then return count end
     local owned = ownsActor(actorKey)
     local getCount = C_Item and C_Item.GetItemCount or GetItemCount
     if owned and getCount and whole(itemID, 1) then
@@ -707,16 +817,33 @@ function Network.Snapshot()
         and (not old.snapshot.nextExpiry or now and now < old.snapshot.nextExpiry) then return old.snapshot end
 
     revision = (revision or 0) + 1
-    local snapshot = {characters = roster.characters, byItem = {}, availableTotals = {}, coverage = {}, freeSlots = {},
+    local account = _G.Flux and _G.Flux.AccountInventory
+    local exchange = account and account.CreateExchangePolicy and account.CreateExchangePolicy()
+    local exchangeOwners, characters = exchange and {}, roster.characters
+    if exchange then
+        characters = {}
+        for _, actor in ipairs(roster.characters) do
+            local ordinary, accountBound = exchange(actor)
+            if ordinary or accountBound then
+                exchangeOwners[actor.key] = ordinary and "ordinary" or "account"
+                characters[#characters + 1] = actor
+            end
+        end
+    end
+    local snapshot = {characters = characters, exchangeOwners = exchangeOwners,
+        byItem = {}, availableTotals = {}, coverage = {}, freeSlots = {},
         observedBrowseRows = {},
         provider = source, ready = store ~= nil, revision = revision, warbandSupported = warbandSupported}
-    local storageMail = addStorageMail(snapshot, roster, now)
+    local allowItem = account and account.IsAccountMailableItem
+    local storageMail = addStorageMail(snapshot, roster, now, allowItem)
     local sync = source == "builtin" and builtinCapacityState()
     local currentProvider
     local observedGuilds = {}
-    for _, actor in ipairs(roster.characters) do
+    for _, actor in ipairs(characters) do
         local record = actor.providerKey and store.GetCharacter and store.GetCharacter(actor.providerKey)
-        if record and (actor.currentlyActive or not actor.hidden) then
+        local accountOnly = exchangeOwners and exchangeOwners[actor.key] == "account"
+        local qualifies = accountOnly and allowItem
+        if record and (actor.currentlyActive or not actor.hidden) and (not accountOnly or qualifies) then
             local bankData = type(record.bankTabs) == "table" and next(record.bankTabs) and record.bankTabs or record.bank
             local bagsStatus = actor.stockUnverified and "unknown" or coverage(record.bags, actor.currentlyActive and reliable)
             local bankStatus = actor.stockUnverified and "unknown" or coverage(bankData, actor.currentlyActive and bankLive)
@@ -733,19 +860,21 @@ function Network.Snapshot()
                 end
             end
             local slots = {}
-            slots.bags, slots.bagsPartial = addContainers(snapshot, actor.key, "bags", bagsStatus, record.bags, bagsCapacity)
-            slots.bank, slots.bankPartial = addContainers(snapshot, actor.key, "bank", bankStatus, bankData, bankCapacity)
-            snapshot.freeSlots[actor.key] = slots
+            slots.bags, slots.bagsPartial = addContainers(snapshot, actor.key, "bags", bagsStatus, record.bags, bagsCapacity, qualifies)
+            slots.bank, slots.bankPartial = addContainers(snapshot, actor.key, "bank", bankStatus, bankData, bankCapacity, qualifies)
+            if not accountOnly then snapshot.freeSlots[actor.key] = slots end
             if actor.currentlyActive then currentProvider = actor.providerKey end
-            addMail(snapshot, actor, record.mail, mailbox, mailLive, now, storageMail[actor.key])
+            addMail(snapshot, actor, record.mail, mailbox, mailLive, now, storageMail[actor.key], qualifies)
             local browse = snapshot.observedBrowseRows
-            addObservedBrowseRows(browse, actor.key, "equipped", record.equipped)
-            addObservedBrowseRows(browse, actor.key, "auctions", record.auctions)
+            if not accountOnly then
+                addObservedBrowseRows(browse, actor.key, "equipped", record.equipped)
+                addObservedBrowseRows(browse, actor.key, "auctions", record.auctions)
+            end
             local details = record.details
-            if type(details) == "table" then
+            if not accountOnly and type(details) == "table" then
                 addObservedGuildRows(browse, store, observedGuilds, actor.key, publicText(details.guild))
             end
-            if type(record.void) == "table" then
+            if not accountOnly and type(record.void) == "table" then
                 for _, page in pairs(record.void) do
                     if type(page) == "table" then
                         addObservedBrowseRows(browse, actor.key, "void", page.slots or page)

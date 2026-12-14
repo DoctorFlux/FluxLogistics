@@ -83,6 +83,75 @@ orders.QueueCraft = function(id)
     return byID[id]
 end
 
+do
+    local send = itemOrder(8001, sender, recipient)
+    send.createdAt, send.requestedIdentity = now - 60, "item:700:0:1"
+    local incoming = itemOrder(8002, recipient, sender)
+    incoming.nextActorKey, incoming.status = sender.key, "sent"
+    incoming.mail = {state = "inbox", reference = "FL-NET-8002-1", variant = "item:700:0:2", quantity = 5}
+    local remote = itemOrder(8003, recipient, sender)
+    local expired = itemOrder(8004, sender, sender)
+    expired.createdAt, expired.localRetrieval, expired.sourceLocation = now - 60, true, "mail"
+    options[send.id] = {{identity = "mailbox-first", itemID = 700, quantity = 3, variantKey = send.requestedIdentity}}
+    recipient.mailRecipient = "Recipient-PvE"
+    arrange(send, incoming, remote, expired)
+    assert(#followup.GetMailboxActions() == 0)
+    mailbox = true
+    for _, action in ipairs(followup.GetActions()) do
+        assert(action.orderID ~= expired.id, "expired ordinary requests drop from the temporary reminder")
+    end
+    local rows = followup.GetMailboxActions()
+    assert(#rows == 3 and rows[1].orderID == incoming.id and rows[1].phase == "collect-mail"
+        and rows[1].peerName == "Recipient · PvE")
+    assert(rows[2].orderID == expired.id and rows[2].phase == "retrieve-mail" and not rows[2].expiresAt,
+        "mailbox work remains actionable after reminder expiry")
+    local selected = rows[3]
+    assert(selected.orderID == send.id and selected.phase == "prepare-mail" and selected.quantity == 3
+        and selected.recipient == "Recipient-PvE" and selected.requestedIdentity == send.requestedIdentity,
+        "outgoing mailbox work uses the verified recipient")
+
+    options[send.id][1].identity = "changed-stack"
+    local applied, problem = followup.ClickMailboxAction(selected)
+    assert(not applied and problem == "action-changed" and #staged == 0)
+    options[send.id][1].identity = "mailbox-first"
+    combat = true
+    assert(not followup.ClickMailboxAction(selected) and #staged == 0)
+    combat = false
+    ns.MailStorage = {IsBusy = function() return true end}
+    assert(not followup.ClickMailboxAction(selected) and #staged == 0)
+    ns.MailStorage = nil
+
+    send.status = "ready"
+    send.mail = {state = "staged", liveDraft = true, reference = "FL-NET-8001-1", variant = send.requestedIdentity,
+        quantity = 3}
+    local draftRows = followup.GetMailboxActions()
+    assert(#draftRows == 1 and draftRows[1].orderID == send.id and draftRows[1].phase == "send-mail",
+        "the owned live draft remains the available action")
+    assert(not followup.ClickMailboxAction(rows[1]) and not collected,
+        "a token selected before a competing tracked draft cannot act")
+    send.status, send.mail = "requested", nil
+    assert(followup.ClickMailboxAction(rows[1]) and collected[1] == incoming.id)
+    reject = true
+    local denied, reason = followup.ClickMailboxAction(selected)
+    assert(not denied and reason == "mail-draft-in-use" and not send.mail,
+        "the authoritative native owner can refuse an unrelated draft")
+    reject = false
+    assert(followup.ClickMailboxAction(selected) and send.mail and send.mail.reference == "FL-NET-8001")
+    assert(not followup.ClickMailboxAction(selected), "the accepted native edit invalidates its old token")
+    local many = {}
+    for id = 8100, 8110 do
+        many[#many + 1] = itemOrder(id, sender, recipient)
+        options[id] = {{identity = "mailbox-slot-" .. id, itemID = 700, quantity = 1}}
+    end
+    arrange((table.unpack or unpack)(many))
+    local before = reads
+    assert(#followup.GetMailboxActions() == 8 and reads == before + 8, "the viewport bounds live bag qualification")
+    for id = 8100, 8110 do options[id] = nil end
+    options[send.id], staged, collected, mailbox, recipient.mailRecipient = nil, {}, nil, false, nil
+    reads = 0
+    arrange()
+end
+
 local remoteOrder, order = itemOrder(1, recipient, sender), itemOrder(2, sender, recipient)
 arrange(remoteOrder, order)
 local action = assert(followup.GetAction())
@@ -925,6 +994,8 @@ local ownBankAction = assert(followup.GetAction())
 assert(ownBankAction.phase == "retrieve-bank" and followup.Click(ownBankAction) and moved == 5)
 Flux, ns.NetworkInventory.GetRequestCarriedCount = nil, nil
 
+local selectedMailMatches = true
+ns.NetworkInventory.ValidateLocalMailAttachment = function() return selectedMailMatches end
 local ownMail = itemOrder(1011, sender, sender, 1)
 ownMail.localRetrieval, ownMail.sourceLocation = true, "mail"
 arrange(ownMail)
@@ -933,9 +1004,15 @@ orders.ReconcileStorageRequests = function(location)
     assert(location == "mail")
     if movement then ownMail.status, ownMail.receivedQuantity = "complete", 1 end
 end
-ns.NetworkInventory.FindLocalMailAttachment = function(actorKey, itemID, needed)
+local checkAlternatives, alternative = false, false
+ns.NetworkInventory.FindLocalMailAttachment = function(actorKey, itemID, needed, storageOnly, accepts)
     assert(actorKey == sender.key and itemID == ownMail.itemID and needed == 1)
-    return {index = 3, slot = 2, count = 4}
+    if accepts then
+        checkAlternatives = true
+        assert(not accepts(4, "large") and accepts(1, "small"))
+        if alternative then return {index = 3, slot = 2, count = 1, link = "small"} end
+    end
+    return {index = 2, slot = 2, count = 4, link = "large"}
 end
 C_Timer = {After = function(_, callback) verifyMail[#verifyMail + 1] = callback end}
 TakeInboxItem = function(index, slot)
@@ -946,7 +1023,24 @@ mailbox = false
 local ownMailAction = assert(followup.GetAction())
 assert(ownMailAction.phase == "retrieve-mail" and not followup.Click(ownMailAction) and take == 0)
 mailbox = true
+selectedMailMatches = false
+assert(not followup.Click(ownMailAction) and take == 0, "a changed ordinary selection never reaches native pickup")
+selectedMailMatches = true
+local oldQueue, oldLogistics = ns.Queue, ns.Logistics
+local job = {rootRecipeId = 42, characterKey = sender.key}
+ns.state.characterKey = sender.key
+ns.Queue = {GetJob = function() return job end}
+ns.Logistics = {CanTakeLinkedCraftMail = function(selectedJob, itemID, count, link)
+    assert(selectedJob == job and itemID == ownMail.itemID and link == (count == 4 and "large" or "small"))
+    return count == 1
+end}
+ownMail.linkedJobID = 555
+ownMailAction = assert(followup.GetAction())
+assert(not followup.Click(ownMailAction) and take == 0 and checkAlternatives,
+    "a provider that cannot find a fitting alternative never dispatches the rejected stack")
+alternative = true
 assert(followup.Click(ownMailAction) and take == 1 and ownMail.status == "requested")
+ns.Queue, ns.Logistics, ownMail.linkedJobID, ns.state.characterKey = oldQueue, oldLogistics, nil, nil
 assert(not followup.Click(ownMailAction) and take == 1, "busy native mail never dispatches twice")
 movement = true
 verifyMail[1]()
@@ -961,12 +1055,22 @@ ns.NetworkInventory.GetRequestCarriedCount = function() return availableToSend e
 ns.NetworkInventory.GetRequestSupplyLocation = function() return availableToSend < 9 and "mail" or "bags" end
 ns.NetworkInventory.FindLocalMailAttachment = function(actorKey, itemID, needed, storageOnly)
     assert(actorKey == sender.key and itemID == mixed.itemID and needed == 3 and storageOnly == true)
-    return {index = 3, slot = 2, count = 3}
+    return {index = 3, slot = 2, count = 3, storageID = "mixed-storage"}
 end
 options[mixed.id] = {{identity = "carried-mixed-stock", itemID = mixed.itemID, quantity = 9}}
 local gather = assert(followup.GetAction())
-local storageBusy, hasStorage = true, false
-ns.MailStorage = {IsBusy = function() return storageBusy end, HasCollectibleStock = function() return hasStorage end}
+local storageBusy, hasStorage, supplyWakes, managedTakes = true, false, 0, 0
+ns.MailStorage = {
+    IsBusy = function() return storageBusy end,
+    HasCollectibleStock = function() return hasStorage end,
+    WakeSupplyCollection = function() supplyWakes = supplyWakes + 1 end,
+    TakeForSupply = function(attachment)
+        if attachment.storageID ~= "mixed-storage" then return end
+        managedTakes = managedTakes + 1
+        TakeInboxItem(attachment.index, attachment.slot)
+        return true
+    end,
+}
 assert(not followup.CollectStorageSupply() and take == 1, "an active storage operation owns the mailbox")
 storageBusy = false
 local getOpen = orders.GetOpen
@@ -977,7 +1081,11 @@ orders.GetStorageSupplyCandidates = function(active)
     assert(active.key == sender.key)
     return {mixed}, orders.GetRevision()
 end
-assert(gather.phase == "retrieve-mail" and followup.CollectStorageSupply() and take == 2
+local managedPickup = ns.MailStorage.TakeForSupply
+ns.MailStorage.TakeForSupply = function() return nil end
+assert(not followup.CollectStorageSupply() and take == 1, "an unqualified managed selection never falls back to native pickup")
+ns.MailStorage.TakeForSupply = managedPickup
+assert(gather.phase == "retrieve-mail" and followup.CollectStorageSupply() and take == 2 and managedTakes == 1
     and mixed.status == "requested" and not mixed.receivedQuantity,
     "a mixed account source automatically collects its requested storage materials before creating outgoing mail")
 assert(followup.IsLocalMailPickupPending() and followup.CollectStorageSupply() and take == 2,
@@ -985,8 +1093,8 @@ assert(followup.IsLocalMailPickupPending() and followup.CollectStorageSupply() a
 availableToSend = 9
 verifyMail[1]()
 orders.GetOpen, orders.GetStorageSupplyCandidates = getOpen, nil
-assert(not followup.IsLocalMailPickupPending() and followup.GetAction().phase == "prepare-mail",
-    "the account request proceeds after the verified source pickup")
+assert(not followup.IsLocalMailPickupPending() and followup.GetAction().phase == "prepare-mail" and supplyWakes == 1,
+    "the verified source pickup wakes storage immediately and releases the account request")
 ns.MailStorage = nil
 do
     local oldNetwork, oldTake = ns.Network, TakeInboxItem
@@ -1211,6 +1319,27 @@ do
         "a live pickup holds control without rescanning the previous envelope candidates")
     followup.AutoCollectAtMailbox(true)
     C_Mail = previousMail
+
+    local paced = inbound(1199)
+    paced.mail.state = "inbox"
+    arrange(paced)
+    local previousFlux, delay = Flux, 0.75
+    Flux = {Mail = {GetPickupDelay = function() return delay end}}
+    wakes, pickups = {}, 0
+    orders.CollectMail = function(id)
+        assert(id == paced.id and delay == 0)
+        paced.mail.collectingAt = now
+        pickups = pickups + 1
+        return true
+    end
+    assert(not followup.AutoCollectAtMailbox() and not followup.AutoCollectAtMailbox())
+    assert(#wakes == 1 and wakes[1][1] == 0.75 and pickups == 0,
+        "an opening-speed wait coalesces repeated updates without consuming retry attempts")
+    delay = 0
+    wakes[1][2]()
+    assert(pickups == 1, "the paced shipment pickup runs as soon as the delay clears")
+    followup.AutoCollectAtMailbox(true)
+    Flux = previousFlux
 end
 
 do
@@ -1450,6 +1579,128 @@ do
         assert(legacy.id == fallback.id and (not legacy.mail or legacy.mail.reference == fallback.mail.reference),
             "legacy tie order keeps its full projection")
     end
+end
+
+do
+    active, mailbox, combat = sender, true, false
+    local oldRecipient = recipient.mailRecipient
+    recipient.mailRecipient = "Recipient"
+    local openWave = itemOrder(2000, sender, recipient, 190)
+    openWave.sourceLocation, openWave.accountQuantity = "mail", 190
+    local prepared, free, stacks = 0, 7, {}
+    ns.Clients = {GetGenericFreeSlots = function() return free end}
+    ns.Procurement = nil
+    ns.MailStorage = {Recipients = function()
+        return {{name = "Recipient", eligible = true, sameAccount = true}}
+    end}
+    ns.NetworkInventory.GetRequestSupplyLocation = function() return "mail" end
+    ns.NetworkInventory.GetRequestCarriedCount = function() return #stacks * 5 end
+    ns.NetworkInventory.FindLocalMailAttachment = function() end
+    orders.GetMailOptions = function(id)
+        assert(id == openWave.id)
+        return stacks
+    end
+    orders.GetMailAttachmentLimit = function() return 12 end
+    orders.PrepareTrackedMail = function(id, identity)
+        assert(id == openWave.id and identity == stacks[1].identity)
+        prepared = prepared + 1
+        openWave.status = "ready"
+        openWave.mail = {state = "staged", quantity = 5, identity = identity, reference = "FL-NET-2000-1"}
+        revision = revision + 1
+        return openWave
+    end
+    orders.SendPreparedMail = nil
+    arrange(openWave)
+    for n = 1, 11 do stacks[n] = {identity = "mail-wave-" .. n, itemID = openWave.itemID, quantity = 5} end
+    assert(not followup.AutoStageAtMailbox() and prepared == 0,
+        "an ordinary stock request fills its next envelope while space remains")
+    stacks[12] = {identity = "mail-wave-12", itemID = openWave.itemID, quantity = 5}
+    assert(followup.AutoStageAtMailbox() and prepared == 1,
+        "the full envelope stages immediately with 130 requested units still in the mailbox")
+    openWave.status, openWave.mail, free, stacks[12] = "requested", nil, 0, nil
+    arrange(openWave)
+    assert(followup.AutoStageAtMailbox() and prepared == 2,
+        "a cramped bag can send the carried partial wave to reopen intake")
+    recipient.mailRecipient = oldRecipient
+end
+
+do
+    active, mailbox, combat = sender, true, false
+    followup.AutoStageAtMailbox(true)
+    local wanted, alternate = "item:700:0:1", "item:700:0:2"
+    GetServerTime = function() return now end
+    orders.GetStockHandoffAt = function() return now end
+    local exact = itemOrder(10201, sender, sender, 2)
+    exact.localRetrieval, exact.sourceLocation, exact.requestedIdentity = true, "mail", wanted
+    arrange(exact)
+    local selected, takes = alternate, 0
+    orders.ReconcileStorageRequests = function(location) assert(location == "mail") end
+    ns.NetworkInventory.GetLocalPickupCount = function(actorKey, location, itemID, requestedIdentity)
+        assert(actorKey == sender.key and location == "bags" and itemID == exact.itemID and requestedIdentity == wanted)
+        return 0
+    end
+    ns.NetworkInventory.FindLocalMailAttachment = function(actorKey, itemID, quantity, storageOnly, accepts, requestedIdentity)
+        assert(actorKey == sender.key and itemID == exact.itemID and quantity == 2
+            and not storageOnly and not accepts and requestedIdentity == wanted)
+        return {index = 2, slot = 4, count = 2, link = selected}
+    end
+    ns.NetworkInventory.ValidateLocalMailAttachment = function(attachment) return attachment.link == wanted end
+    GetInboxItemLink = function() return selected end
+    TakeInboxItem = function(row, slot) assert(row == 2 and slot == 4); takes = takes + 1 end
+    C_Timer = {After = function() end}
+    Flux = {AcquisitionCosts = {GetIdentity = function(link) return link end}}
+    local action = assert(followup.GetAction())
+    assert(action.phase == "retrieve-mail" and action.requestedIdentity == wanted)
+    assert(not followup.Click(action) and takes == 0, "an ID-only companion result cannot collect a different variant")
+    selected = nil
+    assert(not followup.Click(action) and takes == 0, "a linkless record cannot be collected for an exact request")
+    selected = wanted
+    exact.requestedIdentity = alternate
+    assert(not followup.Click(action) and takes == 0, "a stale action cannot collect a different requested variant")
+    exact.requestedIdentity = wanted
+    assert(followup.Click(action) and takes == 1, "the exact attachment is dispatched once")
+    followup.AutoStageAtMailbox(true)
+    local stored = 0
+    ns.MailStorage = {TakeForSupply = function(attachment)
+        assert(attachment.identity == wanted and attachment.link == wanted)
+        stored = stored + 1
+        return true
+    end}
+    assert(followup.Click(action) and stored == 1 and takes == 1,
+        "a managed parcel discovered in ordinary mail receives the exact identity at execution")
+    ns.MailStorage = nil
+    followup.AutoStageAtMailbox(true)
+
+    exact.sourceLocation = "bank"
+    arrange(exact)
+    orders.ReconcileStorageRequests = function(location) assert(location == "bank") end
+    ns.NetworkInventory.GetLocalPickupCount = function(_, _, itemID, requestedIdentity)
+        assert(itemID == exact.itemID and requestedIdentity == wanted)
+        return 2
+    end
+    Flux.Inventory = {IsBankLive = function() return true end}
+    local moves, offeredIdentity = 0, nil
+    Flux.RestockPolicy = {
+        GetActor = function() return "native-sender" end,
+        GetAcquisitions = function(itemID, actorKey, requestedIdentity)
+            assert(itemID == exact.itemID and actorKey == "native-sender" and requestedIdentity == wanted)
+            return {{kind = "bank", itemID = itemID, actorKey = actorKey, qualified = true, unit = "item",
+                bundleSize = 1, bundlePrice = 0, availableUnits = 2, requestedIdentity = offeredIdentity}}
+        end,
+        ExecuteAcquisition = function(offer, units, validate)
+            offer.requestedIdentity = alternate
+            assert(not validate(offer, units), "revalidate the exact restriction at physical dispatch")
+            offer.requestedIdentity = wanted
+            assert(validate(offer, units))
+            moves = moves + 1
+            return true
+        end,
+    }
+    action = assert(followup.GetAction())
+    assert(action.phase == "retrieve-bank" and not followup.Click(action) and moves == 0,
+        "an older ID-only bank owner cannot issue an exact-variant withdrawal")
+    offeredIdentity = wanted
+    assert(followup.Click(action) and moves == 1)
 end
 
 print("Network sender and receiver follow-up, native draft ownership and exact mailbox actions passed")

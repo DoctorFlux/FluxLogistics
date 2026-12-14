@@ -24,12 +24,17 @@ local function fixture()
             nil, nil, nil, scene.instanceServerID
     end
     local addon = {}
-    local chunk = assert(loadfile("FluxCraft/MailStorageRelayChoice.lua"))
-    setfenv(chunk, env)("FluxLogistics", addon)
+    local chunk = assert(loadfile("../_FluxUI/Mail/MailStorageRelayChoice.lua"))
+    setfenv(chunk, env)("_FluxUI", { MailStorageContext = addon })
     return addon.MailStorageRelayChoice, scene, env
 end
 
 local choice, scene, env = fixture()
+local function chooseAssigned(choice, rows, characters, locations, requiredStacks)
+    local roles = { favorite = true }
+    return choice.Choose(rows, characters, locations, requiredStacks, function() return roles end)
+end
+
 local mailboxLocations = {}
 local characters = {one = {}, two = {}, otherMap = {}, otherInstance = {}}
 local rows = {
@@ -63,14 +68,14 @@ choice.RecordLogin(characters.otherInstance, 500)
 choice.RecordLogout(characters.otherInstance, false, 501)
 
 local reads = scene.coordinateReads
-assert(choice.Choose(rows, characters, mailboxLocations) == rows[4],
+assert(chooseAssigned(choice, rows, characters, mailboxLocations) == rows[4],
     "distance uses world yards on matching maps and instances instead of normalized deltas or recency")
 assert(scene.coordinateReads == reads, "choosing a relay uses persisted observations only")
 
 choice.RecordLogout(characters.otherInstance, true, 502)
-assert(choice.Choose(rows, characters, mailboxLocations) == rows[2], "a confirmed mailbox takes priority")
+assert(chooseAssigned(choice, rows, characters, mailboxLocations) == rows[2], "a confirmed mailbox takes priority")
 rows[2].eligible = false
-assert(choice.Choose(rows, characters, mailboxLocations) == rows[4], "ineligible characters cannot be selected")
+assert(chooseAssigned(choice, rows, characters, mailboxLocations) == rows[4], "ineligible characters cannot be selected")
 rows[2].eligible = true
 
 env.C_Map = false
@@ -87,16 +92,16 @@ choice.RecordMailbox(characters.one, mailboxLocations, 11)
 choice.RecordMailbox(characters.two, mailboxLocations, 12)
 choice.RecordLogout(characters.one, false, 510)
 choice.RecordLogout(characters.two, false, 510)
-assert(choice.Choose({rows[3], rows[4]}, characters, mailboxLocations) == rows[4],
+assert(chooseAssigned(choice, {rows[3], rows[4]}, characters, mailboxLocations) == rows[4],
     "mailbox visit time breaks unmeasured distance ties before login recency")
 choice.RecordMailbox(characters.one, mailboxLocations, 12)
 choice.RecordLogout(characters.one, false, 511)
-assert(choice.Choose({rows[4], rows[3]}, characters, mailboxLocations) == rows[3],
+assert(chooseAssigned(choice, {rows[4], rows[3]}, characters, mailboxLocations) == rows[3],
     "last login breaks an equal visit time")
 choice.RecordLogin(characters.two, 300)
-assert(choice.Choose({rows[4], rows[3]}, characters, mailboxLocations) == rows[4],
+assert(chooseAssigned(choice, {rows[4], rows[3]}, characters, mailboxLocations) == rows[4],
     "original eligible order breaks a complete tie")
-assert(choice.Choose({{key = "one", eligible = false}}, characters, mailboxLocations) == nil)
+assert(chooseAssigned(choice, {{key = "one", eligible = false}}, characters, mailboxLocations) == nil)
 
 local bounded, boundedScene, boundedEnv = fixture()
 local learned = {}
@@ -131,7 +136,7 @@ instanceScene.x = 0.52
 instanced.RecordLogout(instanceCharacters.same, false, 401)
 instanceScene.x, instanceScene.instanceServerID = 0.5, 654
 instanced.RecordLogout(instanceCharacters.different, false, 402)
-assert(instanced.Choose({{key = "different"}, {key = "same"}}, instanceCharacters, instanceMailboxes).key == "same",
+assert(chooseAssigned(instanced, {{key = "different"}, {key = "same"}}, instanceCharacters, instanceMailboxes).key == "same",
     "identical map layouts in different server instances are independent")
 
 local capacity, capacityScene = fixture()
@@ -145,18 +150,45 @@ capacityScene.x = 0.95
 capacity.RecordLogout(capacityCharacters.far, false, 12)
 capacity.RecordLogout(capacityCharacters.withoutEstimate, false, 13)
 capacityCharacters.near.relayFreeSlots, capacityCharacters.far.relayFreeSlots = 0, 10
-assert(capacity.Choose(capacityRows, capacityCharacters, capacityMailboxes, 6) == capacityRows[2],
+assert(chooseAssigned(capacity, capacityRows, capacityCharacters, capacityMailboxes, 6) == capacityRows[2],
     "a known full fit is selected ahead of zero and unknown capacity")
-assert(capacity.Choose(capacityRows, capacityCharacters, capacityMailboxes) == capacityRows[1],
+assert(chooseAssigned(capacity, capacityRows, capacityCharacters, capacityMailboxes) == capacityRows[1],
     "capacity is ignored when the caller provides no parcel size")
 capacityCharacters.near.relayFreeSlots = 6
-assert(capacity.Choose(capacityRows, capacityCharacters, capacityMailboxes, 6) == capacityRows[1],
+assert(chooseAssigned(capacity, capacityRows, capacityCharacters, capacityMailboxes, 6) == capacityRows[1],
     "among full fits, proximity matters more than additional unused bag space")
 capacityCharacters.near.relayFreeSlots, capacityCharacters.far.relayFreeSlots = 0, 3
-assert(capacity.Choose({capacityRows[1], capacityRows[2]}, capacityCharacters, capacityMailboxes, 6) == capacityRows[2],
+assert(chooseAssigned(capacity, {capacityRows[1], capacityRows[2]}, capacityCharacters, capacityMailboxes, 6) == capacityRows[2],
     "positive known partial capacity is preferred to zero when there is no full fit")
 capacityCharacters.withoutEstimate.relayAtMailbox = true
-assert(capacity.Choose(capacityRows, capacityCharacters, capacityMailboxes, 6) == capacityRows[3],
+assert(chooseAssigned(capacity, capacityRows, capacityCharacters, capacityMailboxes, 6) == capacityRows[3],
     "an unknown estimate remains viable when there is no known full fit")
+
+-- Relay selection uses the strongest assigned role before considering mailbox history.
+local priority = { "banker", "gold", "overflow", "disenchant", "mail", "seller", "buyer", "favorite" }
+local candidates, observations = {}, {}
+local function getRoles(row) return row.roles end
+for rank = #priority, 1, -1 do
+    local role = priority[rank]
+    candidates[#candidates + 1] = { key = role, roles = { [role] = true } }
+end
+candidates[2].roles.favorite = true
+observations.recent = { relayLastMailboxAt = 900, relayFreeSlots = 20 }
+observations.older = { relayLastMailboxAt = 800, relayLastLoginAt = 1000, relayAtMailbox = true }
+observations.noVisit = { relayLastLoginAt = 1200, relayAtMailbox = true }
+candidates[#candidates + 1] = { key = "recent" }
+candidates[#candidates + 1] = { key = "older" }
+candidates[#candidates + 1] = { key = "noVisit" }
+observations.banker = { relayFreeSlots = 1 }
+local expected = { "banker", "gold", "overflow", "disenchant", "mail", "seller", "buyer", "favorite", "recent", "older" }
+for _, key in ipairs(expected) do
+    local selected = choice.Choose(candidates, observations, mailboxLocations, 12, getRoles)
+    assert(selected and selected.key == key, "expected relay " .. key)
+    selected.eligible = false
+end
+assert(choice.Choose(candidates, observations, mailboxLocations, 12, getRoles) == nil,
+    "login or inferred mailbox presence alone does not qualify as a fallback")
+assert(choice.Choose({{key = "buyer", roles = {buyer = true}}, {key = "recent"}}, observations,
+    mailboxLocations, 12, getRoles).key == "buyer", "an auction buyer takes priority over an unassigned alt")
 
 print("mail storage relay choice tests passed")

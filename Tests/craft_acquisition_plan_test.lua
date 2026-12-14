@@ -166,6 +166,77 @@ local function planMail(job, paid)
         vendorByItem = {[leaded] = vendor}, select = selectAttachments})
 end
 
+do
+    local originalSlots, originalBuild = generalSlots, FC.state.clientBuild
+    generalSlots, FC.state.clientBuild = 80, 71346
+    local order, materials = acceptOrder()
+    setBags({[fish] = 798, [empty] = 339, [oil] = 1, [kelp] = 60, [leaded] = 180})
+    for _, itemID in ipairs({fish, empty, kelp, leaded}) do
+        assert(queue.CreditAcquisition(order, materials[itemID].id, carried[itemID], carried[itemID]) == carried[itemID])
+    end
+    local intermediate = order.tasks[1]
+    assert(intermediate.recipeId == makeOil
+        and queue.Begin(order, intermediate, {batch = 24, beforeOutput = 1, maxYield = 1, recipeId = makeOil}))
+    queue.CraftEvent(order, intermediate, 24, 24)
+    setBags({[fish] = 750, [empty] = 315, [oil] = 25, [kelp] = 60, [leaded] = 180})
+    assert(queue.Reconcile(order, intermediate, 25))
+    assert(queue.Begin(order, intermediate, {batch = 315, beforeOutput = 25, maxYield = 1,
+        recipeId = makeOil, professionId = 171, dispatch = "process"}))
+    queue.SaveCraftStock(order, intermediate, "fixture", {
+        [fish] = {before = 750, perCraft = 2}, [empty] = {before = 315, perCraft = 1},
+    })
+    assert(intermediate.evidence.carriedStock)
+    queue.MarkUncertain(order, intermediate, FC.L.execClosed)
+    local function count(itemID) return carried[itemID] or 0 end
+    setBags({[fish] = 748, [empty] = 315, [oil] = 26, [kelp] = 60, [leaded] = 180})
+    assert(not queue.ReconcileSavedCraft(order, "fixture", count), "the missing vial debit keeps the result uncertain")
+    setBags({[fish] = 748, [empty] = 314, [oil] = 26, [kelp] = 60, [leaded] = 180})
+    assert(not queue.ReconcileSavedCraft(order, "fixture", function(itemID)
+        if itemID == oil then return 25 end
+        return count(itemID)
+    end), "the reagent debits alone do not prove the missing oil craft")
+    local remainingKelp = materials[kelp].requirement.remaining
+    local remainingLeaded = materials[leaded].requirement.remaining
+    assert(not queue.ReconcileSavedCraft(order, "other-provider", count))
+    intermediate.blocker = FC.L.execProviderChanged
+    assert(not queue.ReconcileSavedCraft(order, "fixture", count))
+    intermediate.blocker = FC.L.execClosed
+    assert(queue.ReconcileSavedCraft(order, "fixture", count) and order.status == "queued"
+        and intermediate.completedExecutions == 25 and intermediate.remainingExecutions == 375
+        and queue.OutstandingOutput(order) == 200 and not queue.ReconcileSavedCraft(order, "fixture", count))
+    assert(materials[kelp].requirement.remaining == remainingKelp
+        and materials[leaded].requirement.remaining == remainingLeaded)
+
+    generalSlots = #bag + 2
+    setBags(carried)
+    local kelpDelivery = {[kelp] = 120}
+    observedMailbox = kelpDelivery
+    local before = #collector.PlanMail(mailAttachments(kelpDelivery), 2)
+    assert(before == 0 and not logistics.CanTakeLinkedCraftMail(order, kelp, 20, link(kelp)),
+        "neither collector may spend the mailbox reserve on an extra kelp stack")
+    assert(queue.Begin(order, intermediate, {batch = 14, beforeOutput = 26, recipeId = makeOil}))
+    queue.CraftEvent(order, intermediate, 14, 14)
+    setBags({[fish] = 720, [empty] = 300, [oil] = 40, [kelp] = 60, [leaded] = 180})
+    assert(queue.Reconcile(order, intermediate, 40) and FC.Clients.GetGenericFreeSlots() == 5,
+        "oil merges into an existing stack while fully consumed reagents free three slots")
+    local pickup = collector.PlanMail(mailAttachments(kelpDelivery), 2)
+    assert(#pickup > before and #pickup < 6,
+        "the resumed craft plan opens a partial pickup sized to the newly free slots")
+    assert(logistics.CanTakeLinkedCraftMail(order, kelp, 20, link(kelp))
+        and not logistics.CanTakeLinkedCraftMail(order, kelp, 120, link(kelp)),
+        "linked storage can collect a whole matching stack when the new wave allows it")
+    Flux.Mail.GetSetting = function(section, key)
+        assert(section == "OpenAll" and key == "KeepFreeSpace")
+        return 5
+    end
+    assert(not logistics.CanTakeLinkedCraftMail(order, kelp, 20, link(kelp)),
+        "linked storage respects a mailbox reserve changed before collection")
+    Flux.Mail.GetSetting = nil
+    observedMailbox = {}
+    generalSlots, FC.state.clientBuild = originalSlots, originalBuild
+end
+print("Closed intermediate recovery and ordinary and linked storage pickup space passed")
+
 local job, entries, paid = acceptOrder()
 local mail, evaluated = planMail(job, paid)
 assert(evaluated and mail and mail.executions == 160, "59 general slots should stage 160 potions before buying Leaded Vials")
@@ -1903,6 +1974,25 @@ do
     assert(logistics.LimitActiveCraftVendorIntake(offer, 20) == 20,
         "once only one output stack remains, later merchant supplies can use the other slot")
 
+    remaining = 1
+    generalSlots = 20
+    setBags({[potion] = 4, [empty] = 19})
+    generalSlots = #bag
+    local outputOffer = {itemID = potion, itemLink = link(potion), bundleSize = 1}
+    local outputMail = {itemID = potion, quantity = 1, link = link(potion)}
+    assert(logistics.LimitActiveCraftVendorIntake(outputOffer, 1) == 0,
+        "an incoming copy cannot fill the last spot reserved for the running craft output")
+    assert(not logistics.CanFitCraftAcquisitions({[potion] = 1}, {reserveSlots = 0, linksByItem = {[potion] = link(potion)}})
+        and #logistics.FittingAuctionMail({outputMail}, 0) == 0,
+        "mail cannot merge into a stack that needs its last place for the running craft")
+    assert(logistics.CanFitCraftAcquisitions({[empty] = 1}, options),
+        "a different stack can still receive a unit without competing for the craft output")
+    generalSlots = #bag + 1
+    assert(logistics.LimitActiveCraftVendorIntake(outputOffer, 1) == 1
+        and #logistics.FittingAuctionMail({outputMail}, 0) == 1,
+        "one empty general slot lets incoming copies and the craft output both fit")
+
+    remaining = 5
     generalSlots = 20
     setBags({[potion] = 5, [oil] = 18, [fish] = 4})
     generalSlots = #bag + 2
@@ -1983,3 +2073,61 @@ do
     FC.Clients.GetCraftAcquisitionSnapshot, queue.GetAcquisitionJobs = capture, receiptJobs
 end
 print("Syndicator inventory handover and duplicate notification handling passed")
+
+do
+    assert(queue.Initialize({}))
+    local key = "item:" .. fish .. ":2"
+    local wrong = "item:" .. fish .. ":3"
+    FC.Execution = nil
+    FC.Clients.GetCraftAcquisitionSnapshot = function()
+        return {freeSlots = 20, specialtySlots = {}, items = {
+            [fish] = {stackSize = 20, carried = 0, stacks = {}, specialty = {}},
+        }}
+    end
+    local function preview()
+        local plan = FC.Planner.Preview({rootItemID = fish, characterKey = actor, quantity = 5,
+            destination = {actorKey = actor, locationKey = "bags"}, intent = "supply",
+            quotes = {[fish] = {itemID = fish, unitPrice = 10}},
+            choices = {[fish] = {source = "Buy"}}})
+        plan.goal.stockpileListing = {itemLink = key}
+        return plan
+    end
+    local job = assert(queue.Accept(preview(), preview))
+    local receipt = assert(job.requirements[1])
+    receipt.auctionAwaiting = 5
+    generalSlots, reagentSlots = 20, 0
+    setBags({})
+    local other = {itemID = fish, quantity = 5, link = wrong}
+    local linkless = {itemID = fish, quantity = 5}
+    local first = {itemID = fish, quantity = 2, link = key}
+    local second = {itemID = fish, quantity = 3, link = key}
+    local oversize = {itemID = fish, quantity = 6, link = key}
+    assert(#collector.PlanMail({other, linkless}, 2) == 0,
+        "an exact receipt does not authorize collection of a different or unreadable variant")
+    local selected = collector.PlanMail({other, linkless, oversize, first, second}, 2)
+    assert(#selected == 2 and selected[1].link == key and selected[2].link == key
+        and selected[1].quantity + selected[2].quantity == 5,
+        "partial matching stacks can fill one exact receipt within bag capacity")
+    assert(collector.CanTakeMail(fish, first.quantity, key, 2, first)
+        and not collector.CanTakeMail(fish, first.quantity, wrong, 2, first)
+        and not collector.CanTakeMail(fish, first.quantity, nil, 2, first),
+        "the live attachment link must still match at pickup")
+    local observed = 0
+    FC.InventoryAdapter.CountVariant = function(id, value)
+        assert(id == fish and value == key)
+        return observed
+    end
+    local confirm = assert(collector.BeginMailReceipt(fish, first.quantity, first))
+    assert(not confirm(), "a prepared exact pickup waits for its own carried gain")
+    observed = 1
+    assert(not confirm(), "a partial matching bag gain cannot confirm the full stack")
+    observed = 2
+    assert(confirm(), "the verifier observes the full selected variant stack")
+    observed = nil
+    assert(collector.BeginMailReceipt(fish, first.quantity, first) == false,
+        "an unavailable variant baseline blocks the exact native submission")
+    receipt.auctionAwaiting = 1
+    assert(not collector.CanTakeMail(fish, first.quantity, key, 2, first),
+        "a prior pickup can reduce the live allowance before the next stack")
+end
+print("Exact auction mail variant selection and dispatch passed")

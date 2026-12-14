@@ -1058,16 +1058,30 @@ do
     P.CountCarried = readCarried
 end
 
+local stockpilePolicy = "stockpile/4242/1"
+local stockpileCap, priceRevision
+FC.Stockpile = {
+    GetPurchasePriceRevision = function(key) if key == stockpilePolicy then return priceRevision end end,
+    GetCurrentPriceLimit = function(key, quantity)
+        assert(key == stockpilePolicy and quantity == 3)
+        return stockpileCap and stockpileCap * quantity
+    end,
+}
+
 for _, target in ipairs({"anniversary", "retail"}) do
+    stockpileCap, priceRevision = nil, 0
     local orders = FC.NetworkOrders
     local classic = target == "anniversary"
     local itemID, purchaseID = classic and 991237 or 991238, classic and 155 or 156
     local selectedQuantity, selectedCopper = classic and 20 or 7, classic and 2400 or 840
+    local stockpileFillPolicy = classic and "stockpile/4242/1" or nil
     orders.GetCraftPurchases = function()
         return {{id = purchaseID, chainRootID = purchaseID + 100, requesterKey = "crafter", itemID = itemID,
-            quantity = 15, interface = FC.state.build, craftingOrder = true,
+            quantity = 15, interface = FC.state.build, craftingOrder = true, stockpileFillPolicy = stockpileFillPolicy,
+             stockpileFillQuantity = stockpileFillPolicy and 3,
             requirement = {itemID = itemID, quantity = 15, kind = "auction", source = "auction",
-                estimate = false, maxUnitPrice = 100, maxTotalPrice = 1500}}}
+                estimate = false, maxUnitPrice = 100,
+                maxTotalPrice = stockpileFillPolicy and (800 + selectedCopper) or 1500}}}
     end
     local parcel
     orders.GetLinkedCraftPurchase = function(id) return id == purchaseID and parcel and {parcel} or {} end
@@ -1092,11 +1106,20 @@ for _, target in ipairs({"anniversary", "retail"}) do
     local previousCraftSupport = FluxAuctionRestock.SupportsLogisticsCraftingOrder
     FluxAuctionRestock.SupportsLogisticsCraftingOrder = true
     local entry = assert(entryFor(purchaseID))
+    assert(entry.stockpileFillPolicy == stockpileFillPolicy and entry.craftOrderID == purchaseID + 100,
+        "an accepted fill's ingredients retain their shopping scope and the original crafter order")
     local earlier = assert(P.Begin(entry, "auction", 8, 800, 0, nil, {
         procurementKey = entry.procurementKey, actorKey = entry.job.characterKey, quantity = 8, totalCopper = 800,
     }))
     assert(P.Confirm(entry, earlier, {attemptID = 91, quantity = 8, totalCopper = 800}))
     assert(P.GetNeed(entry).toBuy == 7 and P.GetIncoming({})[itemID] == 8)
+    if stockpileFillPolicy then
+        assert(P.GetNeed(entry).stockpileSpendingLimit == selectedCopper)
+        assert(not P.Begin(entry, "auction", selectedQuantity, selectedCopper + 1, 0, nil,
+            {procurementKey = entry.procurementKey, actorKey = entry.job.characterKey,
+                quantity = selectedQuantity, totalCopper = selectedCopper + 1, allowSurplus = true}),
+            "a newly reviewed listing cannot exceed the remaining Stockpile ingredient budget")
+    end
 
     local offered = {quantity = selectedQuantity, totalCopper = selectedCopper, allowSurplus = classic or nil}
     local prepared, dispatched = nil, 0
@@ -1108,8 +1131,8 @@ for _, target in ipairs({"anniversary", "retail"}) do
     end
     FluxAuctionRestock.PrepareLogistics = function(request, units, authorize, observe, explicit)
         assert(explicit and request.itemID == itemID and request.actorKey == "shopper"
-            and request.craftingOrder == true and (not classic or request.allowSurplus == true)
-            and units == 7 and authorize(request, units),
+            and request.craftingOrder == true and request.stockpilePolicy == nil
+            and (not classic or request.allowSurplus == true) and units == 7 and authorize(request, units),
             "an explicit craft search offers current prices for the exact seven-unit shortage")
         prepared = request
         observe("state", {jobId = request.jobId, id = request.id, itemID = request.itemID,
@@ -1129,6 +1152,13 @@ for _, target in ipairs({"anniversary", "retail"}) do
         return true
     end
     assert(logistics.PrepareAuction(entry, 7, true), "a saved budget never obstructs finding an actual craft offer")
+    if stockpileFillPolicy then
+        offered.totalCopper = selectedCopper + 1
+        local over = assert(logistics.GetAuctionNeed(entry))
+        assert(not over.ready and over.reason == "overCap" and not logistics.BuyAuction(entry, 7, offered) and dispatched == 0,
+            "over-budget Stockpile ingredient quotes stay visible but cannot start native checkout")
+        offered.totalCopper = selectedCopper
+    end
     assert(not logistics.BuyAuction(entry, 7, {quantity = selectedQuantity + 1, totalCopper = selectedCopper,
             allowSurplus = offered.allowSurplus})
         and not logistics.BuyAuction(entry, 7, {quantity = selectedQuantity, totalCopper = selectedCopper + 1,
@@ -1149,6 +1179,108 @@ for _, target in ipairs({"anniversary", "retail"}) do
         "collecting the full stack ships its assigned seven and preserves the earlier receipt")
     nativeItems.GetItemCount, C_Item = countCarried, previousItems
     FluxAuctionRestock.SupportsLogisticsCraftingOrder = previousCraftSupport
+end
+
+do
+    local itemID, purchaseID = 991239, 157
+    local oldCompare = logistics.IsAuctionCheaperForVendor
+    logistics.IsAuctionCheaperForVendor = function() return false end
+    FC.NetworkOrders.GetCraftPurchases = function()
+        return {{id = purchaseID, chainRootID = 257, requesterKey = "crafter", itemID = itemID,
+            quantity = 5, stockpileFillPolicy = stockpilePolicy, stockpileFillQuantity = 3,
+            requirement = {itemID = itemID, quantity = 5, kind = "vendor", source = "vendor", estimate = true,
+                maxUnitPrice = 10, maxTotalPrice = 50}}}
+    end
+    login("shopper")
+    local entry
+    for _, row in ipairs(P.GetEntries()) do if row.purchaseOrderID == purchaseID then entry = row end end
+    assert(entry and entry.stockpileFillPolicy)
+    local offer = {qualified = true, kind = "vendor", itemID = itemID, actorKey = FC.state.characterKey,
+        unit = "item", bundleSize = 5, bundlePrice = 51}
+    assert(not P.GetVendorNeed(entry, offer, true) and not P.Begin(entry, "vendor", 5, 51, 0, nil, offer, true),
+        "reviewing current merchant terms cannot increase an accepted Stockpile ingredient budget")
+    offer.bundlePrice = 50
+    assert(P.GetVendorNeed(entry, offer, true) and P.Begin(entry, "vendor", 5, 50, 0, nil, offer, true),
+        "a matching merchant bundle uses the ordinary tracked receipt")
+    logistics.IsAuctionCheaperForVendor = oldCompare
+end
+
+do
+    local orders = FC.NetworkOrders
+    local first, second, unrelated = 158, 159, 160
+    local rootID = 258
+    local function purchase(id, itemID, root)
+        return {id = id, chainRootID = root, requesterKey = "crafter", itemID = itemID, quantity = 2,
+            stockpileFillPolicy = stockpilePolicy, stockpileFillQuantity = 3,
+            requirement = {itemID = itemID, quantity = 2, kind = "vendor", source = "vendor",
+                maxUnitPrice = 6, maxTotalPrice = 12, offer = {bundleSize = 1, bundlePrice = 6}}}
+    end
+    local bought, nextNeed, other = purchase(first, 991240, rootID), purchase(second, 991241, rootID),
+        purchase(unrelated, 991242, 260)
+    local purchases, deliveries = {bought, nextNeed, other}, {}
+    orders.GetCraftPurchases = function() return purchases, deliveries end
+    orders.GetLinkedCraftPurchase = function() return {} end
+    orders.CompleteCraftPurchase = function(data)
+        assert(P.ValidateTransfer(data) and data.purchaseOrderID == first)
+        deliveries[rootID] = {[first] = data.quantity}
+        purchases = {nextNeed, other}
+        FC:Emit("NETWORK_ORDERS_CHANGED")
+        return true
+    end
+    local function entriesForPurchase()
+        local entries = {}
+        for _, entry in ipairs(P.GetEntries()) do entries[entry.purchaseOrderID] = entry end
+        return entries
+    end
+
+    stockpileCap, priceRevision = 6, 1
+    login("crafter")
+    local entries = entriesForPurchase()
+    local receipt = assert(P.Begin(entries[first], "vendor", 2, 12, 0))
+    assert(P.GetNeed(entries[second]).stockpileSpendingLimit == 6
+        and P.GetNeed(entries[unrelated]).stockpileSpendingLimit == 12,
+        "an issued sibling claim reserves the shared money but leaves separate fills unaffected")
+    P.Fail(entries[first], receipt)
+    assert(P.GetNeed(entries[second]).stockpileSpendingLimit == 12, "a failed purchase releases its reservation")
+    receipt = assert(P.Begin(entries[first], "vendor", 2, 12, 0))
+    carried.crafter[bought.itemID] = 2
+    assert(P.Confirm(entries[first], receipt) and receipt.orderID == first)
+    P.Publish()
+    assert(not entriesForPurchase()[first] and P.GetNeed(entries[second]).stockpileSpendingLimit == 6
+        and not P.Begin(entries[second], "vendor", 2, 12, 0),
+        "a settled sibling purchase remains in the spending cap when its shopping row closes")
+    stockpileCap, priceRevision = 3, 2
+    local need = assert(P.GetNeed(entries[second]))
+    assert(need.stockpileSpendingLimit == 0 and need.stockpilePriceRevision == 2,
+        "revising a cap cannot undo previously paid costs")
+    stockpileCap, priceRevision = 10, 3
+    assert(P.GetNeed(entries[second]).stockpileSpendingLimit == 12, "raising a cap never raises a child's approval")
+    FC.state.db.craftProcurement.rows[entries[first].procurementKey] = nil
+    P.Publish()
+    assert(P.GetNeed(entries[second]).stockpileCheckoutBlocked and not P.Begin(entries[second], "vendor", 1, 0, 0),
+        "an old delivered purchase with missing cost fails closed under a finite cap")
+    stockpileCap, priceRevision = nil, 4
+    assert(P.GetNeed(entries[second]).stockpileSpendingLimit == 12
+        and not P.GetNeed(entries[second]).stockpileCheckoutBlocked,
+        "a valid uncapped fill keeps its original child ceiling")
+    priceRevision = nil
+    assert(P.GetNeed(entries[second]).stockpileCheckoutBlocked, "a stale policy disables its checkout")
+
+    local itemID, groupFirst, groupSecond = 991243, 161, 162
+    local groupA, groupB = purchase(groupFirst, itemID, 261), purchase(groupSecond, itemID, 261)
+    purchases, deliveries = {groupA, groupB}, {}
+    stockpileCap, priceRevision = 5, 5
+    P.Publish()
+    entries = entriesForPurchase()
+    local shares = {{entry = entries[groupFirst], quantity = 2, totalCopper = 12},
+        {entry = entries[groupSecond], quantity = 2, totalCopper = 12}}
+    local offer = {qualified = true, kind = "vendor", itemID = itemID, actorKey = "crafter", unit = "items",
+        bundlePrice = 6, bundleSize = 1, exactQuantity = true}
+    assert(P.GetVendorNeed(shares[1].entry, offer) and P.GetVendorNeed(shares[2].entry, offer)
+        and not P.BeginVendorGroup(shares, 4, 24, 0, offer),
+        "together the provisional shares of a vendor purchase must fit the shared cap")
+    stockpileCap, priceRevision = 8, 6
+    assert(P.BeginVendorGroup(shares, 4, 24, 0, offer), "an edited cap admits a group at its exact total")
 end
 
 print("Cross-character procurement receipts, balances, and collection passed")

@@ -46,4 +46,17 @@ unavailableSlot, changes = false, true
 assert(adapter.CountVariant(itemID, firstKey) == nil, "Do not combine bag generations")
 changes, reliable = false, false
 assert(adapter.CountVariant(itemID, firstKey) == nil and adapter.Count(itemID) == nil)
-print("Exact recipe output unit counts in carried bags passed")
+Flux.AcquisitionCosts = {GetIdentity = function(link) return adapter.CraftVariantKey(itemID, link) end}
+reliable = true
+local snapshot = assert(adapter.CaptureCraftCostStock({[itemID] = true}))
+assert(snapshot[itemID].quantity == 7 and snapshot[itemID].mixed
+    and snapshot[itemID].variants[firstKey] == 2 and snapshot[itemID].variants[secondKey] == 5,
+    "different carried variants retain their own quantities")
+secondStack.hyperlink = first
+snapshot = assert(adapter.CaptureCraftCostStock({[itemID] = true}))
+assert(snapshot[itemID].quantity == 7 and not snapshot[itemID].mixed and snapshot[itemID].identity == firstKey)
+count = 6
+assert(not adapter.CaptureCraftCostStock({[itemID] = true}), "a provider mismatch invalidates the crafting cost snapshot")
+count, changes = 7, true
+assert(not adapter.CaptureCraftCostStock({[itemID] = true}), "a changed bag generation invalidates the full snapshot")
+print("Exact recipe variants and source-validated carried crafting cost counts passed.")

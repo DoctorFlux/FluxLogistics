@@ -100,14 +100,28 @@ function Network.BuildIndex(inventory, catalog)
         if row.currentlyActive == true then data.activeCharacter = row end
     end
     for _, character in ipairs(inventory.characters or {}) do addCharacter(character) end
+    local exchangeOwners = inventory.exchangeOwners
     for _, character in ipairs(catalog.characters or {}) do
-        addCharacter(character)
-        local row = data.byCharacter[character.key]
-        if row and type(character.professions) == "table" then row.professions = character.professions end
+        if not exchangeOwners or exchangeOwners[character.key] == "ordinary" then
+            addCharacter(character)
+            local row = data.byCharacter[character.key]
+            if row and type(character.professions) == "table" then row.professions = character.professions end
+        end
     end
     table.sort(data.characters, function(a, b) return a.key < b.key end)
 
     local stockByItem, recipesByItem = inventory.byItem or {}, catalog.byItem or {}
+    if exchangeOwners then
+        recipesByItem = {}
+        for itemID, recipes in pairs(catalog.byItem or {}) do
+            for _, recipe in ipairs(recipes) do
+                if exchangeOwners[recipe.characterKey] == "ordinary" then
+                    local rows = recipesByItem[itemID] or {}
+                    rows[#rows + 1], recipesByItem[itemID] = recipe, rows
+                end
+            end
+        end
+    end
     addIndexedItems(data, stockByItem, recipesByItem, stockByItem)
     addIndexedItems(data, stockByItem, recipesByItem, recipesByItem)
     table.sort(data.items, function(a, b)
@@ -324,16 +338,87 @@ function Network.SupplyStockKey(sourceKey, location, itemID)
     return (sourceKey or "") .. "/" .. location .. "/" .. itemID
 end
 
+local function variantStockKey(key, identity)
+    return key .. "/variant" .. (identity and "/" .. identity or "")
+end
+
+function Network.GetSupplyReservation(reserved, key, identity)
+    return reserved[identity and variantStockKey(key, identity) or key] or 0
+end
+
+function Network.AddSupplyReservation(reserved, key, quantity, identity)
+    reserved[key] = (reserved[key] or 0) + quantity
+    if not identity then return end
+    local exactKey = variantStockKey(key, identity)
+    local totalKey = variantStockKey(key)
+    reserved[exactKey] = (reserved[exactKey] or 0) + quantity
+    reserved[totalKey] = (reserved[totalKey] or 0) + quantity
+end
+
+local function stockpileVariants(stockpile, itemID, row, identityQuery)
+    local matching, exactIdentity, siblings = 0, nil, nil
+    local probe = {itemID = itemID}
+    local function add(identity, quantity)
+        if not (identity and units(quantity)) then return end
+        probe.identity = identity
+        if stockpile.GetPolicyForItem(probe) then
+            matching, exactIdentity = math.min(row.quantity, quantity), identity
+        else
+            siblings = siblings or {}
+            siblings[#siblings + 1] = {identity = identity, quantity = quantity}
+        end
+    end
+    if row.variants then
+        for identity, quantity in pairs(row.variants) do add(identity, quantity) end
+    elseif identityQuery then
+        add(identityQuery(itemID, row.link), row.quantity)
+    end
+    if siblings then table.sort(siblings, function(a, b) return a.identity < b.identity end) end
+    return matching, exactIdentity, siblings
+end
+
+local function stockpileOwner(data, itemID, policy, context)
+    local account = _G.Flux and _G.Flux.AccountInventory
+    if not (policy and account and account.GetAssignedStorageDestination) then return end
+    local owners = context.stockpileOwners
+    local key = owners[itemID]
+    if key ~= nil then return key end
+    local inventory = FC.NetworkInventory
+    local link = policy.link
+    local identity = link and inventory and inventory.GetItemIdentity and inventory.GetItemIdentity(itemID, link)
+    local owner = account.GetAssignedStorageDestination({
+        itemID = itemID, link = link, identity = identity or "item:" .. itemID,
+    }, policy)
+    local actor
+    if owner and not owner.manual then
+        local find = inventory and inventory.GetActorByProviderKey
+        actor = find and find(owner.key) or data.byCharacter[owner.key]
+    end
+    key = actor and actor.scopeVerified == true and not actor.stockUnverified and actor.key or false
+    owners[itemID] = key
+    return key
+end
+
 local function stockCandidates(data, itemID, actor, key, context)
     local item = data.byItem[itemID]
     local candidates = {}
+    if not item or #item.stock == 0 then return candidates end
     local active, hasMail = data.activeCharacter, false
-    for _, row in ipairs(item and item.stock or {}) do
+    local stockpile = context.crafting and FC.Stockpile
+    local policy = stockpile and stockpile.GetPolicyForItem and stockpile.GetPolicy and stockpile.GetPolicy(itemID)
+    if policy and not policy.enabled then policy = nil end
+    local floor = policy and (policy.allowCrafting == false and math.huge or policy.minimumReserve)
+    local restricted = floor and floor > 0
+    local identityQuery = FC.NetworkInventory and FC.NetworkInventory.GetItemIdentity
+    local storageOwner = stockpileOwner(data, itemID, policy, context)
+    for _, row in ipairs(item.stock) do
         local owner = row.characterKey and data.byCharacter[row.characterKey]
         local coverage = data.coverage[row.characterKey] or {}
         local status = row.status or coverage[row.location]
         local location = row.location
-        local available = units(row.quantity)
+        local quantity = context.requestedIdentity
+            and FC.NetworkInventory.GetStockIdentityQuantity(itemID, row, context.requestedIdentity) or row.quantity
+        local available = units(quantity)
         local cachedMail = location == "mail" and status == "cached"
             and (row.characterKey ~= key or context.localPickups)
         if (row.available == true or cachedMail) and available and observed(status)
@@ -363,28 +448,75 @@ local function stockCandidates(data, itemID, actor, key, context)
                 end
             end
             if priority and units(available) then
-                candidates[#candidates + 1] = {characterKey = row.characterKey, location = location, status = status,
-                    quantity = available, priority = priority, transfer = transfer}
+                local source = {characterKey = row.characterKey, location = location, status = status,
+                    quantity = available, priority = priority, transfer = transfer,
+                    storagePriority = transfer and row.characterKey == storageOwner and 2 or nil}
+                if policy then
+                    local matching, identity, siblings = stockpileVariants(stockpile, itemID, row, identityQuery)
+                    source.stockpile = math.max(0, matching - (row.quantity - available))
+                    source.stockpileIdentity, source.stockpileSiblings = identity, siblings
+                end
+                candidates[#candidates + 1] = source
                 hasMail = hasMail or location == "mail"
             end
         end
     end
+    local function prefersStockpile(a, b)
+        local left, right = a.storagePriority or 0, b.storagePriority or 0
+        if a.transfer and b.transfer and left ~= right then return left > right end
+    end
     local function byLocation(a, b)
+        local preference = prefersStockpile(a, b)
+        if preference ~= nil then return preference end
         if a.priority ~= b.priority then return a.priority < b.priority end
-        return (a.characterKey or "") < (b.characterKey or "")
+        if a.characterKey ~= b.characterKey then return (a.characterKey or "") < (b.characterKey or "") end
+        if (a.stockpile or 0) ~= (b.stockpile or 0) then return (a.stockpile or 0) > (b.stockpile or 0) end
+        return a.requestedIdentity ~= nil and b.requestedIdentity == nil
     end
     table.sort(candidates, byLocation)
     local reserved = context.reserved
     if reserved and (next(reserved) or getmetatable(reserved) ~= nil) then
         local withheld, kept = nil, 0
+        local function take(key, quantity, held)
+            withheld = withheld or {}
+            local prior = withheld[key] or 0
+            local amount = math.min(quantity, math.max(0, held - prior))
+            withheld[key] = prior + amount
+            return amount
+        end
         local function withhold(source, key)
             local held = reserved[key] or 0
             if held == 0 then return end
-            withheld = withheld or {}
-            local prior = withheld[key] or 0
-            local amount = math.min(source.quantity, math.max(0, held - prior))
-            withheld[key] = prior + amount
+            local totalExact = policy and reserved[variantStockKey(key)] or 0
+            if totalExact > 0 then
+                local matched, totalKey = 0, variantStockKey(key)
+                local function exact(identity, quantity)
+                    if quantity <= 0 or not identity then return quantity end
+                    local exactKey = variantStockKey(key, identity)
+                    local amount = take(exactKey, math.min(quantity, source.quantity), reserved[exactKey] or 0)
+                    matched = matched + amount
+                    source.quantity = source.quantity - amount
+                    return quantity - amount
+                end
+                source.stockpile = exact(source.stockpileIdentity, source.stockpile)
+                for _, variant in ipairs(source.stockpileSiblings or {}) do
+                    variant.quantity = exact(variant.identity, variant.quantity)
+                end
+                withheld = withheld or {}
+                withheld[totalKey] = (withheld[totalKey] or 0) + matched
+                -- Unknown observations can contain any held variant absent
+                -- from the part of this stock row we can identify.
+                if not restricted then
+                    local known = source.stockpile
+                    for _, sibling in ipairs(source.stockpileSiblings or {}) do known = known + sibling.quantity end
+                    local unknown = math.max(0, source.quantity - known)
+                    source.quantity = source.quantity - take(totalKey, unknown, totalExact)
+                end
+            end
+            local amount = take(key, source.quantity, held - totalExact)
             source.quantity = source.quantity - amount
+            -- Deduct unqualified holds conservatively from matching stock.
+            if source.stockpile then source.stockpile = math.max(0, source.stockpile - amount) end
         end
         for _, source in ipairs(candidates) do
             withhold(source, Network.SupplyStockKey(source.characterKey, source.location, itemID))
@@ -398,6 +530,33 @@ local function stockCandidates(data, itemID, actor, key, context)
         end
         for index = #candidates, kept + 1, -1 do candidates[index] = nil end
     end
+    if policy then
+        local eligible = {}
+        local function add(source, amount, identity, preferred)
+            if amount <= 0 then return end
+            eligible[#eligible + 1] = {characterKey = source.characterKey, location = source.location,
+                status = source.status, quantity = amount, priority = source.priority, transfer = source.transfer,
+                requestedIdentity = identity, storagePriority = source.storagePriority or preferred and 1 or nil}
+        end
+        for _, source in ipairs(candidates) do
+            -- Keep one policy reserve across the available locations.
+            local matching = math.min(source.quantity, source.stockpile or 0)
+            local withheld = math.min(floor or 0, matching)
+            floor = (floor or 0) - withheld
+            add(source, matching - withheld, source.stockpileIdentity, true)
+            local remaining = source.quantity - matching
+            for _, variant in ipairs(source.stockpileSiblings or {}) do
+                local amount = math.min(remaining, variant.quantity)
+                add(source, amount, variant.identity)
+                remaining = remaining - amount
+            end
+            -- An unqualified order could withdraw a policy-protected variant
+            -- instead of a sibling. Offer the remainder only without a reserve.
+            if not restricted then add(source, remaining) end
+        end
+        candidates = eligible
+        if not context.preferredSourceKey then table.sort(candidates, byLocation) end
+    end
     if context.preferredSourceKey then
         local totals, live = {}, {}
         for _, source in ipairs(candidates) do
@@ -409,6 +568,8 @@ local function stockCandidates(data, itemID, actor, key, context)
         end
         table.sort(candidates, function(a, b)
             local left, right = a.characterKey, b.characterKey
+            local preference = prefersStockpile(a, b)
+            if preference ~= nil then return preference end
             if a.transfer and b.transfer and left ~= right then
                 if left == context.preferredSourceKey then return true end
                 if right == context.preferredSourceKey then return false end
@@ -423,14 +584,20 @@ local function stockCandidates(data, itemID, actor, key, context)
     -- Keep each character's place in the source order, then use that
     -- character's mailbox before their bags or bank.
     local byCharacter = {}
+    local function mailboxGroup(source)
+        if source.transfer and source.storagePriority and source.requestedIdentity then
+            return source.characterKey .. "/" .. source.requestedIdentity
+        end
+        return source.characterKey
+    end
     for _, source in ipairs(candidates) do
         if source.location == "mail" then
-            byCharacter[source.characterKey] = byCharacter[source.characterKey]
-                or {indices = {}, mail = {}, other = {}}
+            local key = mailboxGroup(source)
+            byCharacter[key] = byCharacter[key] or {indices = {}, mail = {}, other = {}}
         end
     end
     for index, source in ipairs(candidates) do
-        local group = source.location ~= "warband" and byCharacter[source.characterKey]
+        local group = source.location ~= "warband" and byCharacter[mailboxGroup(source)]
         if group then
             group.indices[#group.indices + 1] = index
             local list = source.location == "mail" and group.mail or group.other
@@ -445,8 +612,12 @@ local function stockCandidates(data, itemID, actor, key, context)
     return candidates
 end
 
-function Network.GetStockRequestLimit(data, itemID, recipientKey, sourceKey, location, now)
+function Network.GetStockRequestLimit(data, itemID, recipientKey, sourceKey, location, now, identity)
     local maximum = 0
+    local function quantity(stock)
+        if identity then return FC.NetworkInventory.GetStockIdentityQuantity(itemID, stock, identity) end
+        return stock.quantity
+    end
     if location == "warband" then
         if not data.warbandSupported or not data.activeCharacter or recipientKey ~= data.activeCharacter.key
             or sourceKey ~= recipientKey then return 0 end
@@ -454,7 +625,7 @@ function Network.GetStockRequestLimit(data, itemID, recipientKey, sourceKey, loc
         for _, stock in ipairs(item and item.stock or {}) do
             if stock.location == "warband" and stock.available and observed(stock.status)
                 and mailable(itemID, bindings, false, stock.isBound) == true then
-                maximum = maximum + stock.quantity
+                maximum = maximum + quantity(stock)
             end
         end
         return maximum
@@ -468,13 +639,13 @@ function Network.GetStockRequestLimit(data, itemID, recipientKey, sourceKey, loc
             if stock.characterKey == sourceKey and stock.location == location and units(stock.quantity)
                 and (location == "bank" and stock.available == true and observed(stock.status)
                     or Network.IsObservedMail(stock, now)) then
-                maximum = maximum + stock.quantity
+                maximum = maximum + quantity(stock)
             end
         end
         return maximum
     end
     local combined = location == "bags-bank" and {bags = 0, bank = 0}
-    for _, source in ipairs(Network.TransferSources(data, itemID, recipientKey, now)) do
+    for _, source in ipairs(Network.TransferSources(data, itemID, recipientKey, now, nil, identity)) do
         local slot = source.location
         if source.characterKey == sourceKey and (slot == location or combined and combined[slot]) then
             maximum = maximum + source.quantity
@@ -484,11 +655,11 @@ function Network.GetStockRequestLimit(data, itemID, recipientKey, sourceKey, loc
     return maximum, combined or nil
 end
 
-function Network.TransferSources(data, itemID, recipientKey, now, reserved)
+function Network.TransferSources(data, itemID, recipientKey, now, reserved, identity)
     local recipient = data.byCharacter[recipientKey]
     local transfers = {}
     if not recipient or not units(itemID) then return transfers end
-    local context = {now = now, bindings = {}, reserved = reserved, carriedHolds = {}}
+    local context = {now = now, bindings = {}, reserved = reserved, carriedHolds = {}, requestedIdentity = identity}
     for _, source in ipairs(stockCandidates(data, itemID, recipient, recipientKey, context)) do
         if source.transfer then
             source.actor = data.byCharacter[source.characterKey]
@@ -585,8 +756,7 @@ end
 
 local function reserveStock(context, itemID, source)
     local key = Network.SupplyStockKey(source.characterKey, source.location, itemID)
-    local reserved = context.reserved
-    reserved[key] = (reserved[key] or 0) + source.quantity
+    Network.AddSupplyReservation(context.reserved, key, source.quantity, source.requestedIdentity)
 end
 
 local function conversionStock(data, actor, line, route, context)
@@ -646,7 +816,8 @@ local function evaluateCraft(data, route, context)
         for _, line in ipairs(reagents) do conversions[line.itemID] = essences.FromOutput(line.itemID) end
         if next(conversions) then
             stockContext = {now = context.now, bindings = context.bindings, reserved = {}, carriedHolds = context.carriedHolds,
-                preferredSourceKey = context.preferredSourceKey, localPickups = context.localPickups}
+                preferredSourceKey = context.preferredSourceKey, localPickups = context.localPickups,
+                stockpileOwners = context.stockpileOwners, crafting = true}
             for id, quantity in pairs(context.reserved or {}) do stockContext.reserved[id] = quantity end
         end
     end
@@ -711,7 +882,8 @@ function Network.Crafters(data, item, quantity, preferred, now, requesterKey, re
     local context = {now = now, bindings = {}, prices = {}, reserved = reserved, priceCash = purchaseUsesCash(),
         omitPrices = reserved ~= nil and not priceWithReservations, checkpoint = checkpoint,
         carriedHolds = options and options.carriedHolds or {},
-        preferredSourceKey = options and options.preferredSourceKey, localPickups = options and options.localPickups}
+        preferredSourceKey = options and options.preferredSourceKey, localPickups = options and options.localPickups,
+        stockpileOwners = options and options.stockpileOwners or {}, crafting = true}
     local requester = requesterKey and data.byCharacter[requesterKey] or data.activeCharacter
     for _, recipe in ipairs(item.recipes) do
         if checkpoint then checkpoint() end
@@ -779,9 +951,9 @@ local function resolveSupply(data, actorKey, requirements, now, reserved, previe
     local localPickups = requestRoot ~= nil or options and options.localPickups
     local preferredSourceKey = localPickups and data.activeCharacter and data.activeCharacter.key
     local context = {now = now, bindings = {}, carriedHolds = options and options.carriedHolds or {},
-        preferredSourceKey = preferredSourceKey, localPickups = localPickups}
+        preferredSourceKey = preferredSourceKey, localPickups = localPickups, stockpileOwners = {}, crafting = true}
     local craftOptions = {checkpoint = checkpoint, carriedHolds = context.carriedHolds,
-        preferredSourceKey = preferredSourceKey, localPickups = localPickups}
+        preferredSourceKey = preferredSourceKey, localPickups = localPickups, stockpileOwners = context.stockpileOwners}
     local visits, alternativeVisits = 0, 0
     local depthLimit, visitLimit = 32, 3200
     if previewRoot or requestRoot then depthLimit, visitLimit = 10, 96 end
@@ -835,7 +1007,8 @@ local function resolveSupply(data, actorKey, requirements, now, reserved, previe
         local location = source.location
         if source.transfer or localPickups and (location == "bank" or location == "mail" or location == "warband") then
             return {kind = "item", itemID = itemID, sourceLocation = location, requesterKey = recipient.key,
-                sourceKey = source.transfer and source.characterKey or recipient.key}
+                sourceKey = source.transfer and source.characterKey or recipient.key,
+                requestedIdentity = source.requestedIdentity}
         end
         if previewRoot or requestRoot then
             return {kind = "owned", itemID = itemID, sourceLocation = location, requesterKey = recipient.key,
@@ -897,18 +1070,19 @@ local function resolveSupply(data, actorKey, requirements, now, reserved, previe
             if source.transfer or depth > 0 or requestRoot or localPickups and source.location ~= "bags" then
                 local stockKey = Network.SupplyStockKey(source.characterKey, source.location, itemID)
                 local amount = math.min(source.quantity, remaining)
-                allocated[stockKey] = (allocated[stockKey] or 0) + amount
+                Network.AddSupplyReservation(allocated, stockKey, amount, source.requestedIdentity)
                 remaining = remaining - amount
                 -- Preview trees also show locally stocked subcraft inputs.
                 -- The order routes remain limited to work that must be done.
-                local route = routesBySource[stockKey]
+                local routeKey = source.requestedIdentity and stockKey .. "/" .. source.requestedIdentity or stockKey
+                local route = routesBySource[routeKey]
                 if route then
                     route.quantity = route.quantity + amount
                 else
                     route = stockRoute(source, recipient, itemID)
                     if route then
                         route.quantity = amount
-                        routesBySource[stockKey] = route
+                        routesBySource[routeKey] = route
                         routes[#routes + 1] = route
                     end
                 end

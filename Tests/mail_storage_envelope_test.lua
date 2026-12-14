@@ -1,5 +1,5 @@
 local addon = {}
-assert(loadfile("FluxCraft/MailStorageEnvelope.lua"))("FluxLogistics", addon)
+assert(loadfile("../_FluxUI/Mail/MailStorageEnvelope.lua"))("_FluxUI", { MailStorageContext = addon, Flux = {} })
 local compare = addon.MailStorageEnvelope.Compare
 local parcelID = "known-parcel"
 local planned = {

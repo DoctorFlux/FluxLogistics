@@ -37,7 +37,8 @@ TradeSkillFrame.IsVisible = function() return true end
 modernPage.IsVisible = function() return true end
 ProfessionsFrame = {CraftingPage = modernPage, IsVisible = function() return true end}
 GetTradeSkillSelectionIndex = function() return 7 end
-local selectedFish = {itemID = 440, guid = "Item-selected"}
+local selectedFish = {itemID = 440, guid = "Item-selected", bag = 0,
+    IsBagAndSlot = function() return true end, GetBagAndSlot = function(self) return self.bag, 1 end}
 local selectedFishMixin = {GetItemID = function() return selectedFish.itemID end,
     GetItemGUID = function() return selectedFish.guid end}
 local transactionRecipeID = 445127
@@ -45,10 +46,11 @@ modernPage.SchematicForm = {
     GetRecipeInfo = function() return {recipeID = 445127, learned = true, isSalvageRecipe = true} end,
     GetTransaction = function() return {GetRecipeID = function() return transactionRecipeID end,
         GetSalvageAllocation = function() return selectedFishMixin end} end,
-    recipeSchematic = {recipeID = 445127, quantityMax = 5},
+    recipeSchematic = {recipeID = 445127, quantityMin = 5, quantityMax = 5},
 }
 C_Item = {GetItemID = function(item) assert(item ~= selectedFishMixin); return item.itemID end,
     GetItemGUID = function(item) return item.guid end,
+    GetItemLink = function(item) return "item:" .. item.itemID end,
     GetItemNameByID = function(id) return ({[440] = "Fish", [441] = "Other fish", [450] = "Fillet"})[id] end}
 C_CurrencyInfo = {GetCurrencyInfo = function() return {name = "Recycling tokens"} end}
 local craftCalls = 0
@@ -168,6 +170,18 @@ assert(selectedRecipeID == 445127 and selectedItemID == 440 and inputQuantity ==
 transactionRecipeID = 430315
 assert(not FC.CraftOutputReceipts.GetSalvageSelection(modernPage.SchematicForm), "reject a previous recipe's transaction")
 transactionRecipeID = 445127
+local previousFlux, capture = Flux, FC.InventoryAdapter.CaptureCraftCostStock
+local carried, generation, provider, sourceGeneration, costReceipts = 20, 1, "test", 4, {}
+Flux = {
+    AcquisitionCosts = {GetIdentity = function(link) return link end, GetCurrentOwner = function() return actor end,
+        RecordDisposition = function(receipt) costReceipts[#costReceipts + 1] = receipt end},
+    Inventory = {Containers = {GetCarriedBagIDs = function() return {0} end}},
+}
+FC.InventoryAdapter.CaptureCraftCostStock = function(ids)
+    assert(ids[440] == true and next(ids) == 440)
+    return {[440] = {quantity = carried, identity = "item:440"}},
+        {source = provider, sourceGeneration = sourceGeneration, bagGeneration = generation}
+end
 C_TradeSkillUI.CraftSalvage(445127, 1, selectedFish)
 sent("salvage-1", 445127)
 dispatch("TRADE_SKILL_CRAFT_BEGIN", 445127)
@@ -175,6 +189,7 @@ result(2, 2)
 result(90, 8, 450)
 result(90, 8, 450)
 finish("salvage-1", 445127)
+carried, generation = 15, 2
 clock = clock + 0.20
 dispatch("TRADE_SKILL_CURRENCY_REWARD_RESULT", {operationID = 90, currencyID = 451, quantity = 2})
 dispatch("TRADE_SKILL_CURRENCY_REWARD_RESULT", {operationID = 90, currencyID = 452, quantity = 5, firstCraftReward = true})
@@ -194,6 +209,40 @@ finish("salvage-wrong", 445127)
 clock = clock + 1
 flush()
 assert(#salvage == 1, "the submitted target must match the personal schematic selection")
+assert(#costReceipts == 1 and costReceipts[1].id == "salvage:player-one:salvage-1"
+    and costReceipts[1].quantity == 5 and costReceipts[1].identity == "item:440"
+    and costReceipts[1].source == "salvage" and costReceipts[1].confirmed)
+
+local function settleSalvage(operation, outcome)
+    local castGUID = "salvage-" .. operation
+    C_TradeSkillUI.CraftSalvage(445127, 1, selectedFish)
+    sent(castGUID, 445127)
+    dispatch("TRADE_SKILL_CRAFT_BEGIN", 445127)
+    result(operation, 4, 450)
+    finish(castGUID, 445127)
+    outcome()
+    clock = clock + 1
+    flush()
+end
+
+settleSalvage(90, function() end)
+assert(#costReceipts == 1 and #salvage == 1, "a replayed native operation does not debit again")
+clock = clock + 5
+flush()
+settleSalvage(92, function() carried, generation = 11, 3 end)
+assert(#costReceipts == 1 and #salvage == 2, "a different bag delta does not establish consumed quantity")
+settleSalvage(93, function() carried, generation, sourceGeneration = 6, 4, 5 end)
+assert(#costReceipts == 1 and #salvage == 3, "a changed inventory source generation prevents attribution")
+settleSalvage(94, function() carried = 1 end)
+assert(#costReceipts == 1 and #salvage == 4, "a delta without a fresh bag publication cannot be attributed")
+carried, selectedFish.bag = 5, 6
+settleSalvage(95, function() carried, generation = 0, 5 end)
+assert(#costReceipts == 1 and #salvage == 5, "a non-carried target cannot debit carried lots")
+selectedFish.bag, carried = 0, 5
+settleSalvage(96, function() carried, generation = 0, 6 end)
+assert(#costReceipts == 2 and #salvage == 6 and costReceipts[2].quantity == 5,
+    "a fully consumed target can debit the last carried stack")
+Flux, FC.InventoryAdapter.CaptureCraftCostStock = previousFlux, capture
 
 do
     local spellID, scrollID = 1309973, 211780

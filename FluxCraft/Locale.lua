@@ -416,11 +416,12 @@ FC.L = {
     planSurplusValue = "The full batch cost includes %d surplus.",
     planExpectedOutput = "Average batch output: %.2f",
     planExpectedQueued = "Estimated when queued (full batch)",
+    planExpectedQueuedBasis = "Queued forecast (full batch, selected cost basis)",
     planExpectedCost = "Materials per item at average yield: %s",
     planExpectedProfit = "Average profit if all output sells: %s",
     planProfitCompact = "|cffffd100Profit:|r %s%s",
     planEconomicsHint = "Plan estimate",
-    pricingMenuHint = "Right-click to choose how to price the plan.",
+    pricingMenuHint = "Click to choose how to price the plan.",
     pricingPreviewOnly = "Price choices apply to new previews.",
     pricesAuto = "Automatic market prices",
     pricesAuctionator = "Auctionator prices",
@@ -432,7 +433,7 @@ FC.L = {
     planCooldownPending = "On cooldown",
     planCharges = "%d/%d charges",
     planRecharge = "%s  •  Next charge %s",
-    planCooldownHours = "%dh %02dm",
+    planCooldownHours = "%dh",
     planCooldownDays = "%dd %02dh",
     recipeProfitUnknown = "—",
     recipeProfitTooltip = "Estimated profit per craft",
@@ -583,6 +584,15 @@ FC.L = {
     searchAuction = "Search auction",
     auctionatorSearchUnavailable = "Auction search is unavailable.",
     auctionShopping = "Shopping List",
+    auctionStockpile = "Stockpile",
+    auctionStockpileListButton = "Stockpile List",
+    closeAuctionStockpileList = "Hide Stockpile List",
+    auctionCraftingShopping = "Crafting Shopping List",
+    auctionStockpileShopping = "Stockpile Shopping List",
+    auctionRecipeShopping = "Recipe Shopping",
+    auctionStockpileShoppingEmpty = "No queued stockpile purchases.",
+    shoppingReviewAll = "Review all",
+    shoppingReviewAllHint = "Review offers in this list. Each purchase needs its own click.",
     closeAuctionShopping = "Hide List",
     shoppingThisCraftHint = "Right-click to shop for this recipe.",
     auctionatorButton = "Auctionator",
@@ -599,6 +609,8 @@ FC.L = {
     shoppingCost = "Cost",
     shoppingVendorPrice = "Vendor total %s. No cheaper auction offer found.",
     shoppingFindOffer = "Find offer",
+    shoppingStockpileAttemptQuantity = "%d × %s",
+    shoppingStockpileUncertain = "Check your Auction House purchases and inbox for %s.\n\nChoose Retry only if this Stockpile purchase did not go through.",
     shoppingFindLiveOffer = "Live offer",
     shoppingWaitingAuctionator = "Waiting for the Auctionator search.",
     shoppingFindItem = "Search",
@@ -764,6 +776,7 @@ FC.L = {
     ownerUnavailable = "The FluxUI acquisition service is unavailable.",
     offerUnavailable = "Open the matching bank or vendor. The planned offer is unavailable.",
     offerChanged = "The offer changed. Review the accepted plan before spending.",
+    bankStockpileProtected = "Stockpile settings protect this bank stock.",
     unsupportedRestockUnits = "This restock rule uses a counting unit that crafting cannot fulfill.",
     alreadyCovered = "This target is already covered.",
     noKnownCraft = "Open the profession that makes this item to observe its recipe.",
@@ -966,7 +979,7 @@ FC.L.network = {
     expired = "Check for return", expires = "Expires in %d h", cooldownHours = "%d h cooldown",
     cooldownOverview = "Cooldown crafts", cooldownBack = "Professions", cooldownBackStock = "Back to stock",
     cooldownNoRecipes = "No cooldown recipes recorded yet. Open a tradeskill to record its recipes.",
-    cooldownShortDays = "%dd%dh", cooldownShortHours = "%dh%02dm", cooldownDaysClock = "%dd %02d:%02d:%02d",
+    cooldownShortDays = "%dd%dh", cooldownShortHours = "%dh",
     cooldownBlockedShort = "Wait", cooldownReadyCharges = "%d ready",
     cooldownChargeCount = "%d/%d charges", cooldownRefresh = "Check profession for charges",
     cooldownFull = "%s · %s total",
@@ -999,6 +1012,7 @@ FC.L.network = {
     baganatorRequestHint = "Left-click to add one. Right-click to clear. Shift-click to choose a quantity.",
     baganatorCharacterStockHint = "Right-click to browse this character's stock.",
     accountStock = "Account stock",
+    accountInventory = "Flux Account Inventory",
     accountStockQuantity = "%d eligible across your characters",
     noAccountStock = "No matching transferable stock.",
     storageAll = "All items",
@@ -1222,99 +1236,31 @@ FC.L.market = {
     tsmVariant = "TradeSkillMaster variant price unknown",
 }
 
-FC.L.mailStorageSendFailed = "The game did not send the storage parcel. Check the Send Mail tab."
-FC.L.mailStorageDraftBusy = "Finish the current mail draft before working on this storage parcel."
-FC.L.mailStorageUnknownCharacter = "Choose one of your characters that has logged in with FluxLogistics on this client."
-FC.L.mailStorageMissingAttachments = "Attach the item stacks on the Send Mail tab first."
-FC.L.mailStorageBankOnly = "Storage parcels can contain item stacks only. Remove any money or C.O.D."
-FC.L.mailStorageAwaitingRefresh = "Waiting for the mailbox to finish loading."
-FC.L.mailStorageReturned = "Parcel returned. Open the original sender's mailbox to send it back."
-FC.L.mailStorageSending = "Sending the storage parcel."
-FC.L.mailStoragePickupFailed = "The game could not collect the stack. Check your bag space and try again."
-FC.L.mailStorageResumeFailed = "Waiting to verify the collected attachments."
-FC.L.mailStorageContinueAutomatically = "Storage will continue automatically when the mailbox is ready."
-FC.L.mailStorageConfirmAlt = "Log into %s once on this computer so FluxLogistics can verify the relay route."
-FC.L.mailStorageVerifyAlt = "Log into the sending alt once on this computer to enable automatic renewal."
-FC.L.mailStorageNativeBusy = "WoW is still processing the last mailbox action."
-FC.L.mailStorageReceiptPending = "Waiting to confirm which attachments reached your bags."
-FC.L.mailStorageDraftVerifying = "Waiting for WoW to show the attachment in Send Mail."
-FC.L.mailStorageDeliveryPending = "Waiting for WoW to confirm delivery of the storage parcel."
-FC.L.mailStorageNoMoney = "You need more money to pay the postage."
-FC.L.mailStorageBagLocked = "Waiting for the game to unlock the collected stacks."
-FC.L.mailStorageNoBagRoom = "Waiting for bag space. Storage will continue automatically."
-FC.L.mailStorageUnavailable = "Open your mailbox to use Mail Storage."
-FC.L.mailStorageNoEligibleAlt = "No confirmed alts can receive storage mail from this character."
-FC.L.mailStorageParcelExpired = "This storage parcel has expired."
-FC.L.mailStorageRelayForwarding = "Forwarding the storage parcel back to your character."
-FC.L.mailStorageRelayVisitAlt = "Open %s's mailbox to send the storage parcel back here."
-FC.L.mailStorageRelayFollowup = {
-    waiting = "Storage relay waiting",
-    waitingHelp = "The relay will continue when the mailbox is ready.",
-    visit = "Log into %s and open mail",
-    visitHelp = "Log into %s and open their mailbox. FluxLogistics will send the parcel back to %s automatically.",
-    check = "Check mail on %s",
-    unconfirmedHelp = "The game has not confirmed the send. Log into %s and open their mailbox. If the parcel arrived, FluxLogistics will send it back to %s automatically.",
-    relay = "Open mailbox to relay to %s",
-    relayHelp = "Open your mailbox. FluxLogistics will send the parcel back to %s automatically.",
-    relayActive = "Mail relay queued for %s",
-    relayActiveHelp = "Your mailbox is open. FluxLogistics will collect and forward the queued parcels to %s automatically.",
-    home = "Mail Storage on %s",
-    homeHelp = "Open the mailbox on %s to find the parcel in Mail Storage.",
-    returnHelp = "The relay deadline passed. Open the mailbox on %s to check for the parcel.",
-    resend = "Resend mail to %s",
-    resendHelp = "Open the mailbox on %s so FluxLogistics can resend the parcel to %s.",
+FC.L.materialStockpile = {
+    required = "Required %d", stock = "Observed stockpile %d", reserved = "Reserved %d",
+    reserve = "Minimum reserve %d", available = "Eligible from bags and bank %s",
+    market = "Auction estimate per item %s", coverage = "Attributed cost coverage %d / %d",
+    location = "Observed at %s · %s", shared = "Observed in %s", observed = "Last observed %s",
+    mailStorage = "Mail Storage", shortcut = "Ctrl-right-click to inspect stockpile",
 }
-FC.L.mailStorage = {
-    sendToAlt = "Send to Alt",
-    normalMail = "Normal Mail",
-    viewCharacter = "View character",
-    characterCrafts = "Crafts",
-    accountScope = "All Characters",
-    myMailStorage = "My Mail Storage",
-    myMail = "My Mail",
-    sourceFilter = "Source",
-    characterStockCount = "%d in stock",
-    observedStockHint = "Move this item into bags before requesting a transfer.",
-    characterRequestHint = "Click for bags. Shift-click for Mail Storage. Right-click to clear. Hold Ctrl to choose a quantity.",
-    requestToStorage = "%s (Mail Storage)",
-    requestToBags = "%s (Bags)",
-    title = "Mail Storage",
-    characterTitle = "%s · Mail Storage",
-    searchEmpty = "No matching stacks.",
-    inventoryEmpty = "No stacks are available yet.",
-    moreMail = "%d inbox messages are still outside the loaded list.",
-    renewals = "Renewals in progress %d",
-    preparing = "Working on your storage mail…",
-    countdown = "%dd %dh %dm left",
-    expiresAt = "Expires %s",
-    returnsAt = "Returns %s",
-    dateFormat = "%Y-%m-%d %H:%M",
-    expired = "Expired",
-    expiryUnknown = "Expiration unavailable",
-    sender = "From %s",
-    returned = "Returned parcel",
-    selectHint = "Click to take the stack. Right-click for parcel actions.",
-    groupedHint = "Click to take the earliest-expiring stack. Right-click to choose a stack or renew its parcel.",
-    groupedStacks = "%d items across %d stacks",
-    groupedStackDeadline = "Stack of %d · %s",
-    moreStackDetails = "%d more stacks",
-    groupedStackRange = "Stacks %d–%d of %d",
-    previousStackPage = "Previous stacks",
-    nextStackPage = "Next stacks",
-    earlierStackPages = "Back 10 pages",
-    laterStackPages = "Ahead 10 pages",
-    takeStack = "Take this stack",
-    stackChanged = "The mail changed. Select the stack again.",
-    sendDeposit = "Send to Storage",
-    depositHelp = "Attach item stacks, then choose a storage character. For Myself via an alt, open the alt's mailbox to forward the parcel back.",
-    depositUnavailable = "The storage recipient menu is unavailable.",
-    chooseRecipient = "Send attached stacks to",
-    noEligibleDraft = "No eligible mail route for this draft.",
-    depositSelf = "Myself via an alt",
-    returnParcel = "Return for Renewal",
-    resendParcel = "Resend Parcel",
-    resume = "Resume Storage Mail",
-    autoRenew = "Auto-renew within 24 hours",
-    page = "%d / %d",
-    unknownItem = "Item %d",
+
+FC.L.stockpilePicker = {
+    fillAll = "Fill all items", shopping = "Stockpile Shopping List",
+    bulkQueued = "%d added to Stockpile Shopping List · %d skipped",
+    bulkStopped = "Stockpile scan stopped · %d added · %d skipped",
+    bulkNoAuction = "Open the Auction House to check all Stockpile items.",
+    addItem = "Drop an item here, or click to enter its ID or link.",
+    variantConflict = "This item ID already has a policy for a different variant.",
+}
+
+FC.L.displayCostBasis = {
+    market = "Cost basis · Auction House", historical = "Cost basis · Stockpile cost",
+    mixed = "Cost basis · Mixed", cash = "Cost basis · Additional gold required",
+    unknown = "Unknown historical cost · Leave unknown",
+    marketFallback = "Unknown historical cost · Market estimate",
+    manualFallback = "Unknown historical cost · Manual estimate",
+    capFallback = "Estimate at stockpile cap",
+    coverage = "Historical cost coverage %d / %d",
+    historicalUnit = "Historical unit cost %s",
+    cashCaption = "Additional gold required %s",
 }

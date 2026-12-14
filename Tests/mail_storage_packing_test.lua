@@ -1,5 +1,5 @@
 local FC = {}
-local Packing = assert(loadfile("FluxCraft/MailStoragePacking.lua"))("FluxLogistics", FC)
+local Packing = assert(loadfile("../_FluxUI/Mail/MailStoragePacking.lua"))("_FluxUI", { MailStorageContext = FC, Flux = {} })
 
 local function parcel(id, count, sender)
     local entry = {id = id, complete = true, expiresAt = 200, sender = sender or "holder", items = {}}

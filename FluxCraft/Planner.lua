@@ -695,6 +695,10 @@ local function enqueueCraft(state, recipe, reagentChoice, executions, demand, co
         pending[#pending + 1] = {kind = "item", itemID = input.itemID, quantity = input.quantity,
             parentTaskId = taskId, parentNodeId = demand.nodeId, stack = stack,
             essenceInput = recipe.essenceAction ~= nil, prorate = prorate, checkCarried = checkCarried}
+        local link = input.itemLink or input.link
+        if type(link) == "string" and not (issecretvalue and issecretvalue(link)) then
+            pending[#pending].itemLink = link
+        end
     end
     if outputItemID then
         pending[#pending + 1] = {kind = "complete", taskId = taskId, itemID = outputItemID,
@@ -769,7 +773,9 @@ end
 local function addNode(state, demand)
     state.nextNodeId = state.nextNodeId + 1
     local nodeId = state.nextNodeId
-    setEntry(state, "nodes", nodeId, newNode(nodeId, demand.itemID, demand.quantity, state.owned[itemKey(demand.itemID)] or 0))
+    local node = newNode(nodeId, demand.itemID, demand.quantity, state.owned[itemKey(demand.itemID)] or 0)
+    node.itemLink = demand.itemLink
+    setEntry(state, "nodes", nodeId, node)
     local children = editEntry(state, "nodes", demand.parentNodeId).children
     children[#children + 1] = nodeId
     demand.nodeId = nodeId

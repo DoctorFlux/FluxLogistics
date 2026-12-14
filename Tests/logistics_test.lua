@@ -81,7 +81,8 @@ Flux.RestockPolicy.RegisterPlanner = function(provider)
     return registerPlanner(provider)
 end
 for _, name in ipairs({"Locale", "AdaptersInventory", "Planner", "Pricing", "Queue", "Clients", "Logistics"}) do
-    local path = name == "Logistics" and arg[2] or ("FluxCraft/" .. name .. ".lua")
+    local path = name == "Logistics" and arg[2] or name == "AdaptersInventory" and arg[3]
+        or ("FluxCraft/" .. name .. ".lua")
     assert(loadfile(path))("FluxLogistics", FC)
 end
 FC.Clients.GetGenericFreeSlots = function() return 10000 end
@@ -490,6 +491,32 @@ opened = false
 local merchantVisible, indexReady = false, false
 local available, liveBundlePrice, money = 5, 40, 400
 local vendorReceipts, vendorCalls = {}, {}
+do
+    local oldCosts, oldServerTime, oldCountVariant = Flux.AcquisitionCosts, GetServerTime, FC.InventoryAdapter.CountVariant
+    local fixture, costIDs = {rows = {}, variantCount = 0}, 0
+    FC.testVendorCost = fixture
+    function fixture.Enable()
+        Flux.AcquisitionCosts = {
+            GetCurrentOwner = function() return "fixture-cost-owner" end,
+            GetIdentity = function(link) return link end,
+            NewTransactionID = function() costIDs = costIDs + 1; return "vendor-cost:" .. costIDs end,
+            RecordAcquisition = function(receipt)
+                for _, earlier in ipairs(fixture.rows) do assert(earlier.id ~= receipt.id) end
+                fixture.rows[#fixture.rows + 1] = receipt
+                return true
+            end,
+        }
+        GetServerTime = function() return 1760000000 end
+        FC.InventoryAdapter.CountVariant = function(id, key)
+            if id == 503 and key == "item:503:0:1" then return fixture.variantCount end
+            if id == 62101 and key == "item:62101:0:1" then return stock[id] or 0 end
+        end
+    end
+    function fixture.Disable()
+        Flux.AcquisitionCosts, GetServerTime, FC.InventoryAdapter.CountVariant = oldCosts, oldServerTime, oldCountVariant
+    end
+    fixture.Enable()
+end
 Flux.Inventory.IsMerchantOpen = function() return merchantVisible end
 GetMoney = function() return money end
 FluxAuctionRestock.VendorSource = function(id)
@@ -503,6 +530,7 @@ FluxVendorAuto.GetLogisticsOffer = function(id)
     if not (merchantVisible and indexReady) or id < 503 or id > 507 then return nil end
     return {offerId = "vendor:fixture:" .. id, kind = "vendor", itemID = id, unit = "item",
         qualified = true, bundleSize = 5, bundlePrice = liveBundlePrice, availableUnits = available,
+        itemLink = id == 503 and "item:503:0:1" or nil,
         marketContext = "vendor:fixture", locationKey = "vendor:fixture"}
 end
 FluxVendorAuto.BuyForLogistics = function(offer, amount, validate)
@@ -553,17 +581,22 @@ InCombatLockdown = wasInCombat
 assert(#vendorCalls == 1, "purchase starts on the immediate index callback")
 drain()
 assert(#vendorCalls == 1 and vendorCalls[1].quantity == 5)
-assert(bundles.requirements[1].remaining == 10, "submission is not a receipt")
+assert(bundles.requirements[1].remaining == 10 and #FC.testVendorCost.rows == 0, "submission is not a receipt")
 available = 10
 policy.NotifyChanged("merchant")
 FC:Emit("INVENTORY_CHANGED")
 drain()
 assert(#vendorCalls == 1, "cannot issue another stack while the first receipt is unresolved")
 liveBundlePrice = 41
-stock[503], reports = 5, reports + 1
+FC.testVendorCost.variantCount, stock[503], reports = 5, 5, reports + 1
 FC:Emit("INVENTORY_CHANGED")
 drain()
 assert(#vendorReceipts == 1 and vendorReceipts[1].quantity == 5 and bundles.requirements[1].remaining == 5)
+do
+    local vendorCost = assert(FC.testVendorCost.rows[1])
+    assert(vendorCost.identity == "item:503:0:1" and vendorCost.quantity == 5 and vendorCost.copper == 40
+        and vendorCost.job == bundles.id and vendorCost.market == "vendor:fixture" and vendorCost.confirmed)
+end
 assert(#vendorCalls == 1, "changed merchant terms cannot raise the accepted bundle price")
 liveBundlePrice = 39
 policy.NotifyChanged("merchant")
@@ -573,9 +606,92 @@ stock[503], reports = 10, reports + 1
 FC:Emit("INVENTORY_CHANGED")
 drain()
 assert(bundles.status == "complete" and #vendorReceipts == 2)
+assert(#FC.testVendorCost.rows == 1, "an increase in a different variant cannot prove the price of this lot")
+FC.testVendorCost.Disable()
 assert(bundles.lastAcquisition.kind == "vendor" and bundles.lastAcquisition.status == "confirmed"
     and bundles.lastAcquisition.credited == 5 and bundles.lastAcquisition.addonVersion == "fixture-release"
     and bundles.lastAcquisition.clientBuild == "71037", "the verified vendor receipt and source must survive completion")
+
+do
+    local getOffer, buy, stockpile = FluxVendorAuto.GetLogisticsOffer, FluxVendorAuto.BuyForLogistics, FC.Stockpile
+    local cheaper = FC.Logistics.IsAuctionCheaperForVendor
+    local priorStock, priorVariant = stock[503], FC.testVendorCost.variantCount
+    local enabled, purchases, observedSpend = true, 0, 0
+    local variant, price, capacity = "item:503:0:1", 10, 4
+    local key = "stockpile/503/7"
+    FC.testVendorCost.Enable()
+    FC.Stockpile = {
+        GetPurchasePolicyKey = function(job, itemID)
+            if job.goal.finishedPurchase == key and itemID == 503 then return key end
+        end,
+        ValidateVendorPurchase = function(job, quantity, total, offer)
+            return enabled and job.characterKey == FC.state.characterKey and quantity == 4 and total == 14
+                and offer.itemLink == "item:503:0:1"
+        end,
+        RecordPurchase = function(_, quantity, copper)
+            assert(quantity == 4 and copper == 14)
+            observedSpend = observedSpend + copper
+        end,
+    }
+    FC.Logistics.IsAuctionCheaperForVendor = function() return true end
+    FluxVendorAuto.GetLogisticsOffer = function(itemID)
+        if itemID ~= 503 then return getOffer(itemID) end
+        return {offerId = "vendor:stockpile:503", kind = "vendor", itemID = 503,
+            itemLink = variant, unit = "item", qualified = true, bundleSize = 3, bundlePrice = price,
+            maxPurchaseUnits = capacity, exactQuantity = true, availableUnits = 20,
+            marketContext = "vendor:stockpile", locationKey = "vendor:stockpile"}
+    end
+    FluxVendorAuto.BuyForLogistics = function(offer, units, validate)
+        local copper = math.ceil(units * offer.bundlePrice / offer.bundleSize)
+        if not validate(offer, units, copper) then return false end
+        purchases = purchases + 1
+        return true, nil, units
+    end
+    local current = assert(policy.GetAcquisitions(503, FC.state.characterKey)[1])
+    local job = assert(FC.Logistics.QueueFinishedVendorPurchase(503, 4, variant, 14, key, current))
+    assert(not FC.Logistics.QueueFinishedVendorPurchase(503, 4, variant, 14, key, current),
+        "one policy approval cannot queue twice")
+    drain()
+    assert(purchases == 0 and not job.goal.autoBuyVendor, "Stockpile requires an explicit vendor action")
+    local entry = assert(FC.Queue.GetRequirements(job)[1])
+    assert(entry.kind == "vendor" and not FC.Logistics.GetAuctionNeed(entry), "the queue preserves the approved source")
+    enabled = false
+    assert(not FC.Logistics.Acquire(entry) and purchases == 0)
+    enabled, variant = true, "item:503:0:2"
+    assert(not FC.Logistics.Acquire(entry) and purchases == 0)
+    variant, price = "item:503:0:1", 13
+    assert(not FC.Logistics.Acquire(entry) and purchases == 0)
+    price, capacity = 10, 3
+    assert(not FC.Logistics.Acquire(entry) and purchases == 0)
+    capacity = 4
+    FC.testVendorCost.Disable()
+    assert(not FC.Logistics.Acquire(entry) and purchases == 0,
+        "an exact carried baseline is required before spending")
+    FC.testVendorCost.Enable()
+    local selection
+    for _, row in ipairs(policy.GetAcquisitionRequirements("vendor")) do
+        if row.jobId == job.id then selection = row; break end
+    end
+    assert(selection and policy.AcquireRequirement("vendor", selection) and purchases == 1 and job.acquisition)
+    assert(#FC.testVendorCost.rows == 1 and observedSpend == 0)
+    assert(FC.Logistics.Acquire(entry) == false and purchases == 1, "an outstanding receipt blocks another dispatch")
+    stock[503], reports = priorStock + 4, reports + 1
+    FC:Emit("INVENTORY_CHANGED")
+    assert(job.acquisition and job.requirements[1].remaining == 4 and #FC.testVendorCost.rows == 1,
+        "the same item ID with a different variant cannot settle a Stockpile vendor order")
+    FC.testVendorCost.variantCount, reports = priorVariant + 4, reports + 1
+    FC:Emit("INVENTORY_CHANGED")
+    drain()
+    local receipt = assert(FC.testVendorCost.rows[2])
+    assert(not job.acquisition and job.status == "complete" and job.requirements[1].vendorIssuedCopper == 14
+        and receipt.copper == 14 and receipt.policy == key and receipt.source == "vendor" and observedSpend == 14)
+    assert(#FC.testVendorCost.rows == 2 and purchases == 1)
+    table.remove(FC.testVendorCost.rows, 2)
+    FC.testVendorCost.Disable()
+    stock[503], FC.testVendorCost.variantCount, reports = priorStock, priorVariant, reports + 1
+    FluxVendorAuto.GetLogisticsOffer, FluxVendorAuto.BuyForLogistics = getOffer, buy
+    FC.Stockpile, FC.Logistics.IsAuctionCheaperForVendor = stockpile, cheaper
+end
 
 local whileOpen = acceptVendor(504, 5)
 assert(FC.Queue.SetPaused(whileOpen.id, true))
@@ -723,7 +839,13 @@ FC.Catalog.Snapshot = previousCatalog
 -- may update the shortage, but may not resolve an already issued old receipt.
 local inventoryListener, handovers
 local inventoryReliable = true
-Flux.Inventory.Register = function(_, callback) inventoryListener = callback end
+Flux.Inventory.Register = function(_, callback, options)
+    inventoryListener = callback
+    local watched = {}
+    for _, region in ipairs(options.regions) do watched[region] = true end
+    assert(watched.bags and watched.bank and watched.warband and watched.mail,
+        "manual moves and mail updates reach the same companion inventory adapter")
+end
 Flux.Inventory.IsReliable = function() return inventoryReliable end
 assert(FC.InventoryAdapter.Start(function(status, context)
     if status.handover then handovers = (handovers or 0) + 1 end
@@ -1310,6 +1432,47 @@ FC.MarketAdapter.QuoteItems = function()
     return {[ingredient] = 100, [output] = 300, [depletionIngredient] = 100, [depletionOutput] = 300}, {}
 end
 
+do
+    local previousStockpile, previousOrders, previousStock = FC.Stockpile, FC.NetworkOrders, stock[ingredient]
+    local previousCosts = Flux.AcquisitionCosts
+    local variantKey, countVariant = FC.InventoryAdapter.CraftVariantKey, FC.InventoryAdapter.CountVariant
+    local identity, sibling = ("item:%d:31"):format(ingredient), ("item:%d:32"):format(ingredient)
+    local rule = {link = identity, allowCrafting = true, minimumReserve = 5}
+    local matching, receipt = 2, {[identity] = 2}
+    stock[ingredient] = 2
+    Flux.AcquisitionCosts = {GetIdentity = function(link) return link end}
+    FC.InventoryAdapter.CraftVariantKey = function(id, link) return id == ingredient and link end
+    FC.InventoryAdapter.CountVariant = function(id, key) if id == ingredient and key == identity then return matching end end
+    FC.Stockpile = {
+        GetPolicy = function(id) if id == ingredient then return rule end end,
+        AvailableForCraft = function(id, amount)
+            if id ~= ingredient then return amount end
+            return rule.allowCrafting and math.max(0, amount - rule.minimumReserve) or 0
+        end,
+    }
+    FC.NetworkOrders = setmetatable({GetReceivedCraftStock = function(id)
+        if id == "confirmed-stockpile-craft" and receipt then return {[ingredient] = receipt} end
+    end}, {__index = previousOrders})
+    local function needs(order)
+        local plan = assert(FC.Logistics.Preview({recipeId = recipeID, quantity = 2, intent = "additional",
+            networkOrderID = order, disableNetworkSupply = true}))
+        return #plan.requirements > 0
+    end
+    assert(needs() and not needs("confirmed-stockpile-craft"),
+        "verified received copies are available to their craft even when the Stockpile reserve is held elsewhere")
+    matching, receipt = 2, {[identity] = 1}
+    assert(needs("confirmed-stockpile-craft"), "a partial receipt must not expose other protected copies")
+    matching, receipt, rule.allowCrafting = 0, {[sibling] = 2}, false
+    assert(not needs("confirmed-stockpile-craft"), "a blocked Stockpile variant does not block a verified sibling by itself")
+    matching = 1
+    assert(needs("confirmed-stockpile-craft"), "native crafting may select an older protected variant when mixed in bags")
+    matching = nil
+    assert(needs("confirmed-stockpile-craft"), "an unreadable variant observation keeps the existing protection")
+    FC.InventoryAdapter.CraftVariantKey, FC.InventoryAdapter.CountVariant = variantKey, countVariant
+    Flux.AcquisitionCosts = previousCosts
+    FC.Stockpile, FC.NetworkOrders, stock[ingredient] = previousStockpile, previousOrders, previousStock
+end
+
 local craft = {recipeId = recipeID, quantity = 5, intent = "additional"}
 local craftJob = assert(FC.Queue.Accept(FC.Logistics.Preview(craft), function() return FC.Logistics.Preview(craft) end))
 local craftEntry = assert(FC.Queue.GetRequirements(craftJob)[1])
@@ -1761,6 +1924,39 @@ do
         "a paid auction requirement cannot source twice and invalidates the previous grouped withdrawal")
 end
 original.requirement.auctionAwaiting = 0
+
+do
+    local previousStockpile = FC.Stockpile
+    assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", FC)
+    local function configure(allowCrafting)
+        assert(FC.Stockpile.SetPolicy(501, {target = 10, hardCap = 10, minimumReserve = 2,
+            allowRestock = false, allowCrafting = allowCrafting}))
+    end
+    configure(true)
+    local protected = assert(policy.GetAcquisitionRequirements("bank")[1])
+    assert(protected.quantity == 2 and protected.groupCount == 2 and not policy.AcquireRequirement("bank", bankRows[1]),
+        "competing exact and craft shares use one personal-bank reserve")
+    configure(false)
+    local supply = assert(policy.GetAcquisitionRequirements("bank")[1])
+    assert(supply.jobId == reservedBank.id and supply.quantity == 1 and not supply.groupKey,
+        "an explicit stock request and crafting consumption have separate permissions")
+    configure(true)
+    local oldStart = FluxBankRestock.StartLogistics
+    local validatePending, declinePending, pendingOffer
+    FluxBankRestock.StartLogistics = function(offer, units, validate, onDeclined)
+        assert(units == 2 and validate(offer, units))
+        validatePending, declinePending, pendingOffer = validate, onDeclined, offer
+        return true, nil, units
+    end
+    assert(policy.AcquireRequirement("bank", protected) and reservedBank.acquisition and queuedRecipe.acquisition)
+    configure(false)
+    assert(not validatePending(pendingOffer, 1, 0), "permission must be rechecked for every pending group member")
+    declinePending("offer_changed")
+    assert(not reservedBank.acquisition and not queuedRecipe.acquisition and issued == 0
+        and reservedBank.status == "queued" and queuedRecipe.status == "queued",
+        "declining a group before its first withdrawal releases both journals without cancelling either order")
+    FluxBankRestock.StartLogistics, FC.Stockpile = oldStart, previousStockpile
+end
 
 local validateMove, liveBankOffer
 FluxBankRestock.StartLogistics = function(offer, amount, validate)
@@ -2300,6 +2496,36 @@ local function testDirectBankAndVendorRestockTargets()
     local bankJob, bankEntry = accept("bank")
     local staleBankRow = assert(policy.GetAcquisitionRequirements("bank")[1])
     assert(bankEntry.kind == "bank" and staleBankRow.quantity == 28)
+    do
+        local previousStockpile = FC.Stockpile
+        assert(loadfile("FluxCraft/Stockpile.lua"))("FluxLogistics", FC)
+        local function configure(allowRestock)
+            assert(FC.Stockpile.SetPolicy(itemID, {target = 100, hardCap = 10, minimumReserve = 49,
+                allowRestock = allowRestock}))
+        end
+        configure(true)
+        local protected = assert(policy.GetAcquisitionRequirements("bank")[1])
+        assert(protected.quantity == 1 and not policy.AcquireRequirement("bank", staleBankRow))
+        local oldStart = FluxBankRestock.StartLogistics
+        local validatePending, declinePending, pendingOffer
+        FluxBankRestock.StartLogistics = function(offer, units, validate, onDeclined)
+            assert(units == 1 and validate(offer, units))
+            validatePending, declinePending, pendingOffer = validate, onDeclined, offer
+            return true, nil, units
+        end
+        assert(policy.AcquireRequirement("bank", protected) and bankJob.acquisition)
+        configure(false)
+        assert(not validatePending(pendingOffer, 1, 0))
+        declinePending("offer_changed")
+        assert(not bankJob.acquisition and bankJob.status == "queued"
+            and #policy.GetAcquisitionRequirements("bank") == 0,
+            "disabling bank restocking pauses an accepted order without leaving an unissued journal")
+        local replan = assert(FC.Logistics.Preview({itemID = itemID, quantity = 1, intent = "additional",
+            demand = assert(policy.GetDemand(demandID)), replaces = bankJob}))
+        assert(replan.requirements[1] and replan.requirements[1].kind == "auction",
+            "a newly reviewed ordinary goal selects another source instead of permission-blocked bank stock")
+        FluxBankRestock.StartLogistics, FC.Stockpile = oldStart, previousStockpile
+    end
     observe(39, 0)
     local bankRow = assert(policy.GetAcquisitionRequirements("bank")[1])
     assert(bankRow.quantity == 1 and not policy.AcquireRequirement("bank", staleBankRow),
@@ -2494,6 +2720,22 @@ local function testFractionalAuctionBudgets()
     local need = FC.Logistics.GetAuctionNeed(estimated)
     assert(estimated.requirement.maxTotalPrice == 11.5 and estimated.requirement.auctionSpent == 5
         and need.maxTotalPrice == 6 and need.toBuy == 1 and need.pendingIncoming == 1)
+    do (function()
+        local previous = FC.Stockpile
+        FC.Stockpile = {
+            GetPurchasePolicyKey = function(job) if job == estimated.job then return "stockpile/" .. fractional .. "/1" end end,
+            MatchesPurchase = function(job, id, key)
+                return job == estimated.job and id == fractional and key == "item:" .. fractional
+            end,
+        }
+        local paid, mailed, reportedPaid = FC.Logistics.GetStockpilePaidReceipts(fractional, "item:" .. fractional)
+        assert(paid == 1 and mailed == 0 and reportedPaid == 0,
+            "a confirmed auction receipt is available before mail observation")
+        for _, entry in ipairs(FC.testAuctionRows.GetRows()) do
+            assert(entry.jobId ~= estimated.job.id, "Stockpile purchases stay out of generic Restock rows")
+        end
+        FC.Stockpile = previous
+    end)() end
     local function temporaryRow(itemID)
         for _, entry in ipairs(FC.testAuctionRows.GetRows()) do if entry.itemID == itemID then return entry end end
     end
@@ -2519,6 +2761,24 @@ local function testFractionalAuctionBudgets()
 end
 testFractionalAuctionBudgets()
 print("Auctionator estimates retain fractional precision and authorize only whole copper within the accepted cap")
+
+do (function()
+    local savedAPI, clock = C_AuctionHouse, GetTime
+    GetTime = function() return 100 end
+    C_AuctionHouse = {
+        GetNumCommoditySearchResults = function() return 1 end,
+        HasFullCommoditySearchResults = function() return true end,
+        GetCommoditySearchResultInfo = function(id) return {itemID = id, unitPrice = 10, quantity = 50} end,
+    }
+    local id = 987654
+    assert(FC.Logistics.ObserveCommodityDepth(id))
+    local live = assert(FC.Logistics.GetLiveObservedAuctionBook(id))
+    assert(live.complete and live.commodity and not FC.Logistics.GetLiveObservedAuctionBook(id, true))
+    FC.Logistics.ClearAuctionPrices()
+    assert(not FC.Logistics.GetLiveObservedAuctionBook(id) and FC.Logistics.GetObservedAuctionBook(id) == live,
+        "closed auction depth may remain a planning estimate but cannot be a current stockpile offer")
+    C_AuctionHouse, GetTime = savedAPI, clock
+end)() end
 
 local function testLiveAuctionReview()
     assert(FC.Queue.Initialize({}))
@@ -2915,7 +3175,7 @@ do (function()
         if observed[id] and merchantVisible and indexReady then
             return {kind = "vendor", offerId = "vendor:all:" .. id, itemID = id, unit = "item", qualified = true,
                 bundleSize = 1, bundlePrice = 10, marketContext = "vendor:all", locationKey = "vendor:all", revision = "stable",
-                slot = stackLimit and id or nil}
+                itemLink = id == shared and "item:62101:0:1" or nil, slot = stackLimit and id or nil}
         end
     end
     FluxVendorAuto.BuyForLogistics = function(offer, amount, validate)
@@ -2997,6 +3257,7 @@ do (function()
         "the automatic pass respects the merchant preference even when plans are visible")
     assert(not FC.testRestockCraft.BuyVendorStage(stage.key .. "/stale") and merchantPresses == 0 and #calls == 0,
         "the pending action must reject an expired vendor stage before routing to the merchant")
+    FC.testVendorCost.Enable()
     assert(FC.testRestockCraft.BuyVendorStage(stage.key) and merchantPresses == 1 and #calls == 4
         and receipt(first, shared) and receipt(second, shared) and receipt(independent, extra)
         and receipt(first, thread) and receipt(second, dye)
@@ -3014,6 +3275,7 @@ do (function()
     assert(#calls == 4 and not independent.acquisition and outstanding(independent) == 0,
         "the unrelated receipt cannot settle either share of the combined material")
     carried(shared, 2)
+    assert(#FC.testVendorCost.rows == 1, "the first share cannot prove the whole grouped purchase")
     assert(#calls == 4 and not first.acquisition and not vendorTarget(first, shared)
         and receipt(second, shared).credited == 0 and vendorTarget(second, shared).pending
         and ordersOf(shared) == 1,
@@ -3021,6 +3283,11 @@ do (function()
     carried(dye, 2)
     assert(receipt(second, shared) and not receipt(second, dye) and not vendorTarget(second, dye))
     carried(shared, 4)
+    local combinedCost = FC.testVendorCost.rows[2]
+    assert(#FC.testVendorCost.rows == 2 and combinedCost.identity == "item:62101:0:1"
+        and combinedCost.quantity == 4 and combinedCost.copper == 40,
+        "a shared native purchase records one confirmed total across both jobs")
+    FC.testVendorCost.Disable()
     assert(#calls == 4 and outstanding(first) == 0 and outstanding(second) == 0 and outstanding(later) == 1
         and not first.acquisition and not second.acquisition and ordersOf(laterItem) == 0,
         "the temporary requirements disappear after each carried allocation is credited once")

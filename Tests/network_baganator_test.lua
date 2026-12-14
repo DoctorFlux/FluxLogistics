@@ -79,9 +79,10 @@ local ns = {
             calls[#calls + 1] = {id = id, actor = actor, location = location, anchor = anchor}
             return true
         end,
-        ToggleBaganatorMail = function(actor, backpack) mailCall("toggle", actor, backpack) end,
-        UpdateBaganatorMail = function(actor, backpack) mailCall("update", actor, backpack) end,
-        CloseBaganatorMail = function(backpack) mailCall("close", nil, backpack) end,
+        OpenAllCharacterStock = function(actor, backpack, source)
+            assert(source == "mail")
+            mailCall("open", actor, backpack)
+        end,
         HasCharacterMail = function(actor) return mailAvailable[actor] end,
     },
 }
@@ -274,13 +275,13 @@ assert(toolbar:GetNumPoints() == 1 and toolbar.width == 26 and toolbar.height ==
     and geometryWrites.clear == 1 and geometryWrites.point == 1 and geometryWrites.size == 1 and geometryWrites.level == 1,
     "the resize repairs changed geometry together, including an extra anchor")
 toolbar:OnClick()
-assert(mailCalls[#mailCalls].action == "toggle" and mailCalls[#mailCalls].actor == "alt-realm"
+assert(mailCalls[#mailCalls].action == "open" and mailCalls[#mailCalls].actor == "alt-realm"
     and mailCalls[#mailCalls].backpack == backpack, "Mail uses the displayed character")
 
 mailAvailable["alt-realm"] = false
 ns.NetworkBaganator.RefreshMail()
 local before = #mailCalls
-assert(not toolbar.shown and mailCalls[before].action == "close", "collecting the final mail hides its button and viewer")
+assert(not toolbar.shown, "collecting the final mail hides its button")
 toolbar:OnClick()
 assert(#mailCalls == before, "a stale mail control cannot reopen an empty mailbox")
 mailAvailable["alt-realm"] = true
@@ -288,8 +289,9 @@ ns.NetworkBaganator.RefreshMail()
 assert(toolbar.shown and builds == 1, "new verified mail reuses the native toolbar control")
 
 backpack:UpdateForCharacter("Self-Realm")
-assert(mailCalls[#mailCalls].action == "update" and mailCalls[#mailCalls].actor == "self-realm",
-    "the mailbox follows the selected character")
+assert(#mailCalls == before, "switching the displayed character does not open an inventory automatically")
+toolbar:OnClick()
+assert(mailCalls[#mailCalls].actor == "self-realm", "Mail opens the currently displayed character")
 backpack:UpdateForCharacter("Alt-Realm")
 bagItem.BGR.itemLink = "item:249391"
 bagItem:OnClick("LeftButton")
@@ -308,104 +310,15 @@ registry.SetButtonsShown()
 assert(not toolbar.shown, "visibility follows the native toolbar")
 backpack.visible = false
 backpack:OnHide()
-assert(mailCalls[#mailCalls].action == "close" and mailCalls[#mailCalls].backpack == backpack)
+assert(not toolbar.shown or not backpack:IsVisible(), "closing bags hides the launcher without touching Account Inventory")
 
-local stockCalls, widgets = {}, {}
-local accountButton, initialized
-local panel = frame()
-panel.GetName = function() return "Baganator_CharacterSelectFrameFixture" end
-panel.IsVisible = function(self) return self.visible == true end
-panel.HookScript = backpack.HookScript
-local rosterLabels = {}
-panel.CreateFontString = function(self)
-    local label = {SetPoint = noop, SetText = function(widget, value) widget.text = value end}
-    rosterLabels[#rosterLabels + 1] = label
-    return label
-end
-panel.SearchBox, panel.ManageCharactersButton = {}, {}
-panel.ScrollBar = {SetPoint = noop}
-panel.ScrollBox = {
-    SetPoint = noop,
-    GetFrames = function() return widgets end,
-}
-ScrollUtil = {AddInitializedFrameCallback = function(_, fn, owner)
-    assert(not initialized)
-    initialized = function(row) fn(owner, row) end
-end}
-local overlays = {}
-local accountLabel = {ClearAllPoints = noop, SetPoint = noop,
-    SetJustifyH = function(self, value) self.justification = value end}
-GameFontHighlight = {}
-CreateFrame = function(kind, _, parent, template)
-    local control = {
-        SetScript = function(self, event, handler) self[event] = handler end,
-        SetShown = function(self, shown) self.shown = shown end,
-        SetHeight = noop, SetPoint = noop, SetAllPoints = noop, EnableMouse = noop,
-        SetText = function(self, value) self.text = value end,
-        GetParent = function() return parent end,
-    }
-    if kind == "Button" then
-        assert(parent == panel and template == nil, "the account entry uses a flat row")
-        control.SetNormalFontObject = function(_, font) assert(font == GameFontHighlight) end
-        control.SetHighlightAtlas = function(self, atlas) self.highlight = atlas end
-        control.GetFontString = function() return accountLabel end
-        accountButton = control
-    else
-        assert(kind == "Frame" and parent.fullName)
-        overlays[parent] = control
-    end
-    return control
-end
-ns.NetworkUI.OpenAccountStock = function(anchor) stockCalls[#stockCalls + 1] = {anchor = anchor} end
-ns.NetworkUI.OpenAllCharacterStock = function(actor, anchor)
-    stockCalls[#stockCalls + 1] = {actor = actor, anchor = anchor}
-end
-local function characterRow(name, enabled)
-    local row = frame(panel.ScrollBox)
-    row.fullName, row.enabled = name, enabled
-    row.IsEnabled = function(self) return self.enabled end
-    row.IsVisible = function() return true end
-    row.HookScript = backpack.HookScript
-    row.OnClick = noop
-    return row
-end
-local row = characterRow("Alt-Realm", true)
-widgets[1] = row
-local characterDetails = {regionType = "ButtonFrame", region = panel}
-listeners[1](characterDetails)
-assert(not accountButton, "do not build the controls before the native hidden picker has initialized")
-panel.visible = true
-panel:OnShow()
-listeners[1](characterDetails)
-assert(accountButton.text == "Account stock" and #rosterLabels == 1 and rosterLabels[1].text
-    and row.OnClick == noop, "the Baganator picker only shows the existing browse hint under Account stock")
-assert(accountButton.highlight == "search-highlight" and accountLabel.justification == "LEFT")
-accountButton:OnClick()
-assert(#stockCalls == 1 and stockCalls[1].anchor == panel, "the header opens searchable account stock")
-row:OnMouseDown("LeftButton")
-row:OnMouseUp("LeftButton")
-assert(#stockCalls == 1, "native left-click selection remains independent")
-row:OnMouseDown("RightButton")
-row:OnMouseUp("RightButton")
-assert(#stockCalls == 2 and stockCalls[2].actor == "alt-realm" and stockCalls[2].anchor == panel)
-row:OnMouseDown("RightButton")
-row.fullName = "Self-Realm"
-row:OnMouseUp("RightButton")
-assert(#stockCalls == 2, "a pooled row cannot open a different character after recycling")
-row.enabled = false
-row:OnDisable()
-local selected = assert(overlays[row], "the disabled native selection retains a right-click surface")
-selected:OnMouseDown("RightButton")
-selected:OnMouseUp("RightButton")
-assert(selected.shown and #stockCalls == 3 and stockCalls[3].actor == "self-realm",
-    "the selected current character can also show unified storage")
-row.enabled = true
-row:OnEnable()
-assert(not selected.shown)
-local inserted = characterRow("Alt-Realm", true)
-initialized(inserted)
-inserted:OnMouseDown("RightButton")
-inserted:OnMouseUp("RightButton")
-assert(#stockCalls == 4 and stockCalls[4].actor == "alt-realm", "rows allocated while scrolling receive the same action")
-
-print("Baganator cached stock requests, verified Mail toolbar, and All Characters storage passed")
+local picker = frame()
+picker.GetName = function() return "Baganator_CharacterSelectFrameFixture" end
+picker.IsVisible = function() return true end
+picker.HookScript = function() error("the native picker must be left alone") end
+picker.SearchBox, picker.ManageCharactersButton = {}, {}
+picker.ScrollBar = {}
+picker.ScrollBox = {GetFrames = function() return {} end}
+CreateFrame = function() error("the native picker must not gain an Account Stock control") end
+listeners[1]({regionType = "ButtonFrame", region = picker})
+print("Baganator cached stock requests, shared Mail launcher and unchanged native picker passed")

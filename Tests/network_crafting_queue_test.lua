@@ -772,6 +772,10 @@ local function accountStockCraftSendsMaterialsFirst(client, interface, mode)
             return order.sourceLocation
         end,
         GetRequestCarriedCount = function() return carried[active.key] end,
+        ValidateLocalMailAttachment = function(selected)
+            return active == requester and mailStock > 0 and selected.index == 1 and selected.slot == 2
+                and selected.count == mailStock
+        end,
         FindLocalMailAttachment = function(key, itemID, needed)
             if active == requester and key == requester.key and itemID == ingredient and needed == mailStock
                 and mailStock > 0 then return {index = 1, slot = 2, count = mailStock} end

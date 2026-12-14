@@ -31,22 +31,38 @@ local function localRetrieval(order, location)
         and pickupLocations[location or order.sourceLocation] == true
 end
 
-local function pickupCounts(order, inventory, mailCounts)
+local function pickupCounts(order, inventory, mailCounts, mailVariants)
     local count = inventory.GetLocalPickupCount or inventory.GetLiveLocationCount
     if not count then return end
     local source
     if mailCounts ~= nil and order.sourceLocation == "mail" then
         if not mailCounts then return end
-        source = mailCounts[order.itemID] or 0
+        local identity = order.requestedIdentity
+        if not identity then
+            source = mailCounts[order.itemID] or 0
+        elseif mailVariants then
+            if mailVariants.unknown[order.itemID] then return end
+            source = mailVariants.counts[identity] or 0
+        else
+            source = count(order.sourceKey, order.sourceLocation, order.itemID, identity)
+        end
     else
-        source = count(order.sourceKey, order.sourceLocation, order.itemID)
+        source = count(order.sourceKey, order.sourceLocation, order.itemID, order.requestedIdentity)
     end
-    local bags = source ~= nil and count(order.sourceKey, "bags", order.itemID)
+    local bags = source ~= nil and count(order.sourceKey, "bags", order.itemID, order.requestedIdentity)
     if type(source) == "number" and type(bags) == "number" then return {source = source, bags = bags} end
 end
 
 local function token(value)
     return type(value) == "string" and value ~= "" and value or nil
+end
+
+function Orders.StockRequestKey(itemID, identity)
+    if issecretvalue and issecretvalue(identity) then return end
+    if identity == nil then return itemID end
+    local inventory = FC.NetworkInventory
+    local exact = inventory and inventory.GetItemIdentity and inventory.GetItemIdentity(itemID, identity)
+    if exact == identity then return exact end
 end
 
 local function positiveInteger(value)
@@ -129,19 +145,33 @@ local function saved(world, create)
         store = {schema = schema, serial = 0, worlds = {}}
         db.networkOrders = store
     end
+    if store == nil then return nil, nil, true end
     if type(store) ~= "table" or store.schema ~= schema or type(store.worlds) ~= "table" then return end
     local partition = store.worlds[world]
     if partition == nil and create then
         partition = {orders = {}, revision = 0}
         store.worlds[world] = partition
     end
+    if partition == nil then return nil, nil, true end
     if type(partition) ~= "table" or type(partition.orders) ~= "table" then return end
-    return partition, store
+    return partition, store, true
 end
 
 local function changed(partition, id)
     partition.revision = (tonumber(partition.revision) or 0) + 1
     if FC.Emit then FC:Emit("NETWORK_ORDERS_CHANGED", id) end
+end
+
+local function touchStockHandoff(partition, requesterKey)
+    partition.stockHandoffAt = partition.stockHandoffAt or {}
+    partition.stockHandoffAt[requesterKey] = now()
+end
+
+function Orders.GetStockHandoffAt()
+    local actor, world = context()
+    local partition = saved(world)
+    local timestamps = partition and partition.stockHandoffAt
+    if type(timestamps) == "table" then return timestamps[actor.key] end
 end
 
 local function isOpen(order)
@@ -269,12 +299,12 @@ end
 
 local function match(order, args, actor, source, location, accountCraft, observed)
     return order.requesterKey == actor.key and order.sourceKey == source.key and order.kind == args.kind
-        and order.itemID == args.itemID
+        and order.itemID == args.itemID and order.requestedIdentity == args.requestedIdentity
         and order.requestedCasts == args.requestedCasts and (args.requestedCasts ~= nil or order.quantity == args.quantity)
         and order.bonusPolicy == args.bonusPolicy
         and order.sourceLocation == location and order.linkedJobID == args.linkedJobID
         and order.linkedRequirementID == args.linkedRequirementID
-        and order.accountCraft == accountCraft
+        and order.accountCraft == accountCraft and order.stockpileFillPolicy == args.stockpileFillPolicy
         and (order.recipeId == args.recipeId or observed and not order.cooldownGroup and not order.cooldownDeferred
             and not order.chainRootID and not order.parentOrderID and not order.chainStopped
             and matchesObservedRecipe(observed, order.recipeId))
@@ -282,18 +312,22 @@ end
 
 local function newOrder(id, args, actor, sourceKey, location)
     return {id = id, status = "requested", kind = args.kind, itemID = args.itemID, quantity = args.quantity,
-        requestedCasts = args.requestedCasts, bonusPolicy = args.bonusPolicy,
+        requestedIdentity = args.requestedIdentity, requestedCasts = args.requestedCasts, bonusPolicy = args.bonusPolicy,
         rootOutputForecast = args.rootOutputForecast,
+        stockpileFillPolicy = args.stockpileFillPolicy, stockpileApprover = args.stockpileApprover,
         requesterKey = actor.key, sourceKey = sourceKey, recipeId = args.recipeId, sourceLocation = location,
         linkedJobID = args.linkedJobID, linkedRequirementID = args.linkedRequirementID,
         createdAt = now(), interface = tonumber(actor.interface)}
 end
 
-local function create(args, accountCraft, observed)
+local function create(args, accountCraft, observed, preparedSupply)
     if type(args) ~= "table" or (args.kind ~= "craft" and args.kind ~= "item")
         or not positiveInteger(args.itemID) or not positiveInteger(args.quantity)
         or (args.kind == "craft" and not reference(args.recipeId))
         or (args.kind == "item" and args.recipeId ~= nil)
+        or args.stockpileFillPolicy and not (accountCraft and args.kind == "craft" and preparedSupply)
+        or args.requestedIdentity ~= nil and (not (args.kind == "item" or args.stockpileFillPolicy)
+            or not Orders.StockRequestKey(args.itemID, args.requestedIdentity))
         or (args.linkedJobID ~= nil and not reference(args.linkedJobID))
         or (args.linkedRequirementID ~= nil and (not reference(args.linkedRequirementID) or args.linkedJobID == nil)) then
         return nil, "invalid-request"
@@ -318,7 +352,12 @@ local function create(args, accountCraft, observed)
     end
 
     local actor, world, inventory = context()
-    if not actor or actor.key ~= args.requesterKey or not token(args.sourceKey) then return nil, "actor-unavailable" end
+    if not actor or not token(args.sourceKey) then return nil, "actor-unavailable" end
+    local requester = actor
+    if actor.key ~= args.requesterKey then
+        requester = args.stockpileFillPolicy and args.stockpileApprover == actor.key and inventory.GetActor(args.requesterKey)
+        if not requester or requester.key ~= args.requesterKey or scope(requester) ~= world then return nil, "actor-unavailable" end
+    end
     local source = args.sourceKey == actor.key and actor or inventory.GetActor(args.sourceKey)
     if not source or source.key ~= args.sourceKey or world ~= scope(source) then return nil, "source-unavailable" end
     local partition, store = saved(world, true)
@@ -327,17 +366,19 @@ local function create(args, accountCraft, observed)
     for _, order in pairs(partition.orders) do
         if isOpen(order) then
             if (order.mailboxRequest == true) == mailbox and order.delivery == args.delivery
-                and match(order, args, actor, source, location, accountCraft, observed) then
+                and match(order, args, requester, source, location, accountCraft, observed) then
                 if order.recipeId == args.recipeId then matchingOrder = order; break end
                 matchingOrder = matchingOrder or order
             elseif pickup and localRetrieval(order) and order.sourceLocation == location and order.itemID == args.itemID
-                and order.requesterKey == actor.key then return nil, "linked-request-exists" end
+                and order.requestedIdentity == args.requestedIdentity and order.requesterKey == actor.key then
+                return nil, "linked-request-exists"
+            end
             -- One linked requirement has one source until its request closes.
             if args.linkedJobID ~= nil and order.requesterKey == actor.key and order.linkedJobID == args.linkedJobID
                 and order.linkedRequirementID == args.linkedRequirementID then return nil, "linked-request-exists" end
         end
     end
-    if matchingOrder then
+    if matchingOrder and not args.inventoryIncrement then
         if accountCraft and stageAccountCraftSupply(matchingOrder, actor, inventory, world, partition, store) then
             changed(partition, matchingOrder.id)
         end
@@ -346,12 +387,20 @@ local function create(args, accountCraft, observed)
 
     local id = (tonumber(store.serial) or 0) + 1
     if not positiveInteger(id) or partition.orders[id] then return nil, "saved-unavailable" end
-    local order = newOrder(id, args, actor, source.key, location)
+    local order = newOrder(id, args, requester, source.key, location)
     order.accountCraft = accountCraft
     order.mailboxRequest, order.delivery = mailbox or nil, args.delivery
+    local serial = store.serial
     store.serial, partition.orders[id] = id, order
-    if accountCraft then stageAccountCraftSupply(order, actor, inventory, world, partition, store) end
+    if accountCraft then
+        local staged = stageAccountCraftSupply(order, actor, inventory, world, partition, store, preparedSupply)
+        if preparedSupply and not staged then
+            store.serial, partition.orders[id] = serial, nil
+            return nil, "source-queue-unavailable"
+        end
+    end
     if pickup then pickupObservations[order] = pickupCounts(order, inventory) end
+    if order.kind == "item" and not order.linkedJobID then touchStockHandoff(partition, actor.key) end
     changed(partition, id)
     return view(order, actor.key, partition)
 end
@@ -391,6 +440,8 @@ local function normalizeRoutes(routes, recipient, itemID, inventory, world, ance
         if budget.remaining < 0 or type(route) ~= "table" or not positiveInteger(route.itemID)
             or itemID and route.itemID ~= itemID or not positiveInteger(route.quantity)
             or (route.kind ~= "craft" and route.kind ~= "item") or not token(route.sourceKey) then return end
+        local identity = route.requestedIdentity
+        if identity ~= nil and (route.kind ~= "item" or not Orders.StockRequestKey(route.itemID, identity)) then return end
         local location = route.sourceLocation or "bags"
         local own = route.sourceKey == recipient.key
         local pickup = own and route.kind == "item" and pickupLocations[location]
@@ -412,7 +463,7 @@ local function normalizeRoutes(routes, recipient, itemID, inventory, world, ance
         end
         result[#result + 1] = {kind = route.kind, itemID = route.itemID, quantity = route.quantity,
             sourceKey = source.key, requesterKey = recipient.key, sourceLocation = location,
-            recipeId = route.recipeId, dependencies = dependencies,
+            recipeId = route.recipeId, dependencies = dependencies, requestedIdentity = identity,
             purchases = route.kind == "craft" and route.purchases or nil,
             ownedStock = route.kind == "craft" and normalizeOwnedStock(route.ownedStock) or nil,
             supplyChoices = route.kind == "craft" and craftSourceChoices(route.sourceChoices) or nil}
@@ -449,6 +500,7 @@ local function stageSupplyRoute(route, rootID, parentID, interface, partition, s
         requesterKey = route.requesterKey, sourceKey = route.sourceKey, recipeId = route.recipeId,
         bonusPolicy = route.kind == "craft" and bonusPolicy or nil,
         sourceLocation = route.sourceLocation, supplyChoices = route.supplyChoices, ownedStock = route.ownedStock,
+        requestedIdentity = route.requestedIdentity,
         chainRootID = rootID or id, parentOrderID = parentID,
         createdAt = staged.createdAt, interface = interface}
     staged.orders[id] = order
@@ -467,15 +519,21 @@ local function stageSupplyRoute(route, rootID, parentID, interface, partition, s
     return order
 end
 
-function stageAccountCraftSupply(order, actor, inventory, world, partition, store)
+function stageAccountCraftSupply(order, actor, inventory, world, partition, store, prepared)
     local crafting = FC.NetworkCrafting
     if not crafting or not crafting.PlanRequestSupply or order.status ~= "requested" or not order.accountCraft
-        or order.sourceQueueID or order.cooldownDeferred
+        or order.sourceQueueID or order.cooldownDeferred or order.stockpileFillPolicy and not prepared
         or order.dependencyIDs or order.ownedStock or order.chainStopped then return end
     local crafter = inventory.GetActor(order.sourceKey)
     if not crafter or crafter.key ~= order.sourceKey or scope(crafter) ~= world then return end
-    local routes, _, choices, purchases, ownedStock, tree = crafting.PlanRequestSupply(order.itemID, order.recipeId, order.sourceKey, order.quantity,
-        order.requestedCasts)
+    local routes, choices, purchases, ownedStock, tree
+    if prepared then
+        routes, choices, purchases, ownedStock = prepared.routes, prepared.choices, prepared.purchases, prepared.owned
+    else
+        local ignored
+        routes, ignored, choices, purchases, ownedStock, tree = crafting.PlanRequestSupply(order.itemID, order.recipeId,
+            order.sourceKey, order.quantity, order.requestedCasts)
+    end
     if not routes then return end
     routes = normalizeRoutes(routes, crafter, nil, inventory, world, {}, {remaining = 128})
     if not routes then return end
@@ -487,7 +545,8 @@ function stageAccountCraftSupply(order, actor, inventory, world, partition, stor
         if not child then return end
         dependencies[#dependencies + 1] = child.id
     end
-    if order.sourceKey ~= order.requesterKey and not stagePurchases(purchases, crafter.key, order.id, order.id,
+    if (order.sourceKey ~= order.requesterKey or order.stockpileFillPolicy)
+        and not stagePurchases(purchases, crafter.key, order.id, order.id,
         tonumber(actor.interface), partition, staged, dependencies) then return end
     ownedStock = normalizeOwnedStock(ownedStock)
     local committed = #dependencies > 0 or ownedStock ~= nil
@@ -496,7 +555,7 @@ function stageAccountCraftSupply(order, actor, inventory, world, partition, stor
         tree.recipeId = order.recipeId
         order.pendingCraftTree = tree
     end
-    if not committed then return saveTree end
+    if not committed then return saveTree or prepared ~= nil end
     for id, child in pairs(staged.orders) do partition.orders[id] = child end
     store.serial = staged.serial
     order.dependencyIDs = #dependencies > 0 and dependencies or nil
@@ -511,6 +570,10 @@ local function appendSupplySignature(routes, parts)
         for _, field in ipairs({"kind", "itemID", "quantity", "sourceKey", "sourceLocation", "recipeId"}) do
             local value = tostring(route[field] or "")
             parts[#parts + 1] = #value .. ":" .. value
+        end
+        if route.requestedIdentity then
+            local identity = route.requestedIdentity
+            parts[#parts + 1] = "variant:" .. #identity .. ":" .. identity
         end
         appendSupplySignature(route.dependencies or {}, parts)
     end
@@ -539,6 +602,7 @@ local function sameSupplyRoute(order, route)
     return order.kind == route.kind and order.itemID == route.itemID and order.quantity == route.quantity
         and order.sourceKey == route.sourceKey and order.requesterKey == route.requesterKey
         and order.sourceLocation == route.sourceLocation and order.recipeId == route.recipeId
+        and order.requestedIdentity == route.requestedIdentity
 end
 
 local function replacementMembers(job, actor, world, inventory, partition)
@@ -651,15 +715,35 @@ local function replacementStockAvailable(staged, oldJob)
         if order.kind == "item" then
             local itemID, source, location = order.itemID, order.sourceKey, order.sourceLocation
             local key = stockKey(source, location, itemID)
-            held[key] = (held[key] or 0) + order.quantity
+            if network.AddSupplyReservation then network.AddSupplyReservation(held, key, order.quantity, order.requestedIdentity)
+            else held[key] = (held[key] or 0) + order.quantity end
             local available = network.GetStockRequestLimit(data, itemID, order.requesterKey, source, location, staged.createdAt)
             if not positiveInteger(available) or available < held[key] then return false end
+            if order.requestedIdentity then
+                if not network.GetSupplyReservation then return false end
+                local exact = network.GetStockRequestLimit(data, itemID, order.requesterKey, source, location,
+                    staged.createdAt, order.requestedIdentity)
+                if not positiveInteger(exact) or exact < network.GetSupplyReservation(held, key, order.requestedIdentity) then
+                    return false
+                end
+            end
             local combined = held[stockKey(source, "bags-bank", itemID)]
             if combined and characterStock[location] and source ~= order.requesterKey then
                 local capacity = network.GetStockRequestLimit(data, itemID, order.requesterKey, source, "bags-bank", staged.createdAt)
                 local bags = held[stockKey(source, "bags", itemID)] or 0
                 local bank = held[stockKey(source, "bank", itemID)] or 0
                 if not positiveInteger(capacity) or capacity < combined + bags + bank then return false end
+                local identity = order.requestedIdentity
+                if identity then
+                    local function exactHeld(slot)
+                        return network.GetSupplyReservation(held, stockKey(source, slot, itemID), identity)
+                    end
+                    local exact = network.GetStockRequestLimit(data, itemID, order.requesterKey, source, "bags-bank",
+                        staged.createdAt, identity)
+                    if not positiveInteger(exact) or exact < exactHeld("bags-bank") + exactHeld("bags") + exactHeld("bank") then
+                        return false
+                    end
+                end
             end
         end
     end
@@ -808,6 +892,13 @@ end
 
 Orders.Get = publicOrder
 
+function Orders.GetHistoryOrder(world, id, createdAt)
+    local _, current = context()
+    if not current or current ~= world or not positiveInteger(id) or not positiveInteger(createdAt) then return end
+    local order = publicOrder(id)
+    if order and order.createdAt == createdAt then return order end
+end
+
 function Orders.GetQueueGroupOrder(id)
     if Orders.Get ~= publicOrder then return Orders.Get(id) end
     return getOrder(id, true)
@@ -846,6 +937,17 @@ function Orders.GetOpen(sentToRecipient, matchesRequirement)
     end
     if not accept and matchesRequirement and canScopeOrderList(partition) then accept = matchesRequirement end
     return (list(actor, partition, false, accept, not sentToRecipient))
+end
+
+function Orders.HasCharacterDependencies(actor)
+    local partition = saved(scope(actor))
+    if not partition then return false end
+    for _, order in pairs(partition.orders) do
+        if type(order) == "table" and (order.sourceKey == actor.key or order.requesterKey == actor.key)
+            and (order.status == "requested" or order.status == "ready" or order.status == "sent"
+                or type(order.mail) == "table" and hasUnsettledShipment(order)) then return true end
+    end
+    return false
 end
 
 function Orders.GetOpenMailboxOrders(actorKey)
@@ -926,12 +1028,13 @@ local function sameStockScope(left, right)
     return left == right or (left == "bags-bank" or right == "bags-bank") and characterStock[left] and characterStock[right]
 end
 
-local function requestedSourceQuantity(partition, itemID, sourceKey, location, sourceOrders)
+local function requestedSourceQuantity(partition, itemID, sourceKey, location, sourceOrders, identity)
     local total = 0
     local iterate = sourceOrders and ipairs or pairs
     for _, order in iterate(sourceOrders or partition and partition.orders or {}) do
         if isOpen(order) and not order.chainStopped and not order.deliveryIDs and order.itemID == itemID
             and sameStockScope(order.sourceLocation, location)
+            and (not identity or not order.requestedIdentity or order.requestedIdentity == identity)
             and not (order.accountCraft and order.sourceKey == order.requesterKey)
             and (location == "warband" or order.sourceKey == sourceKey) then
             total = total + sourceRemaining(order)
@@ -940,9 +1043,10 @@ local function requestedSourceQuantity(partition, itemID, sourceKey, location, s
     return total
 end
 
-function Orders.GetRequestedSourceCount(itemID, sourceKey, location)
+function Orders.GetRequestedSourceCount(itemID, sourceKey, location, identity)
+    if not Orders.StockRequestKey(itemID, identity) then return 0 end
     local _, world = context()
-    return requestedSourceQuantity(saved(world), itemID, sourceKey, location)
+    return requestedSourceQuantity(saved(world), itemID, sourceKey, location, nil, identity)
 end
 
 local function receiptRemaining(order)
@@ -954,41 +1058,85 @@ local function accountRemaining(order)
     return 0
 end
 
+-- Exact-character requests for ordinary stock also appear in the unified
+-- inventory view. Keep linked jobs and specialized deliveries out of that view.
+local function visibleStockRemaining(order)
+    if not (order.linkedJobID or order.chainRootID or order.parentOrderID or order.deliveryFor
+        or order.procurementReceiptID or order.delivery or order.accountCraft) then
+        return receiptRemaining(order)
+    end
+    return accountRemaining(order)
+end
+
+-- Release the newest editable reservations first. Issued deliveries and
+-- previously collected quantities remain intact.
+local function reduceStockRequests(orders, actor, units, scopeQuantity)
+    if #orders > 1 then table.sort(orders, function(a, b) return a.id > b.id end) end
+    local removed, stamp = 0, now()
+    for _, order in ipairs(orders) do
+        local remaining, account = receiptRemaining(order), accountRemaining(order)
+        local amount = math.min(units - removed, scopeQuantity and scopeQuantity(order) or remaining)
+        if amount > 0 then
+            local accountLeft = scopeQuantity == accountRemaining and account - amount or math.min(account, remaining - amount)
+            order.accountQuantity = accountLeft > 0 and accountLeft or nil
+            if amount == order.quantity then
+                order.status, order.cancelledBy, order.cancelledAt = "cancelled", actor.key, stamp
+            else
+                order.quantity = order.quantity - amount
+                if receiptRemaining(order) == 0 then order.status, order.completedAt = "complete", stamp end
+            end
+            removed = removed + amount
+            if removed == units then break end
+        end
+    end
+    return removed
+end
+
 local requestedStockCache
 local function requestedStock(partition, actorKey)
     local cached = requestedStockCache
-    if not cached or cached.partition ~= partition or cached.revision ~= partition.revision or cached.actorKey ~= actorKey then
-        cached = {partition = partition, revision = partition.revision, actorKey = actorKey,
-            stock = {}, account = {}, accountByLocation = {}}
-        for _, order in pairs(partition.orders) do
-            if isOpen(order) and not order.chainStopped and order.kind == "item" and order.requesterKey == actorKey then
-                local bySource = cached.stock[order.sourceKey] or {}
-                cached.stock[order.sourceKey] = bySource
-                local location = order.sourceLocation or "bags"
-                local counts = bySource[location] or {}
-                bySource[location] = counts
-                local remaining = receiptRemaining(order)
-                counts[order.itemID] = (counts[order.itemID] or 0) + remaining
-                if location ~= "bags-bank" and characterStock[location] then
-                    local combined = bySource["bags-bank"] or {}
-                    bySource["bags-bank"] = combined
-                    combined[order.itemID] = (combined[order.itemID] or 0) + remaining
-                end
-                local account = accountRemaining(order)
-                if account > 0 then
-                    cached.account[order.itemID] = (cached.account[order.itemID] or 0) + account
-                    local accountCounts = cached.accountByLocation[location] or {}
-                    cached.accountByLocation[location] = accountCounts
-                    accountCounts[order.itemID] = (accountCounts[order.itemID] or 0) + account
-                end
-            end
-        end
-        requestedStockCache = cached
+    if cached and cached.partition == partition and cached.revision == partition.revision and cached.actorKey == actorKey then
+        return cached
     end
+    local function projection()
+        return {stock = {}, account = {}, accountByLocation = {}, visible = {}, visibleByLocation = {}, visibleByOwner = {}}
+    end
+    local function addTo(map, key, itemKey, quantity)
+        local counts = map[key]
+        if not counts then counts = {}; map[key] = counts end
+        counts[itemKey] = (counts[itemKey] or 0) + quantity
+    end
+    local function addStock(pane, order, key, location, remaining, account, visible)
+        local bySource = pane.stock[order.sourceKey]
+        if not bySource then bySource = {}; pane.stock[order.sourceKey] = bySource end
+        addTo(bySource, location, key, remaining)
+        if location ~= "bags-bank" and characterStock[location] then addTo(bySource, "bags-bank", key, remaining) end
+        if account > 0 then
+            pane.account[key] = (pane.account[key] or 0) + account
+            addTo(pane.accountByLocation, location, key, account)
+        end
+        if visible > 0 then
+            pane.visible[key] = (pane.visible[key] or 0) + visible
+            addTo(pane.visibleByLocation, location, key, visible)
+            addTo(pane.visibleByOwner, order.sourceKey, key, visible)
+        end
+    end
+    cached = projection()
+    cached.partition, cached.revision, cached.actorKey = partition, partition.revision, actorKey
+    cached.identities = projection()
+    for _, order in pairs(partition.orders) do
+        if isOpen(order) and not order.chainStopped and order.kind == "item" and order.requesterKey == actorKey then
+            local location = order.sourceLocation or "bags"
+            local remaining, account, visible = receiptRemaining(order), accountRemaining(order), visibleStockRemaining(order)
+            addStock(cached, order, order.itemID, location, remaining, account, visible)
+            addStock(cached.identities, order, order.requestedIdentity or order.itemID, location, remaining, account, visible)
+        end
+    end
+    requestedStockCache = cached
     return cached
 end
 
-function Orders.GetRequestedStock(sourceKey, location)
+function Orders.GetRequestedStock(sourceKey, location, byIdentity)
     local actor, world = context()
     local partition = saved(world)
     if not partition then return end
@@ -998,19 +1146,37 @@ function Orders.GetRequestedStock(sourceKey, location)
     end
     if not sourceKey then return end
     local cached = requestedStock(partition, actor.key)
-    local request = cached.stock[sourceKey]
+    local request = (byIdentity and cached.identities or cached).stock[sourceKey]
     return request and request[location]
 end
 
-function Orders.GetRequestedAccountStock()
+function Orders.GetVisibleCharacterStock(sourceKey, byIdentity)
     local actor, world = context()
     local partition = saved(world)
-    if partition then return requestedStock(partition, actor.key).account end
+    if not partition or not sourceKey then return end
+    local cached = requestedStock(partition, actor.key)
+    return (byIdentity and cached.identities or cached).visibleByOwner[sourceKey]
 end
 
-function Orders.AdjustStockRequest(itemID, sourceKey, location, units, clear, bound, mailboxOptions)
+function Orders.GetRequestedAccountStock(location, includeDirect, byIdentity)
+    local actor, world = context()
+    local partition = saved(world)
+    if not partition then return end
+    local cached = requestedStock(partition, actor.key)
+    local counts = byIdentity and cached.identities or cached
+    if includeDirect then
+        if location then return counts.visibleByLocation[location] end
+        return counts.visible
+    end
+    if location then return counts.accountByLocation[location] end
+    return counts.account
+end
+
+function Orders.AdjustStockRequest(itemID, sourceKey, location, units, clear, bound, mailboxOptions, clampToAvailable, identity)
     local actor, world, inventory = context()
     if not actor or not positiveInteger(itemID) or not locations[location] then return nil, "source-unavailable" end
+    local itemKey = Orders.StockRequestKey(itemID, identity)
+    if not itemKey then return nil, "invalid-request" end
     if location == "warband" then
         if not hasWarband() then return nil, "invalid-location" end
         sourceKey = actor.key
@@ -1022,6 +1188,7 @@ function Orders.AdjustStockRequest(itemID, sourceKey, location, units, clear, bo
 
     local partition = saved(world)
     local current, requested, editable = nil, 0, {}
+    local reducing = type(units) == "number" and positiveInteger(-units)
     local mailbox = type(mailboxOptions) == "table"
     local delivery = mailbox and mailboxOptions.delivery or nil
     for _, order in pairs(partition and partition.orders or {}) do
@@ -1029,13 +1196,16 @@ function Orders.AdjustStockRequest(itemID, sourceKey, location, units, clear, bo
             and (location == "warband" or order.sourceKey == sourceKey) then
             local sameLocation = order.sourceLocation == location
             local mergeCarried = location == "bags-bank"
-                and (clear or accountRemaining(order) == 0 and order.delivery ~= "storage")
-            if (sameLocation or mergeCarried) and editableStockRequest(order, actor.key, sourceKey)
-                and (clear or (order.mailboxRequest == true) == mailbox and order.delivery == delivery) then
+                and (clear or reducing or accountRemaining(order) == 0 and order.delivery ~= "storage")
+            if (sameLocation or mergeCarried) and order.requestedIdentity == identity
+                and editableStockRequest(order, actor.key, sourceKey)
+                and (clear or reducing or (order.mailboxRequest == true) == mailbox and order.delivery == delivery) then
                 if not current or order.id < current.id then current = order end
                 editable[#editable + 1] = order
             end
-            requested = requested + sourceRemaining(order)
+            if not identity or not order.requestedIdentity or order.requestedIdentity == identity then
+                requested = requested + sourceRemaining(order)
+            end
         end
     end
     if clear then
@@ -1049,17 +1219,29 @@ function Orders.AdjustStockRequest(itemID, sourceKey, location, units, clear, bo
         return {quantity = cleared}
     end
 
+    if reducing then
+        local removed = reduceStockRequests(editable, actor, -units)
+        if removed == 0 then return nil, "request-nothing-to-clear" end
+        changed(partition, current.id)
+        local stock = Orders.GetRequestedStock(sourceKey, location, true)
+        return {quantity = stock and stock[itemKey] or 0, removed = removed}
+    end
+
     local network = FC.Network
     if not positiveInteger(units) or not network or not network.GetStockRequestLimit then return nil, "invalid-request" end
     if (sourceKey ~= actor.key or location == "warband") and network.CanRequestItem(itemID, bound, true) == false then
         return nil, "item-not-transferable"
     end
-    local maximum = network.GetStockRequestLimit(network.Snapshot(), itemID, actor.key, sourceKey, location, now())
+    local maximum = network.GetStockRequestLimit(network.Snapshot(), itemID, actor.key, sourceKey, location, now(), identity)
     if maximum < 1 then return nil, "request-stock-unavailable" end
-    if requested + units > maximum then return nil, "request-stock-limit" end
+    local available = maximum - requested
+    if units > available then
+        if not clampToAvailable or available <= 0 then return nil, "request-stock-limit" end
+        units = available
+    end
     if not current then
         return Orders.Create({kind = "item", itemID = itemID, quantity = units, isBound = bound,
-            sourceKey = sourceKey, requesterKey = actor.key, sourceLocation = location,
+            sourceKey = sourceKey, requesterKey = actor.key, sourceLocation = location, requestedIdentity = identity,
             mailboxRequest = mailbox or nil, delivery = delivery})
     end
     current.quantity = current.quantity + units
@@ -1075,6 +1257,7 @@ function Orders.AdjustStockRequest(itemID, sourceKey, location, units, clear, bo
             end
         end
     end
+    touchStockHandoff(partition, actor.key)
     changed(partition, current.id)
     return view(current, actor.key, partition)
 end
@@ -1201,7 +1384,7 @@ local function accountOrdersBySource(orders, itemID, sources)
     return bySource
 end
 
-local function accountSources(partition, actor, inventory, itemID, sourceFilter, allocate)
+local function accountSources(partition, actor, inventory, itemID, sourceFilter, allocate, identity)
     local network = FC.Network
     local data = network and network.Snapshot and network.Snapshot()
     if not (data and network.TransferSources and network.GetStockRequestLimit) then return {}, 0 end
@@ -1218,7 +1401,7 @@ local function accountSources(partition, actor, inventory, itemID, sourceFilter,
     end
     local stamped = now()
     local verified = {}
-    local transfers = sourceFilter ~= "warband" and network.TransferSources(data, itemID, actor.key, stamped) or {}
+    local transfers = sourceFilter ~= "warband" and network.TransferSources(data, itemID, actor.key, stamped, nil, identity) or {}
     for _, source in ipairs(transfers) do
         local sourceKey, location = source.characterKey, source.location
         if (not sourceFilter or sourceFilter == location) and token(sourceKey) and sourceKey ~= actor.key then
@@ -1235,7 +1418,7 @@ local function accountSources(partition, actor, inventory, itemID, sourceFilter,
     end
     for _, location in ipairs({"bank", "mail", "warband"}) do
         if sourceFilter == location or not sourceFilter and location ~= "warband" then
-            add(actor.key, location, network.GetStockRequestLimit(data, itemID, actor.key, actor.key, location, stamped))
+            add(actor.key, location, network.GetStockRequestLimit(data, itemID, actor.key, actor.key, location, stamped, identity))
         end
     end
 
@@ -1249,7 +1432,7 @@ local function accountSources(partition, actor, inventory, itemID, sourceFilter,
         local quantity, pools = 0, bySource[sourceKey]
         local sourceOrders = ordersBySource and (ordersBySource[sourceKey] or noSourceOrders)
         for location, amount in pairs(pools) do
-            local free = math.max(0, amount - requestedSourceQuantity(partition, itemID, sourceKey, location, sourceOrders))
+            local free = math.max(0, amount - requestedSourceQuantity(partition, itemID, sourceKey, location, sourceOrders, identity))
             pools[location] = free
             quantity = quantity + free
         end
@@ -1266,52 +1449,65 @@ local function accountSources(partition, actor, inventory, itemID, sourceFilter,
     return groups, available
 end
 
-local function requestedAccountQuantity(partition, actorKey, itemID, location)
+local function requestedAccountQuantity(partition, actorKey, itemKey, location, includeDirect)
     if not partition then return 0 end
-    local requested = requestedStock(partition, actorKey)
-    local counts = requested.account
-    if location then counts = requested.accountByLocation[location] end
-    return counts and counts[itemID] or 0
+    local requested = requestedStock(partition, actorKey).identities
+    local counts = includeDirect and requested.visible or requested.account
+    if location then
+        local locations = includeDirect and requested.visibleByLocation or requested.accountByLocation
+        counts = locations[location]
+    end
+    return counts and counts[itemKey] or 0
 end
 
-function Orders.GetAccountStockRequest(itemID, location)
+function Orders.GetAccountStockRequest(itemID, location, identity)
     local actor, world, inventory = context()
     if not actor or not positiveInteger(itemID) then return 0, 0 end
+    local itemKey = Orders.StockRequestKey(itemID, identity)
+    if not itemKey then return 0, 0, "invalid-request" end
     if location == "all" then location = nil end
     if location ~= nil and not accountLocations[location] then return 0, 0, "invalid-location" end
     local partition = saved(world)
-    local _, available = accountSources(partition, actor, inventory, itemID, location)
-    return available, requestedAccountQuantity(partition, actor.key, itemID, location)
+    local _, available = accountSources(partition, actor, inventory, itemID, location, false, identity)
+    return available, requestedAccountQuantity(partition, actor.key, itemKey, location)
 end
 
-local function clearAccountRequest(partition, actor, itemID, location)
-    local cleared = 0
+local function reduceStockInScope(partition, actor, itemID, location, units, includeDirect, sourceKey, identity)
+    local scopeQuantity = includeDirect and visibleStockRemaining or accountRemaining
+    local candidates = {}
     for _, order in pairs(partition and partition.orders or {}) do
-        if order.itemID == itemID and (not location or order.sourceLocation == location)
-            and editableStockRequest(order, actor.key, order.sourceKey) then
-            local quantity = accountRemaining(order)
-            if quantity > 0 then
-                cleared = cleared + quantity
-                order.accountQuantity = nil
-                if order.quantity == quantity then
-                    order.status, order.cancelledBy, order.cancelledAt = "cancelled", actor.key, now()
-                else
-                    order.quantity = order.quantity - quantity
-                    if receiptRemaining(order) == 0 then order.status, order.completedAt = "complete", now() end
-                end
-            end
+        if type(order) == "table" and not order.chainStopped and order.itemID == itemID and order.requestedIdentity == identity
+            and (not location or order.sourceLocation == location) and (not sourceKey or order.sourceKey == sourceKey)
+            and editableStockRequest(order, actor.key, order.sourceKey) and scopeQuantity(order) > 0 then
+            candidates[#candidates + 1] = order
         end
     end
-    if cleared == 0 then return nil, "request-nothing-to-clear" end
+    local removed = reduceStockRequests(candidates, actor, units, scopeQuantity)
+    if removed == 0 then return nil, "request-nothing-to-clear" end
     changed(partition)
-    return {quantity = requestedAccountQuantity(partition, actor.key, itemID, location), cleared = cleared}
+    local quantity
+    local itemKey = identity or itemID
+    if sourceKey then
+        local counts = requestedStock(partition, actor.key).identities.visibleByOwner[sourceKey]
+        quantity = counts and counts[itemKey] or 0
+    else
+        quantity = requestedAccountQuantity(partition, actor.key, itemKey, location, includeDirect)
+    end
+    return {quantity = quantity, removed = removed, cleared = units == math.huge and removed or nil}
 end
 
-local function accountOrder(partition, actorKey, sourceKey, itemID, location)
+function Orders.ReduceVisibleCharacterStock(itemID, sourceKey, units, identity)
+    local actor, world = context()
+    if not actor or not positiveInteger(itemID) or not token(sourceKey) or not Orders.StockRequestKey(itemID, identity)
+        or units ~= math.huge and not positiveInteger(units) then return nil, "invalid-request" end
+    return reduceStockInScope(saved(world), actor, itemID, nil, units, true, sourceKey, identity)
+end
+
+local function accountOrder(partition, actorKey, sourceKey, itemID, location, identity)
     local current
     for _, order in pairs(partition.orders) do
         if isOpen(order) and not order.delivery and order.itemID == itemID and order.sourceLocation == location
-            and order.requesterKey == actorKey and order.sourceKey == sourceKey then
+            and order.requestedIdentity == identity and order.requesterKey == actorKey and order.sourceKey == sourceKey then
             if editableStockRequest(order, actorKey, sourceKey) then
                 if not current or order.id < current.id then current = order end
             elseif actorKey == sourceKey then
@@ -1322,17 +1518,24 @@ local function accountOrder(partition, actorKey, sourceKey, itemID, location)
     return current
 end
 
-function Orders.AdjustAccountStockRequest(itemID, quantity, clear, sourceFilter)
+function Orders.AdjustAccountStockRequest(itemID, quantity, clear, sourceFilter, clampToAvailable, includeDirect, identity)
     local actor, world, inventory = context()
     if not actor then return nil, "actor-unavailable" end
-    if not positiveInteger(itemID) or not (clear or positiveInteger(quantity)) then return nil, "invalid-request" end
+    local reducing = type(quantity) == "number" and positiveInteger(-quantity)
+    local itemKey = Orders.StockRequestKey(itemID, identity)
+    if not positiveInteger(itemID) or not itemKey or not (clear or reducing or positiveInteger(quantity)) then return nil, "invalid-request" end
     if sourceFilter == "all" then sourceFilter = nil end
     if sourceFilter ~= nil and not accountLocations[sourceFilter] then return nil, "invalid-location" end
     local partition = saved(world)
-    if clear then return clearAccountRequest(partition, actor, itemID, sourceFilter) end
-    local groups, available = accountSources(partition, actor, inventory, itemID, sourceFilter, true)
+    if clear or reducing then
+        return reduceStockInScope(partition, actor, itemID, sourceFilter, clear and math.huge or -quantity, includeDirect, nil, identity)
+    end
+    local groups, available = accountSources(partition, actor, inventory, itemID, sourceFilter, true, identity)
     if available == 0 then return nil, "request-stock-unavailable" end
-    if quantity > available then return nil, "request-stock-limit" end
+    if quantity > available then
+        if not clampToAvailable then return nil, "request-stock-limit" end
+        quantity = available
+    end
     local store
     partition, store = saved(world, true)
     if not partition then return nil, "saved-unavailable" end
@@ -1343,14 +1546,14 @@ function Orders.AdjustAccountStockRequest(itemID, quantity, clear, sourceFilter)
         for _, location in ipairs(allocationLocations) do
             local amount = math.min(remaining, group.pools[location] or 0)
             if amount > 0 then
-                local current, reason = accountOrder(partition, actor.key, group.sourceKey, itemID, location)
+                local current, reason = accountOrder(partition, actor.key, group.sourceKey, itemID, location, identity)
                 if reason then return nil, reason end
                 if current then
                     staged[#staged + 1] = {order = current, amount = amount}
                 else
                     serial = serial + 1
                     if not positiveInteger(serial) or partition.orders[serial] then return nil, "saved-unavailable" end
-                    local args = {kind = "item", itemID = itemID, quantity = amount}
+                    local args = {kind = "item", itemID = itemID, quantity = amount, requestedIdentity = identity}
                     local order = newOrder(serial, args, actor, group.sourceKey, location)
                     staged[#staged + 1] = {order = order, amount = amount, isNew = true,
                         observation = localRetrieval(order) and pickupCounts(order, inventory) or nil}
@@ -1372,10 +1575,11 @@ function Orders.AdjustAccountStockRequest(itemID, quantity, clear, sourceFilter)
         order.accountQuantity = (order.accountQuantity or 0) + change.amount
     end
     store.serial = serial
+    touchStockHandoff(partition, actor.key)
     changed(partition)
     local orders = {}
     for _, change in ipairs(staged) do orders[#orders + 1] = view(change.order, actor.key, partition) end
-    return {quantity = requestedAccountQuantity(partition, actor.key, itemID, sourceFilter), added = quantity, orders = orders}
+    return {quantity = requestedAccountQuantity(partition, actor.key, itemKey, sourceFilter, includeDirect), added = quantity, orders = orders}
 end
 
 local function pendingCraftHolds(partition, activeKey, exceptOrderID, add, excluded)
@@ -1399,21 +1603,36 @@ local function pendingCraftHolds(partition, activeKey, exceptOrderID, add, exclu
     end
 end
 
-function Orders.GetSupplyReservations(oldJob)
+local function suppliesCraft(partition, order, actor)
+    if order.kind ~= "item" and order.kind ~= "craft" then return false end
+    local parent = order.parentOrderID and partition.orders[order.parentOrderID]
+    if parent and parent.kind == "craft" then return true end
+    local queue = FC.Queue
+    local job = order.linkedJobID and order.requesterKey == actor.key and queue and queue.GetJob
+        and queue.GetJob(order.linkedJobID)
+    local requirement = job and job.requirements and job.requirements[order.linkedRequirementID]
+    return job and (job.rootRecipeId or job.outputKind == "enchant") and requirement
+        and requirement.itemID == order.itemID and next(requirement.consumers or {}) ~= nil
+end
+
+function Orders.GetSupplyReservations(oldJob, craftOnly)
     local actor, world, inventory = context()
-    local partition = saved(world)
+    local partition, _, qualified = saved(world)
     local reserved = {}
     local stockKey = FC.Network and FC.Network.SupplyStockKey
-    if not (partition and stockKey) then return reserved end
+    if not (partition and stockKey) then return reserved, qualified == true and stockKey ~= nil end
     local excluded = oldJob and replacementMembers(oldJob, actor, world, inventory, partition)
     for _, order in pairs(partition.orders) do
         local heldByQueue = (order.chainRootID or order.accountCraft or order.parcelGroupID) and order.sourceKey == actor.key
             and order.sourceLocation == "bags"
-        if isOpen(order) and not order.chainStopped and not heldByQueue and not (excluded and excluded[order]) then
+        if isOpen(order) and not order.chainStopped and not heldByQueue and not (excluded and excluded[order])
+            and (not craftOnly or suppliesCraft(partition, order, actor)) then
             local remaining = heldSourceQuantity(order)
             if remaining > 0 then
                 local key = stockKey(order.sourceKey, order.sourceLocation, order.itemID)
-                reserved[key] = (reserved[key] or 0) + remaining
+                local addReservation = FC.Network.AddSupplyReservation
+                if addReservation then addReservation(reserved, key, remaining, order.requestedIdentity)
+                else reserved[key] = (reserved[key] or 0) + remaining end
             end
         end
     end
@@ -1423,7 +1642,7 @@ function Orders.GetSupplyReservations(oldJob)
             reserved[slot] = (reserved[slot] or 0) + quantity
         end
     end, excluded)
-    return reserved
+    return reserved, true
 end
 
 local function carriedSupplyHold(order, actorKey)
@@ -1432,12 +1651,12 @@ local function carriedSupplyHold(order, actorKey)
     return 0
 end
 
-function Orders.GetCarriedSupplyHolds(exceptOrderID)
+function Orders.GetCarriedSupplyHolds(exceptOrderID, craftOnly)
     local actor, world = context()
     local partition = saved(world)
     local held = {}
     for _, order in pairs(partition and partition.orders or {}) do
-        if order.id ~= exceptOrderID then
+        if order.id ~= exceptOrderID and (not craftOnly or suppliesCraft(partition, order, actor)) then
             local quantity = carriedSupplyHold(order, actor.key)
             if quantity > 0 then
                 local key = tostring(order.itemID)
@@ -1496,16 +1715,61 @@ local function activeCraftPurchase(partition, id)
         and root and root.status == "requested" and not root.chainStopped then return order end
 end
 
+function Orders.HasActiveStockpilePurchaseDelivery(itemID, identity)
+    if not identity then return false end
+    local actor, world = context()
+    local partition = actor and saved(world)
+    for _, order in pairs(partition and partition.orders or {}) do
+        if order.stockpilePurchase and order.itemID == itemID and order.requestedIdentity == identity
+            and isOpen(order) and not order.chainStopped then return true end
+    end
+    return false
+end
+
+function Orders.GetStockpileCraftFill(itemID, identity)
+    local actor, world = context()
+    local partition = actor and saved(world)
+    local active
+    for _, order in pairs(partition and partition.orders or {}) do
+        if order.stockpileFillPolicy and order.itemID == itemID and isOpen(order) and not order.chainStopped
+            and (not identity or order.requestedIdentity == identity) and (not active or order.id < active.id) then
+            active = order
+        end
+    end
+    if not active then return end
+    local produced = active.status ~= "requested" and active.quantity or active.observedOutputQuantity or 0
+    return {id = active.id, quantity = active.quantity, outstanding = math.max(0, active.quantity - produced),
+        status = active.status, sourceKey = active.sourceKey, destinationKey = active.requesterKey}
+end
+
 function Orders.GetCraftPurchases()
     local actor, world = context()
     local partition = saved(world)
-    local rows = {}
-    for id in pairs(partition and partition.orders or {}) do
-        local order = activeCraftPurchase(partition, id)
-        if order then rows[#rows + 1] = view(order, actor.key, partition) end
+    local rows, stockpileDeliveries = {}, {}
+    for id, order in pairs(partition and partition.orders or {}) do
+        if order.kind == "purchase" then
+            local rootID = order.chainRootID
+            local root = partition.orders[rootID]
+            local policy = root and root.stockpileFillPolicy
+            if policy and root.status == "requested" and not root.chainStopped
+                and positiveInteger(order.receivedQuantity) then
+                local delivered = stockpileDeliveries[rootID]
+                if not delivered then
+                    delivered = {}
+                    stockpileDeliveries[rootID] = delivered
+                end
+                delivered[id] = order.receivedQuantity
+            end
+            if activeCraftPurchase(partition, id) then
+                local row = view(order, actor.key, partition)
+                row.stockpileFillPolicy = policy
+                row.stockpileFillQuantity = policy and root.quantity
+                rows[#rows + 1] = row
+            end
+        end
     end
     table.sort(rows, function(left, right) return left.id < right.id end)
-    return rows
+    return rows, stockpileDeliveries
 end
 
 function Orders.GetLinkedCraftPurchase(id)
@@ -1540,7 +1804,7 @@ function Orders.IsCollectingProcurement(itemID)
     for mail, operation in pairs(mailOperations) do
         if type(operation) == "table" and mail.itemID == itemID and operation.actorKey == actor.key then
             local member = operation.byID and operation.byID[mail.id]
-            if operation.procurement or member and member.procurementReceiptID then return true end
+            if not operation.returned and (operation.procurement or member and member.procurementReceiptID) then return true end
         end
     end
     return false
@@ -1709,6 +1973,32 @@ local function attachCraftJob(order, job)
     end
     order.sourceQueueID = job.id
     syncCraftReservations(order, job)
+end
+
+function Orders.GetReceivedCraftStock(id)
+    local actor, world = context()
+    local partition = actor and saved(world)
+    local order = partition and partition.orders[id]
+    if not isOpen(order) or order.kind ~= "craft" or order.status ~= "requested"
+        or order.sourceKey ~= actor.key or order.chainStopped or not order.dependencyIDs then return end
+    local items, seen = {}, {}
+    for _, dependencyID in ipairs(order.dependencyIDs) do
+        local dependency = partition.orders[dependencyID]
+        if dependency and not seen[dependencyID] and dependency.kind == "item" and dependency.status == "complete"
+            and dependency.parentOrderID == order.id and dependency.chainRootID == (order.chainRootID or order.id)
+            and dependency.requesterKey == actor.key and not dependency.chainStopped
+            and positiveInteger(dependency.itemID) and positiveInteger(dependency.verifiedCarriedReceipt)
+            and dependency.verifiedCarriedReceipt == dependency.receivedQuantity
+            and dependency.receivedQuantity == dependency.quantity
+            and Orders.StockRequestKey(dependency.itemID, dependency.requestedIdentity) == dependency.requestedIdentity
+            and dependency.requestedIdentity then
+            local byIdentity = items[dependency.itemID] or {}
+            local identity = dependency.requestedIdentity
+            byIdentity[identity] = (byIdentity[identity] or 0) + dependency.verifiedCarriedReceipt
+            items[dependency.itemID], seen[dependencyID] = byIdentity, true
+        end
+    end
+    return next(items) and items or nil
 end
 
 function Orders.QueueCraft(id)
@@ -1887,7 +2177,8 @@ local function update(id, status, queuedSource)
         or order.status ~= "requested" or order.chainStopped) then return nil, "order-unavailable" end
     if localRetrieval(order) and status ~= "cancelled" then return nil, "invalid-transition" end
     if queueing[id] then return nil, "source-queue-busy" end
-    if (order.chainRootID or order.accountCraft or order.parcelGroupID) and (status == "sent" or status == "complete") then
+    if (order.chainRootID or order.accountCraft or order.parcelGroupID or order.requestedIdentity)
+        and (status == "sent" or status == "complete") then
         return nil, "mail-tracked"
     end
     if order.mail and (status == "sent" or status == "complete" or status == "cancelled"
@@ -1971,43 +2262,75 @@ function Orders.ReconcileStorageRequests(location)
     local requests = localStorageRequests(partition, actor.key)
     if #requests == 0 then return end
     -- Storage availability can change between inventory publications without an order edit.
-    local selected, mailOrders = {}, 0
+    local selected, mailOrders, exactMail = {}, 0, false
+    local function requestKey(order)
+        return order.sourceLocation .. "/" .. tostring(order.requestedIdentity or order.itemID)
+    end
     for _, order in ipairs(requests) do
         if isOpen(order) and (not location or order.sourceLocation == location) then
-            local key = order.sourceLocation .. "/" .. tostring(order.itemID)
+            local key = requestKey(order)
             local earlier = selected[key]
             if not earlier or earlier.id > order.id then
-                if not earlier and order.sourceLocation == "mail" then mailOrders = mailOrders + 1 end
+                if not earlier and order.sourceLocation == "mail" then
+                    mailOrders = mailOrders + 1
+                    exactMail = exactMail or order.requestedIdentity ~= nil
+                end
                 selected[key] = order
             end
         end
     end
-    local mailCounts, credited
+    local mailCounts, mailVariants, credited
     if mailOrders > 1 and inventory.GetLocalMailCounts then
-        mailCounts = inventory.GetLocalMailCounts(actor.key) or false
+        mailCounts, mailVariants = inventory.GetLocalMailCounts(actor.key, exactMail)
+        mailCounts = mailCounts or false
     end
-    for _, order in pairs(selected) do
-        local before, current = pickupObservations[order], pickupCounts(order, inventory, mailCounts)
+    local exactMoved, observed, winners = {}, {}, {}
+    local function reconcile(order)
+        local before, current = pickupObservations[order], pickupCounts(order, inventory, mailCounts, mailVariants)
         if not before or not current then
             pickupObservations[order] = current
-        else
-            local received = order.receivedQuantity or 0
-            local moved = math.min(before.source - current.source, current.bags - before.bags, order.quantity - received)
-            if moved > 0 then
-                order.receivedQuantity = received + moved
-                before.source, before.bags = before.source - moved, before.bags + moved
-                if order.receivedQuantity >= order.quantity then order.status, order.completedAt = "complete", now() end
-                local queue = FC.Queue
-                local job = order.linkedJobID and queue and queue.GetJob and queue.GetJob(order.linkedJobID)
-                local requirement = job and job.requirements and job.requirements[order.linkedRequirementID]
-                if requirement and requirement.itemID == order.itemID and FC.state
-                    and job.characterKey == FC.state.characterKey and queue.CreditAcquisition then
-                    queue.CreditAcquisition(job, order.linkedRequirementID, moved, current.bags, true)
-                end
-                credited = true
-            elseif current.source > before.source or current.bags < before.bags then
-                pickupObservations[order] = current
-            end
+            return
+        end
+        local pool = order.sourceLocation .. "/" .. order.itemID
+        local sourceGain, carriedGain = before.source - current.source, current.bags - before.bags
+        local already = order.requestedIdentity == nil and (exactMoved[pool] or 0) or 0
+        local received = order.receivedQuantity or 0
+        local moved = math.min(sourceGain - already, carriedGain - already, order.quantity - received)
+        if already > 0 or moved > 0 then
+            local accounted = math.max(0, moved) + already
+            before.source = before.source - math.min(math.max(0, sourceGain), accounted)
+            before.bags = before.bags + math.min(math.max(0, carriedGain), accounted)
+        elseif current.source > before.source or current.bags < before.bags then
+            pickupObservations[order] = current
+        end
+        if moved <= 0 then return end
+        order.receivedQuantity = received + moved
+        if order.parentOrderID and order.requestedIdentity then
+            order.verifiedCarriedReceipt = (order.verifiedCarriedReceipt or 0) + moved
+        end
+        if order.receivedQuantity >= order.quantity then order.status, order.completedAt = "complete", now() end
+        if order.requestedIdentity then exactMoved[pool] = (exactMoved[pool] or 0) + moved end
+        observed[requestKey(order)], winners[order] = current, true
+        local queue = FC.Queue
+        local job = order.linkedJobID and queue and queue.GetJob and queue.GetJob(order.linkedJobID)
+        local requirement = job and job.requirements and job.requirements[order.linkedRequirementID]
+        if requirement and requirement.itemID == order.itemID and FC.state
+            and job.characterKey == FC.state.characterKey and queue.CreditAcquisition then
+            local bags = order.requestedIdentity
+                and (inventory.GetLocalPickupCount or inventory.GetLiveLocationCount)(actor.key, "bags", order.itemID)
+                or current.bags
+            if bags then queue.CreditAcquisition(job, order.linkedRequirementID, moved, bags, true) end
+        end
+        credited = true
+    end
+    -- Exact requests own their observed movement first. Legacy requests see only
+    -- the remaining item-ID movement, even when both were saved before pickup.
+    for _, order in pairs(selected) do if order.requestedIdentity then reconcile(order) end end
+    for _, order in pairs(selected) do if not order.requestedIdentity then reconcile(order) end end
+    if credited then
+        for _, order in ipairs(requests) do
+            local current = not winners[order] and observed[requestKey(order)]
+            if current then pickupObservations[order] = {source = current.source, bags = current.bags} end
         end
     end
     if credited then changed(partition) end
@@ -2028,7 +2351,9 @@ local function reconcileSupplyPass()
         if isOpen(order) and order.sourceKey == actor.key and order.status == "sent" then sent[#sent + 1] = order end
         if order.chainRootID then
             if isOpen(order) and not order.chainStopped then
-                if order.chainRootID == order.id and order.requesterKey == actor.key then roots[#roots + 1] = order end
+                if order.chainRootID == order.id and order.requesterKey == actor.key and not order.stockpilePurchase then
+                    roots[#roots + 1] = order
+                end
                 if order.kind == "craft" and order.status == "requested" and order.sourceKey == actor.key then
                     crafts[#crafts + 1] = order
                 end
@@ -2263,8 +2588,18 @@ function Orders.RequestCraft(itemID, recipeId, sourceKey, quantity, options)
     if not source or source.key ~= sourceKey or source.hidden or source.stockUnverified or scope(source) ~= world then
         return nil, "source-unavailable"
     end
-    if sourceKey ~= actor.key then
-        if not mailName(actor) or not mailName(source) then return nil, "recipient-unavailable" end
+    local fill = options and options.stockpileFill
+    local recipient = actor
+    if fill then
+        local stockpile = FC.Stockpile
+        if not (stockpile and stockpile.ValidateCraftFill and stockpile.ValidateCraftFill(fill, itemID, recipeId, sourceKey, quantity))
+            or casts then return nil, "source-queue-unavailable" end
+        recipient = inventory.GetActor(fill.destinationKey)
+        if not recipient or recipient.key ~= fill.destinationKey or scope(recipient) ~= world
+            or recipient.hidden or recipient.stockUnverified then return nil, "recipient-unavailable" end
+    end
+    if sourceKey ~= recipient.key then
+        if not mailName(recipient) or not mailName(source) then return nil, "recipient-unavailable" end
         local network = FC.Network
         if not (network and network.CanRequestItem and network.CanRequestItem(itemID, nil, true) == true) then
             return nil, "item-not-transferable"
@@ -2282,10 +2617,13 @@ function Orders.RequestCraft(itemID, recipeId, sourceKey, quantity, options)
         end
     end
     local mailbox = type(options) == "table" and options.mailboxRequest == true
-    local order, reason = create({kind = "craft", requesterKey = actor.key, sourceKey = sourceKey,
+    local order, reason = create({kind = "craft", requesterKey = recipient.key, sourceKey = sourceKey,
         itemID = itemID, recipeId = recipeId, quantity = quantity, requestedCasts = casts, bonusPolicy = policy,
+        requestedIdentity = fill and fill.identity, stockpileFillPolicy = fill and fill.policyKey,
+        stockpileApprover = fill and actor.key,
         mailboxRequest = mailbox or nil, delivery = mailbox and options.delivery or nil,
-        rootOutputForecast = requestOutputForecast(recipe, recipeId, itemID, casts, quantity)}, true, recipe)
+        inventoryIncrement = options and options.inventoryIncrement == true,
+        rootOutputForecast = requestOutputForecast(recipe, recipeId, itemID, casts, quantity)}, true, recipe, fill and fill.supply)
     if not order then return nil, reason end
     if sourceKey == actor.key and order.status == "requested" and not order.sourceQueueID then
         local queued = Orders.QueueCraft(order.id)
@@ -2456,7 +2794,7 @@ function Orders.RequestCooldownCraft(itemID, recipeId, sourceKey, quantity, prof
             end
         end
     end
-    if matchingOrder then
+    if matchingOrder and not (options and options.inventoryIncrement) then
         if stageAccountCraftSupply(matchingOrder, actor, inventory, world, partition, store) then
             changed(partition, matchingOrder.id)
         end
@@ -2475,6 +2813,52 @@ function Orders.RequestCooldownCraft(itemID, recipeId, sourceKey, quantity, prof
     wakeCraftOrders(assignments[#assignments].readyAt, at)
     changed(partition, first.id)
     return Orders.Get(first.id)
+end
+
+function Orders.ResizeInventoryCraft(id, sourceKey, expected, quantity)
+    local actor, world, inventory = context()
+    local partition, store = saved(world)
+    local order = partition and partition.orders[id]
+    local maximum = FC.NetworkCrafting and FC.NetworkCrafting.MaxQuantity or 10000
+    if not order or order.kind ~= "craft" or order.status ~= "requested" or order.requesterKey ~= actor.key
+        or order.sourceKey ~= sourceKey or order.quantity ~= expected or queueing[id] or order.chainStopped
+        or not positiveInteger(quantity) or quantity > maximum or order.requestedCasts or order.cooldownGroup
+        or order.chainRootID or order.parentOrderID or order.dependencyIDs or order.mail
+        or (order.observedOutputQuantity or 0) > 0 then return nil, "invalid-transition" end
+    local previousJob = sourceJob(order)
+    if order.sourceQueueID and not previousJob then return nil, "source-queue-unavailable" end
+    if previousJob then
+        local queue, logistics = FC.Queue, FC.Logistics
+        if not (actor.key == sourceKey and not order.ownedStock and queue and queue.AcceptCurrent
+            and queue.CanReplace(previousJob) and logistics and logistics.Preview) then
+            return nil, "source-queue-busy"
+        end
+        for _, task in ipairs(previousJob.tasks or {}) do
+            if (task.completedExecutions or 0) > 0 or task.inFlight then return nil, "source-queue-busy" end
+        end
+        local function preview()
+            return logistics.Preview({recipeId = order.recipeId, quantity = quantity, intent = "additional",
+                networkOrderID = id, disableNetworkSupply = true, bonusPolicy = order.bonusPolicy,
+                replaces = previousJob})
+        end
+        queueing[id], order.quantity = true, quantity
+        local ok, job, reason = pcall(queue.AcceptCurrent, preview, previousJob)
+        queueing[id] = nil
+        if not ok or not job then
+            order.quantity = expected
+            if not ok and geterrorhandler then geterrorhandler()(job) end
+            return nil, reason or "source-queue-unavailable"
+        end
+        attachCraftJob(order, job)
+    end
+    order.quantity = quantity
+    order.pendingCraftTree, order.rootOutputForecast = nil, nil
+    if not previousJob then
+        order.ownedStock, order.supplyChoices = nil, nil
+        stageAccountCraftSupply(order, actor, inventory, world, partition, store)
+    end
+    changed(partition, id)
+    return view(order, actor.key, partition)
 end
 
 function Orders.ReconcileCooldowns()
@@ -2534,7 +2918,7 @@ end
 function Orders.PrepareMail(id)
     local order, actor, requester = shipmentContext(id)
     if not order or order.status ~= "ready" or actor.key ~= order.sourceKey then return false, "invalid-transition" end
-    if order.chainRootID or order.accountCraft or order.mail then return false, "mail-tracked" end
+    if order.chainRootID or order.accountCraft or order.mail or order.requestedIdentity then return false, "mail-tracked" end
     local recipient = mailName(requester)
     if not recipient then return false, "recipient-unavailable" end
     if not openSendFrame() then return false, "mail-unavailable" end
@@ -2595,10 +2979,15 @@ local function materialCapacity(order, items, unreservedSelected)
     if not items then return end
     local carried = carriedAmounts({items = items}, order.itemID)
     if not carried then return end
+    local exact = carried
+    if order.requestedIdentity then
+        local _, matching = carriedAmounts({items = items}, order.itemID, order.requestedIdentity)
+        exact = matching
+    end
     carried = math.max(0, carried - (unreservedSelected or 0))
     local queue = FC.Queue
     local unreserved = queue and queue.AvailableCount and queue.AvailableCount(order.itemID, carried, nil, order.id)
-    return math.min(sourceRemaining(order), unreserved or carried, 10000), unreserved ~= nil
+    return math.min(sourceRemaining(order), unreserved or carried, exact, 10000), unreserved ~= nil
 end
 
 local function mailEligible(item, canUseUnreserved, includeLocked)
@@ -2610,12 +2999,34 @@ local function mailEligible(item, canUseUnreserved, includeLocked)
                 or locked and item.craftProtected == false))
 end
 
+local function competingMaterialVariants(order, partition)
+    local stockpile = FC.Stockpile
+    local policy = stockpile and stockpile.GetPolicy and stockpile.GetPolicy(order.itemID)
+    if order.requestedIdentity or not (policy and policy.enabled) then return end
+    if not partition then
+        local _, _, _, current = shipmentContext(order.id)
+        partition = current
+    end
+    if not partition then return end
+    local held
+    for _, other in pairs(partition.orders) do
+        if other.id ~= order.id and other.sourceKey == order.sourceKey and other.itemID == order.itemID
+            and other.requestedIdentity and isOpen(other) and not other.chainStopped and heldSourceQuantity(other) > 0 then
+            held = held or {}
+            held[other.requestedIdentity] = true
+        end
+    end
+    return held
+end
+
 local function materialAuthorization(owner, order, selected, quantity)
     return function(live)
         if live.guid ~= selected.identity or live.itemID ~= order.itemID or live.variantKey ~= selected.variantKey
-            or live.bag ~= selected.bag or live.slot ~= selected.slot or live.count ~= selected.quantity then return false end
-        local current = shipmentContext(order.id)
+            or order.requestedIdentity and live.variantKey ~= order.requestedIdentity or live.bag ~= selected.bag or live.slot ~= selected.slot or live.count ~= selected.quantity then return false end
+        local current, _, _, partition = shipmentContext(order.id)
         if current ~= order or order.chainStopped then return false end
+        local held = competingMaterialVariants(order, partition)
+        if held and held[live.variantKey] then return false end
         local remaining, verified = materialCapacity(order, materialStacks(owner, order.itemID))
         return verified and remaining >= quantity
     end
@@ -2650,8 +3061,10 @@ local function eligibleStacks(order, owner, excluded, unreservedSelected)
     local remaining, verified = materialCapacity(order, items, unreservedSelected)
     if not remaining then return nil, "inventory-unavailable" end
     local rows, oversized, locked, lockedFull = {}, nil, false, false
+    local held = competingMaterialVariants(order)
     for _, item in ipairs(items) do
-        if item.itemID == order.itemID and not (excluded and excluded[item.guid]) then
+        if item.itemID == order.itemID and (not order.requestedIdentity or item.variantKey == order.requestedIdentity)
+            and not (excluded and excluded[item.guid]) and not (held and held[item.variantKey]) then
             if mailEligible(item, verified) then
                 if item.count <= remaining then
                     rows[#rows + 1] = {identity = item.guid, itemID = item.itemID, quantity = item.count,
@@ -2711,7 +3124,31 @@ end
 
 local function mayPackStacks(order, owner)
     return owner.SupportsNetworkMaterialBatches == true and (order.kind == "item" or isVerifiedCraftMaterial(order))
-        and (order.procurementReceiptID or order.linkedJobID ~= nil or order.parentOrderID ~= nil or order.accountCraft)
+        and (order.procurementReceiptID or order.linkedJobID ~= nil or order.parentOrderID ~= nil or order.accountCraft
+            or order.sourceLocation == "mail" and order.sourceKey ~= order.requesterKey)
+end
+
+function Orders.GetMailAttachmentLimit(order)
+    local limit = _G.ATTACHMENTS_MAX_SEND
+    if not public(limit) or not positiveInteger(limit) then limit = 12 end
+    return math.min(limit, order.delivery == "storage" and 12 or 32)
+end
+
+-- Keep only one native envelope's worth of physical stacks in this wave.
+-- The remainder stays on a separate request and can be collected after sending.
+local function mailSupplyWave(order, rows, selected, capacity)
+    local parcels, included = {selected.quantity}, selected.quantity
+    local limit = Orders.GetMailAttachmentLimit(order)
+    for _, row in ipairs(rows) do
+        if #parcels == limit then break end
+        if row.identity ~= selected.identity and included + row.quantity <= capacity then
+            parcels[#parcels + 1] = row.quantity
+            included = included + row.quantity
+        end
+    end
+    local missing = sourceRemaining(order) - included
+    if missing > 0 then parcels[#parcels + 1] = missing end
+    if #parcels > 1 then return parcels end
 end
 
 local function registerStackParcels(order, parcels, partition, store, requester)
@@ -2727,6 +3164,9 @@ local function registerStackParcels(order, parcels, partition, store, requester)
     local group = order.parcelGroupID or order.id
     local receiptQuantity = order.procurementReceiptID and (order.procurementReceiptQuantity or order.quantity)
     local siblings = {}
+    local pooled = accountRemaining(order)
+    local leadPooled = math.min(pooled, parcels[1])
+    pooled = pooled - leadPooled
     for index = 2, #parcels do
         local id = serial + index - 1
         if not positiveInteger(id) or partition.orders[id] then return end
@@ -2735,14 +3175,19 @@ local function registerStackParcels(order, parcels, partition, store, requester)
         sibling.quantity, sibling.createdAt, sibling.interface = parcels[index], order.createdAt, order.interface
         sibling.parcelGroupID, sibling.chainRootID, sibling.parentOrderID = group, order.chainRootID, order.parentOrderID
         sibling.supplySignature, sibling.procurementReceiptID = order.supplySignature, order.procurementReceiptID
+        sibling.stockpilePurchase = order.stockpilePurchase
         sibling.procurementReceiptQuantity, sibling.procurementBuild = receiptQuantity, order.procurementBuild
         sibling.purchaseOrderID = order.purchaseOrderID
         sibling.mailboxRequest, sibling.delivery = order.mailboxRequest, order.delivery
+        local allocated = math.min(pooled, sibling.quantity)
+        sibling.accountQuantity = allocated > 0 and allocated or nil
+        pooled = pooled - allocated
         siblings[#siblings + 1] = sibling
     end
     -- Preserve existing receipts and their reference on the original entry.
     -- Each new parcel owns only its unsent units and is independently collectable.
     order.quantity = (order.receivedQuantity or 0) + parcels[1]
+    order.accountQuantity = leadPooled > 0 and leadPooled or nil
     order.parcelGroupID = group
     order.procurementReceiptQuantity = receiptQuantity
     for _, sibling in ipairs(siblings) do
@@ -2765,8 +3210,8 @@ local function packMaterialOrder(order, parcels, partition, store, requester)
     for index, quantity in ipairs(parcels) do
         local id = serial + index
         if not positiveInteger(id) or partition.orders[id] then return end
-        local parcel = newOrder(id, {kind = "item", itemID = order.itemID, quantity = quantity}, requester,
-            order.sourceKey, "bags")
+        local parcel = newOrder(id, {kind = "item", itemID = order.itemID, quantity = quantity,
+            requestedIdentity = order.requestedIdentity}, requester, order.sourceKey, "bags")
         parcel.mailboxRequest, parcel.delivery = order.mailboxRequest, order.delivery
         parcel.chainRootID, parcel.parcelGroupID, parcel.deliveryFor = order.id, order.id, order.id
         ids[index], children[index] = id, parcel
@@ -2794,13 +3239,14 @@ function splitSentMaterial(order, partition, store, inventory, world)
     return registerStackParcels(order, {mail.quantity, remaining}, partition, store, requester)
 end
 
-local function procurementParcels(data)
+local function procurementParcels(data, identity)
     local owner = mailOwner()
     if not owner then return {data.quantity} end
     local items = materialStacks(owner, data.itemID)
     local stacks = {}
     for _, item in ipairs(items or {}) do
-        if item.itemID == data.itemID and positiveInteger(item.count) and mailEligible(item, true) then
+        if item.itemID == data.itemID and (not identity or item.variantKey == identity)
+            and positiveInteger(item.count) and mailEligible(item, true) then
             stacks[#stacks + 1] = item.count
         end
     end
@@ -2849,10 +3295,17 @@ end
 
 function Orders.CreateProcurementTransfer(data)
     if not validProcurementReceipt(data) then return nil, "invalid-request" end
+    local stockpilePurchase = data.stockpilePurchase == true or nil
+    local identity = stockpilePurchase and data.requestedIdentity or nil
+    if stockpilePurchase and (data.purchaseOrderID or not identity or not Orders.StockRequestKey(data.itemID, identity)) then
+        return nil, "invalid-request"
+    end
     local actor, world, inventory = context()
     local recipient = actor and inventory.GetActor(data.recipientKey)
     if not recipient or recipient.key ~= data.recipientKey or recipient.key == actor.key
-        or world ~= scope(recipient) then return nil, "recipient-unavailable" end
+        or world ~= scope(recipient) or stockpilePurchase and (recipient.hidden or recipient.stockUnverified) then
+        return nil, "recipient-unavailable"
+    end
 
     local existing = saved(world)
     local first
@@ -2860,7 +3313,8 @@ function Orders.CreateProcurementTransfer(data)
         if order.procurementReceiptID == data.receiptID and order.sourceKey == actor.key then
             if order.requesterKey ~= recipient.key or order.linkedJobID ~= data.jobID
                 or order.linkedRequirementID ~= data.requirementID or order.purchaseOrderID ~= data.purchaseOrderID
-                or order.itemID ~= data.itemID
+                or order.itemID ~= data.itemID or order.stockpilePurchase ~= stockpilePurchase
+                or order.requestedIdentity ~= identity
                 or (order.procurementReceiptQuantity or order.quantity) ~= data.quantity then return nil, "invalid-request" end
             if not first or order.id < first.id then first = order end
         end
@@ -2871,20 +3325,24 @@ function Orders.CreateProcurementTransfer(data)
     if data.purchaseOrderID and (not purchase or purchase.requesterKey ~= recipient.key or purchase.itemID ~= data.itemID
         or unpaidCraftPurchase(purchase, existing) < data.quantity) then return nil, "invalid-request" end
 
-    local procurement = FC.Procurement
-    if not (procurement and procurement.ValidateTransfer and procurement.ValidateTransfer(data) == true) then
-        return nil, "invalid-request"
+    local provider = stockpilePurchase and FC.Logistics or FC.Procurement
+    local validate
+    if provider then
+        if stockpilePurchase then validate = provider.ValidateStockpilePurchaseDelivery else validate = provider.ValidateTransfer end
     end
+    if not validate or validate(data) ~= true then return nil, "invalid-request" end
     local network = FC.Network
     if network and network.CanRequestItem and network.CanRequestItem(data.itemID, nil, true) == false then
         return nil, "item-not-transferable"
     end
     local count = inventory.GetLocalPickupCount or inventory.GetLiveLocationCount
     local carried = count and count(actor.key, "bags", data.itemID)
+    local exact = identity and count and count(actor.key, "bags", data.itemID, identity)
     local queue = FC.Queue
     if not positiveInteger(carried) or not queue or not queue.AvailableCount
+        or identity and (not positiveInteger(exact) or exact < data.quantity)
         or queue.AvailableCount(data.itemID, carried) < data.quantity then return nil, "inventory-unavailable" end
-    local parcels = procurementParcels(data)
+    local parcels = procurementParcels(data, identity)
     if not parcels then return nil, "inventory-unavailable" end
 
     local partition, store = saved(world, true)
@@ -2895,7 +3353,9 @@ function Orders.CreateProcurementTransfer(data)
         local id = serial + index
         if not positiveInteger(id) or partition.orders[id] then return nil, "saved-unavailable" end
         local order = newOrder(id, {kind = "item", itemID = data.itemID, quantity = quantity,
-            linkedJobID = data.jobID, linkedRequirementID = data.requirementID}, recipient, actor.key, "bags")
+            requestedIdentity = identity, linkedJobID = data.jobID, linkedRequirementID = data.requirementID},
+            recipient, actor.key, "bags")
+        order.stockpilePurchase = stockpilePurchase
         order.chainRootID, order.procurementReceiptID, order.procurementReceiptQuantity = purchase and purchase.chainRootID or id,
             data.receiptID, data.quantity
         order.purchaseOrderID = data.purchaseOrderID
@@ -3154,7 +3614,8 @@ end
 -- BAG_UPDATE. The owner calls back after the exact native attachment changes.
 local function creditLinkedDelivery(partition, order, quantity, carried)
     local queue, state = FC.Queue, FC.state
-    if not order.linkedJobID or not order.linkedRequirementID or order.chainStopped or not state or not state.ready
+    if order.stockpilePurchase or not order.linkedJobID or not order.linkedRequirementID or order.chainStopped
+        or not state or not state.ready
         or order.procurementBuild and order.procurementBuild ~= tostring(state.build)
         or not (queue and queue.GetJob and queue.CreditAcquisition) then return end
     local job = queue.GetJob(order.linkedJobID)
@@ -3176,13 +3637,91 @@ local function creditLinkedDelivery(partition, order, quantity, carried)
     queue.CreditAcquisition(job, order.linkedRequirementID, quantity, carried, true)
 end
 
-local function settleMailReceipt(partition, order, mail, kind, carried, stamp)
+local function trackedCostShipment(mail, members)
+    local flux = _G.Flux
+    local ledger, account = flux and flux.AcquisitionCosts, flux and flux.AccountInventory
+    local provider = FC.NetworkInventory
+    if mail.storageSubject or not (ledger and ledger.GetIdentity and account and account.GetCharacters
+        and provider and provider.GetActor and members) then return end
+    local sender, recipient = provider.GetActor(mail.sender), provider.GetActor(mail.recipient)
+    if not sender or not sender.scopeVerified or not sender.providerKey
+        or not recipient or not recipient.scopeVerified or not recipient.providerKey then return end
+    local from, to
+    for _, character in ipairs(account.GetCharacters()) do
+        if character.key == sender.providerKey then from = character.costOwner end
+        if character.key == recipient.providerKey then to = character.costOwner end
+        if from and to then break end
+    end
+    if not from or not to or from == to then return end
+    local items = {}
+    for _, member in ipairs(members) do
+        local child = member.mail
+        if not child or child.storageSubject or child.reference ~= mail.reference or child.sender ~= mail.sender
+            or child.recipient ~= mail.recipient or not child.variant or ledger.GetIdentity(child.variant) ~= child.variant
+            or not positiveInteger(child.quantity) then return end
+        items[child.variant] = (items[child.variant] or 0) + child.quantity
+    end
+    return ledger, {sender = from, recipient = to, senderAddress = mail.senderName,
+        recipientAddress = mail.recipientName, items = items}
+end
+
+local function trackMailCosts(partition, mail, members, phase)
+    local journal = batchFor(partition, mail) or mail
+    local ledger, shipment = trackedCostShipment(mail, members)
+    if not ledger then return end
+    if phase == "prepare" then
+        if ledger.GetMailCostProof and ledger.GetCurrentOwner() == shipment.sender then
+            journal.costProof = ledger.GetMailCostProof(mail.reference, shipment.items)
+        end
+    elseif phase == "sent" and ledger.SendMailTransfer then
+        local ok, known, copper = ledger.SendMailTransfer(mail.reference, shipment)
+        if ok then journal.costProof = nil; return true, known, copper end
+    elseif phase == "inbox" and journal.costProof and ledger.ConfirmObservedMailTransfer
+        and ledger.ConfirmObservedMailTransfer(mail.reference, shipment, journal.costProof) then
+        journal.costProof = nil
+    end
+end
+
+local function settleDeliveryCost(mail, returned)
+    local ledger = _G.Flux and _G.Flux.AcquisitionCosts
+    if mail.storageSubject or not (ledger and ledger.GetMailTransfer and ledger.ReceiveMailTransfer) then return end
+    local transfer = ledger.GetMailTransfer(mail.reference)
+    local item = transfer and transfer.items[mail.variant]
+    if item then
+        return ledger.ReceiveMailTransfer(mail.reference, ledger.GetCurrentOwner(), returned,
+            {[mail.variant] = {quantity = mail.quantity, before = item.remaining}})
+    end
+end
+
+local function recordConfirmedMail(order, mail, phase, stamp, known, copper)
+    local inventory = _G.Flux and _G.Flux.AccountInventory
+    if not inventory or not inventory.RecordConfirmedLogisticsMail then return end
+    local _, world = context()
+    if not world then return end
+    local returned = phase == "returned"
+    inventory.RecordConfirmedLogisticsMail({
+        confirmed = true, world = world, reference = mail.reference, phase = phase,
+        delivery = mail.storageSubject and "storage" or "logistics",
+        sender = returned and mail.recipientName or mail.senderName,
+        recipient = returned and mail.senderName or mail.recipientName,
+        orderID = order.id, createdAt = order.createdAt, at = stamp,
+        identity = mail.variant, quantity = mail.quantity, costKnown = known, costCopper = copper,
+    })
+end
+
+local function settleMailReceipt(partition, order, mail, kind, carried, stamp, verifiedPickup)
     mail.state, mail.collectedAt = kind, stamp
     finishBatchMember(partition, mail)
-    if kind == "return-collected" then
+    local returned = kind == "return-collected"
+    local costSettled, known, copper
+    if verifiedPickup then costSettled, known, copper = settleDeliveryCost(mail, returned) end
+    if returned then
         order.status = "ready"
     else
         order.receivedQuantity = (order.receivedQuantity or 0) + mail.quantity
+        if verifiedPickup and order.parentOrderID and order.requestedIdentity and order.requestedIdentity == mail.variant then
+            order.verifiedCarriedReceipt = (order.verifiedCarriedReceipt or 0) + mail.quantity
+        end
         if order.receivedQuantity < order.quantity then order.status = "ready"
         else order.status, order.completedAt = "complete", stamp end
         if order.deliveryFor then
@@ -3194,6 +3733,10 @@ local function settleMailReceipt(partition, order, mail, kind, carried, stamp)
             local purchase = activeCraftPurchase(partition, order.purchaseOrderID)
             if purchase then recordDelivery(purchase, mail.quantity) end
         elseif not mail.storageSubject then creditLinkedDelivery(partition, order, mail.quantity, carried) end
+    end
+    if verifiedPickup then
+        local phase = returned and "returned" or "received"
+        recordConfirmedMail(order, mail, phase, stamp, costSettled and known, costSettled and copper)
     end
 end
 
@@ -3233,11 +3776,14 @@ local function reportCallback(order, mail, owner, partition)
                 return true
             end
             local stamp = now()
+            local _, known, copper = trackMailCosts(partition, mail, members, "sent")
             for _, sibling in ipairs(members) do
                 local child = sibling.mail
                 child.state, child.sentAt, child.reason, mailOperations[child] = "in-transit", stamp, nil, nil
                 sibling.status, sibling.sentAt = "sent", stamp
                 attemptedSplits[sibling] = nil
+                if #members == 1 then recordConfirmedMail(sibling, child, "sent", stamp, known, copper)
+                else recordConfirmedMail(sibling, child, "sent", stamp) end
                 if child.storageSubject then
                     settleMailReceipt(partition, sibling, child, "collected", nil, stamp)
                 end
@@ -3258,7 +3804,7 @@ local function reportCallback(order, mail, owner, partition)
                 all, matching = carriedAmounts(after, mail.itemID, mail.variant)
             end
             if not all or all - operation.all ~= mail.quantity or matching - operation.matching ~= mail.quantity then return end
-            settleMailReceipt(partition, order, mail, evidence.kind, all, now())
+            settleMailReceipt(partition, order, mail, evidence.kind, all, now(), true)
         elseif evidence.kind == "uncertain" and (sending and actor.key == mail.sender
             or type(operation) == "table" and actor.key == operation.actorKey) then
             mail.state, mail.reason = "uncertain", token(evidence.reason) or "mail-unverified"
@@ -3284,10 +3830,8 @@ local function materialBatch(order, selected, actor, partition, store, requester
     if owner.SupportsNetworkMaterialBatches ~= true
         or not batchableBagDelivery(order)
         or selected.quantity ~= sourceRemaining(order) then return end
-    local limit = _G.ATTACHMENTS_MAX_SEND
-    if not public(limit) or not positiveInteger(limit) then limit = 12 end
+    local limit = Orders.GetMailAttachmentLimit(order)
     if limit < 2 then return end
-    limit = math.min(limit, order.delivery == "storage" and 12 or 32)
     local candidates, holds = {}, vendorMailHolds()
     for _, sibling in pairs(partition.orders) do
         if sibling ~= order and sibling.requesterKey == order.requesterKey and sibling.delivery == order.delivery
@@ -3360,8 +3904,11 @@ local function authorizeBatch(partition, owner, picks)
         local current, _, _, currentPartition = shipmentContext(order.id)
         if current ~= order or currentPartition ~= partition or order.chainStopped
             or order.mail ~= pick.mail or live.guid ~= stack.identity or live.itemID ~= order.itemID
-            or live.variantKey ~= stack.variantKey or live.bag ~= stack.bag
+            or live.variantKey ~= stack.variantKey or order.requestedIdentity and live.variantKey ~= order.requestedIdentity
+            or live.bag ~= stack.bag
             or live.slot ~= stack.slot or live.count ~= stack.quantity then return false end
+        local held = competingMaterialVariants(order, partition)
+        if held and held[live.variantKey] then return false end
 
         local items = materialStacks(owner, order.itemID)
         local carried = items and carriedAmounts({items = items}, order.itemID)
@@ -3451,8 +3998,14 @@ function Orders.PrepareTrackedMail(id, identity)
     if not visible(_G.MailFrame) then return nil, "mail-unavailable" end
     if not openSendFrame() then return nil, "mail-send-waiting" end
     local packed
-    if mayPackStacks(order, owner) and capacity == sourceRemaining(order) then
-        local parcels = stackParcels(rows, capacity, selected, owner.SplitNetworkMaterial ~= nil, oversized)
+    if mayPackStacks(order, owner) then
+        local parcels
+        if order.kind == "item" and order.sourceLocation == "mail" and not order.chainRootID
+            and not order.linkedJobID and not order.procurementReceiptID then
+            parcels = mailSupplyWave(order, rows, selected, capacity)
+        elseif capacity == sourceRemaining(order) then
+            parcels = stackParcels(rows, capacity, selected, owner.SplitNetworkMaterial ~= nil, oversized)
+        end
         if parcels then
             local first
             first, packed = packMaterialOrder(order, parcels, partition, store, requester)
@@ -3558,6 +4111,7 @@ function Orders.SendPreparedMail(id, reference)
     if not visible(_G.SendMailFrame) or InCombatLockdown and InCombatLockdown() then return false, "mail-unavailable" end
     local shipment = transportMail(partition, mail, owner)
     if not shipment then return false, "mail-draft-unresolved" end
+    trackMailCosts(partition, mail, members, "prepare")
 
     -- Lock before dispatch, including re-entrant Lua callbacks. The timestamp
     -- records a request, and only the owner acknowledgement can record a send.
@@ -3699,6 +4253,10 @@ function Orders.InspectMail(id, reference)
         changed(partition, id)
         return view(order, actor.key, partition)
     end
+    if evidence.kind == "inbox" and (batchFor(partition, mail) or mail).costProof then
+        local members = mail.batchID and batchMembers(partition, mail) or not mail.batchID and {order}
+        trackMailCosts(partition, mail, members, "inbox")
+    end
     local modified = recordEnvelopeEvidence(mail, evidence)
     mailOperations[mail] = nil
     order.status = "sent"
@@ -3814,29 +4372,32 @@ local function verifiedBatchGain(before, after, expected)
     return true
 end
 
-function Orders.CollectMailBatch(id, reference)
+local function batchCollectionRoute(id, reference, minimumAttachments, returned)
     local order, actor, _, partition = shipmentContext(id)
     local owner, mail = mailOwner(), order and order.mail
     if not owner or type(owner.CollectMaterialBatch) ~= "function" or not mail or not mail.batchID
-        or actor.key ~= mail.recipient then return false, "mail-batch-unavailable" end
+        or actor.key ~= (returned and mail.sender or mail.recipient) then return nil, "mail-batch-unavailable" end
+    local state = returned and "returned" or "inbox"
+    local correspondent = returned and mail.recipientName or mail.senderName
+    local correspondentKey = returned and mail.recipient or mail.sender
     reference = reference or mail.reference
-    if mail.reference ~= reference or mailOperations[mail] then return false, "mail-busy" end
+    if mail.reference ~= reference or mailOperations[mail] then return nil, "mail-busy" end
     local initial = batchMembers(partition, mail)
-    if not initial or #initial < 2 then return false, "mail-batch-unavailable" end
+    if not initial or #initial < minimumAttachments then return nil, "mail-batch-unavailable" end
     local holds = vendorMailHolds()
     for _, sibling in ipairs(initial) do
         if not availableOrder(sibling) or sibling.chainStopped or vendorHoldsOrder(sibling, holds) then
-            return false, "mail-batch-unavailable"
+            return nil, "mail-batch-unavailable"
         end
     end
-    if mail.state ~= "inbox" or not mail.expiresAt or mail.expiresAt <= now() then
+    if mail.state ~= state or not mail.expiresAt or mail.expiresAt <= now() then
         local observed, reason = Orders.InspectMail(id, reference)
-        if not observed then return false, reason end
+        if not observed then return nil, reason end
     end
     local members = batchMembers(partition, mail)
     local shipment = transportMail(partition, mail, owner, members)
-    if not shipment or mail.state ~= "inbox" or mail.expiresAt and mail.expiresAt <= now() then
-        return false, "mail-unavailable"
+    if not shipment or mail.state ~= state or mail.expiresAt and mail.expiresAt <= now() then
+        return nil, "mail-unavailable"
     end
 
     local operation
@@ -3848,20 +4409,21 @@ function Orders.CollectMailBatch(id, reference)
         for _, sibling in ipairs(members) do
             local child = sibling.mail
             if not availableOrder(sibling) or sibling.chainStopped or vendorHoldsOrder(sibling, currentHolds) or not child
-                or child.reference ~= reference or child.recipient ~= actor.key or mailOperations[child]
-                or child.returnedAt or settledMail[child.state] then return end
+                or child.reference ~= reference or (returned and child.sender or child.recipient) ~= actor.key
+                or mailOperations[child] or not returned and child.returnedAt or settledMail[child.state] then return end
             byID[sibling.id] = sibling
         end
         local counts, snapshot = batchBagCounts(owner, shipment.attachments)
         if not counts or not verifiedBatchGain(counts, counts, emptyBatchCounts(shipment.attachments)) then return end
-        operation = {actorKey = actor.key, counts = counts, byID = byID, native = snapshot == nil,
+        operation = {actorKey = actor.key, counts = counts, byID = byID, native = snapshot == nil, returned = returned,
             source = snapshot and snapshot.source, sourceGeneration = snapshot and snapshot.sourceGeneration,
             generation = snapshot and snapshot.generation}
         local stamp = now()
         for _, sibling in ipairs(members) do
             local child = sibling.mail
-            child.state, child.reason, child.collectingAt, child.envelopeObservedAt, child.expiresAt = "inbox", nil, stamp,
+            child.state, child.reason, child.collectingAt, child.envelopeObservedAt, child.expiresAt = state, nil, stamp,
                 mail.envelopeObservedAt or stamp, mail.expiresAt
+            if returned then child.returnedAt = child.returnedAt or stamp end
             sibling.status, mailOperations[child] = "sent", operation
         end
         changed(partition, id)
@@ -3886,7 +4448,8 @@ function Orders.CollectMailBatch(id, reference)
             or mailOperations[mail] ~= operation or type(evidence) ~= "table" or evidence.before ~= operation
             or evidence.confirmed ~= true or evidence.reference ~= reference then return end
         if evidence.kind == "batch-uncertain" then release(true); return true end
-        if evidence.kind ~= "batch-collected" or evidence.sender ~= mail.sender
+        local kind = returned and "batch-return-collected" or "batch-collected"
+        if evidence.kind ~= kind or evidence.sender ~= correspondentKey
             or type(evidence.collectedIDs) ~= "table" then return end
         local expected, collected, count = emptyBatchCounts(shipment.attachments), {}, 0
         for _, key in ipairs(evidence.collectedIDs) do
@@ -3906,21 +4469,32 @@ function Orders.CollectMailBatch(id, reference)
         for _, sibling in ipairs(members) do
             if collected[sibling.id] then
                 local child = sibling.mail
-                settleMailReceipt(partition, sibling, child, "collected", after[child.itemID].all, stamp)
+                settleMailReceipt(partition, sibling, child, returned and "return-collected" or "collected",
+                    after[child.itemID].all, stamp, true)
             end
         end
         release(false)
         return true
     end
 
-    local ok, issued, reason = pcall(owner.CollectMaterialBatch, shipment, mail.senderName, capture, report)
-    if not ok then
-        if not operation then return false, "mail-batch-unavailable" end
-        release(true)
-        return nil, "mail-receipt-unverified"
+    local function finishDispatch(ok, issued, reason)
+        if not ok then
+            if not operation then return false, "mail-batch-unavailable" end
+            release(true)
+            return nil, "mail-receipt-unverified"
+        end
+        if issued == false and operation then release(false) end
+        return issued, reason
     end
-    if issued == false and operation then release(false) end
-    return issued, reason
+
+    return {shipment = shipment, correspondent = correspondent, batch = true, capture = capture, report = report},
+        nil, owner.CollectMaterialBatch, finishDispatch
+end
+
+function Orders.CollectMailBatch(id, reference)
+    local route, reason, collect, finishDispatch = batchCollectionRoute(id, reference, 2)
+    if not route then return false, reason end
+    return finishDispatch(pcall(collect, route.shipment, route.correspondent, route.capture, route.report))
 end
 
 -- The FluxUI owner asks for the exact journal entry before a Blizzard inbox
@@ -3933,15 +4507,20 @@ function Orders.ResolveNativeMail(reference, returned, itemID, variant, quantity
     local savedPartition = saved(world)
     local batch = savedPartition and savedPartition.mailBatches and savedPartition.mailBatches[reference]
     if batch then
+        local whole = itemID == nil and variant == nil and quantity == nil
         id = nil
         for _, attachment in ipairs(batch.attachments) do
-            if not attachment.settled and attachment.itemID == itemID and attachment.variant == variant
-                and attachment.quantity == quantity and isOpen(savedPartition.orders[attachment.id]) then
+            if not attachment.settled and isOpen(savedPartition.orders[attachment.id])
+                and (whole or attachment.itemID == itemID and attachment.variant == variant and attachment.quantity == quantity) then
                 id = attachment.id
                 break
             end
         end
         if not id then return end
+        if whole then
+            local route = batchCollectionRoute(id, reference, 1, returned)
+            return route
+        end
     end
     local order, actor, _, partition = shipmentContext(id)
     local owner = mailOwner()

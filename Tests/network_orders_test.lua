@@ -42,6 +42,17 @@ local orders, runtime = loadOrders()
 assert(#orders.GetOpen() == 0 and orders.GetRevision() == 0 and not account.networkOrders,
     "reading an empty account leaves its unrelated saved data alone")
 
+do
+    runtime.Network = {SupplyStockKey = function(key, location, id) return key .. "/" .. location .. "/" .. id end}
+    local held, qualified = orders.GetSupplyReservations()
+    assert(qualified and not next(held) and not account.networkOrders, "a fresh account has a qualified empty hold set")
+    account.networkOrders = {schema = 999, worlds = {}}
+    held, qualified = orders.GetSupplyReservations()
+    assert(not qualified and not next(held), "an incompatible store cannot qualify a zero hold")
+    account.networkOrders = nil
+    runtime.Network = nil
+end
+
 local function request(kind, sourceKey, extras)
     local args = {kind = kind, itemID = 4305, quantity = 7, requesterKey = requester.key, sourceKey = sourceKey}
     for field, value in pairs(extras or {}) do args[field] = value end
@@ -67,6 +78,10 @@ local conflict, reason = request("item", banker.key, {linkedJobID = 14, linkedRe
 assert(not conflict and reason == "linked-request-exists", "a linked requirement can only have one pending source")
 local supplies = assert(request("item", banker.key, {sourceLocation = "bank", linkedJobID = 14, linkedRequirementID = 4}))
 assert(supplies.id == 2 and supplies.sourceLocation == "bank" and #orders.GetOpen() == 2)
+assert(orders.HasCharacterDependencies(requester) and orders.HasCharacterDependencies(source)
+    and orders.HasCharacterDependencies(banker) and not orders.HasCharacterDependencies(outside)
+    and not orders.HasCharacterDependencies(unknown),
+    "deletion checks the active order participants in their own partition without editing the orders")
 assert(not orders.MarkReady(draft.id) and not orders.Complete(draft.id))
 logInAs(outside)
 assert(not orders.Get(draft.id) and #orders.GetOpen() == 0,
@@ -75,6 +90,7 @@ logInAs(banker)
 assert(not orders.Get(draft.id).nextAction and not orders.MarkReady(draft.id) and not orders.Cancel(draft.id),
     "another actor in this world sees the request without control over it")
 assert(orders.Get(supplies.id).nextAction == "gather" and orders.Cancel(supplies.id).status == "cancelled")
+assert(not orders.HasCharacterDependencies(banker), "a settled cancelled order does not block cached-character removal")
 assert(not orders.Clear(draft.id) and orders.Clear(supplies.id) and not orders.Get(supplies.id))
 
 logInAs(source)
@@ -202,8 +218,9 @@ do
     local function material(guid, count, slot, extra) return stack(guid, count, "item:10940:0", slot, extra) end
     local bags, generation, epoch = {}, 1, 1
     local native, nativeByReference, draftMail, pendingTake
-    local excluded = false
-    Flux = {Mail = {IsDisenchantShipment = function(subject) return excluded and subject == "FL-NET-1-1" end},
+    local excluded, history = false, {}
+    Flux = {AccountInventory = {RecordConfirmedLogisticsMail = function(record) history[#history + 1] = record end},
+        Mail = {IsDisenchantShipment = function(subject) return excluded and subject == "FL-NET-1-1" end},
         Disenchant = {
             Snapshot = function() return {source = "builtin", sourceGeneration = epoch, generation = generation,
                 reliable = true, items = bags} end,
@@ -342,7 +359,16 @@ do
         and retry.mail.reason == "mail-send-rejected" and orders.CanSendPreparedMail(tracked.id, reference),
         "a native rejection with the intact draft returns the same parcel to the sender")
     assert(orders.SendPreparedMail(tracked.id, reference) and sendCalls == 3)
+    assert(#history == 0, "submitting or rejecting a send does not publish History")
     local first = acknowledgeSend(3)
+    assert(#history == 1 and history[1].confirmed and history[1].phase == "sent"
+        and history[1].reference == first.reference and history[1].orderID == tracked.id
+        and history[1].identity == "item:10940:0" and history[1].quantity == 3)
+    local link = history[1]
+    assert(orders.GetHistoryOrder(link.world, link.orderID, link.createdAt)
+        and not orders.GetHistoryOrder("other-scope", link.orderID, link.createdAt)
+        and not orders.GetHistoryOrder(link.world, link.orderID, link.createdAt + 1),
+        "History resolves an order only at its recorded scope and creation identity")
 
     logInAs(requester)
     orders, runtime = loadOrders()
@@ -365,6 +391,9 @@ do
     assert(not pendingTake.report(tracked.id, proof), "a provider handover invalidates the pickup baseline")
     epoch = 1
     assert(pendingTake.report(tracked.id, proof) and not pendingTake.report(tracked.id, proof))
+    assert(#history == 2 and history[2].phase == "received" and history[2].reference == first.reference
+        and history[2].sender == source.mailRecipient and history[2].recipient == requester.mailRecipient,
+        "only a verified pickup publishes the receipt")
     local partial = assert(orders.Get(tracked.id))
     assert(partial.status == "ready" and partial.receivedQuantity == 3 and partial.mail.state == "collected")
 
@@ -715,6 +744,11 @@ do
     local reserved = orders.GetSupplyReservations()
     assert(reserved[stockKey(banker.key, "bank", cloth)] == 6 and reserved[stockKey(banker.key, "bags", herb)] == 3
         and reserved[stockKey(source.key, "bags", dye)] == nil)
+    local committed = orders.GetSupplyReservations(nil, true)
+    assert(committed[stockKey(banker.key, "bags", herb)] == 3,
+        "an identified ingredient shipment is committed to its parent craft")
+    assert(not committed[stockKey(banker.key, "bank", cloth)],
+        "an order without verified craft input linkage stays in the general reserved count")
     logInAs(source)
     orders.ReconcileSupply()
     assert(not orders.QueueCraft(dyeOrder.id) and not orders.MarkReady(dyeOrder.id) and localAccepts == 0)
@@ -1301,6 +1335,50 @@ do
     assert(draftMail.report(overflowID, overflowProof) and not draftMail.report(overflowID, overflowProof)
         and not batchOrders.PrepareTrackedMail(overflowID), "the overflow envelope also sends only once")
 
+    do
+        local function copy(value)
+            if type(value) ~= "table" then return value end
+            local result = {}
+            for key, entry in pairs(value) do result[key] = copy(entry) end
+            return result
+        end
+        local savedOrders = account.networkOrders
+        account.networkOrders = copy(savedOrders)
+        local observe = Flux.Disenchant.ObserveMaterialShipment
+        Flux.Disenchant.ObserveMaterialShipment = function(nativeShipment, correspondent, returned)
+            assert(returned and correspondent == requester.mailRecipient and nativeShipment.reference == shipment.reference)
+            return {kind = "returned", confirmed = true, exactEnvelope = true, daysRemaining = 30,
+                attachmentCount = #nativeShipment.attachments, reference = nativeShipment.reference,
+                itemID = nativeShipment.itemID, variant = nativeShipment.variant, quantity = nativeShipment.quantity,
+                sender = requester.key}
+        end
+        assert(not batchOrders.ResolveNativeMail(shipment.reference, false), "the sender cannot credit a delivery")
+        local route = assert(batchOrders.ResolveNativeMail(shipment.reference, true))
+        assert(route.batch and route.shipment.state == "returned" and route.correspondent == requester.mailRecipient)
+        local before = assert(route.capture(leadID))
+        local member = expectedOrders[2]
+        assert(not batchOrders.IsCollectingProcurement(member.itemID) and batchTakes == 0,
+            "a manual return pickup neither dispatches nor claims procurement on the sender")
+        local evidence = {kind = "batch-return-collected", confirmed = true, reference = shipment.reference,
+            sender = requester.key, before = before, collectedIDs = {member.id}}
+        assert(not route.report(leadID, evidence), "the returned attachment still needs a matching carried gain")
+        local envelope = nativeEnvelopes[shipment.reference]
+        local stack = envelope[member.id]
+        senderBags[stack.slot], envelope[member.id] = stack, nil
+        generation = generation + 1
+        evidence.kind = "batch-collected"
+        assert(not route.report(leadID, evidence), "delivery evidence cannot settle a returned parcel")
+        evidence.kind = "batch-return-collected"
+        assert(route.report(leadID, evidence) and not route.report(leadID, evidence))
+        local recovered, waiting = batchOrders.Get(member.id), batchOrders.Get(leadID)
+        assert(recovered.status == "ready" and recovered.mail.state == "return-collected"
+            and (recovered.receivedQuantity or 0) == 0 and credits == 0
+            and waiting.status == "sent" and waiting.mail.state == "returned",
+            "partial return pickup restores only the verified stack and leaves the original request outstanding")
+        senderBags[stack.slot], envelope[member.id] = nil, stack
+        account.networkOrders, Flux.Disenchant.ObserveMaterialShipment = savedOrders, observe
+    end
+
     logInAs(requester)
     local function reloadRecipientOrders()
         batchOrders, batchRuntime = loadOrders()
@@ -1326,6 +1404,7 @@ do
     ledger[secondID].chainStopped = true
     local collected, reason = batchOrders.CollectMailBatch(leadID, shipment.reference)
     assert(not collected and reason == "mail-batch-unavailable" and batchTakes == 0
+        and not batchOrders.ResolveNativeMail(shipment.reference, false)
         and not batchOrders.CollectMail(secondID, shipment.reference),
         "an active order cannot start a bulk collect that includes a canceled attachment")
     ledger[secondID].chainStopped = nil
@@ -1360,14 +1439,28 @@ do
         local order = expectedOrders[index]
         local reference = index <= 12 and shipment.reference or overflow.reference
         local envelope = nativeEnvelopes[reference]
-        assert(batchOrders.GetVerifiedInboxQuantity(order.id) == order.quantity and batchOrders.CollectMail(order.id))
-        local proof = {kind = "collected", confirmed = true, reference = reference, itemID = order.itemID,
-            quantity = order.quantity, sender = source.key, markID = order.id, before = pickup.before}
-        assert(not pickup.report(order.id, proof) and credits == index - 3,
+        assert(batchOrders.GetVerifiedInboxQuantity(order.id) == order.quantity)
+        local report, proof
+        if index == 4 or index == 12 then
+            local route = assert(batchOrders.ResolveNativeMail(reference, false))
+            assert(route.batch and route.shipment.id == order.id and #route.shipment.attachments == 13 - index
+                and batchTakes == 1, "a native click observes the remaining manifest after the original lead is settled")
+            local before = assert(route.capture(order.id))
+            assert(not route.capture(order.id) and not batchOrders.ResolveNativeMail(reference, false))
+            report = route.report
+            proof = {kind = "batch-collected", confirmed = true, reference = reference,
+                sender = source.key, before = before, collectedIDs = {order.id}}
+        else
+            assert(batchOrders.CollectMail(order.id))
+            report = pickup.report
+            proof = {kind = "collected", confirmed = true, reference = reference, itemID = order.itemID,
+                quantity = order.quantity, sender = source.key, markID = order.id, before = pickup.before}
+        end
+        assert(not report(order.id, proof) and credits == index - 3,
             "a receipt must observe the matching material gain before crediting that recipe requirement")
         recipientBags[index], envelope[order.id] = envelope[order.id], nil
         generation = generation + 1
-        assert(pickup.report(order.id, proof) and not pickup.report(order.id, proof))
+        assert(report(order.id, proof) and not report(order.id, proof))
         assert(batchOrders.Get(order.id).status == "complete" and credits == index - 2)
         if index < 13 then assert(batchOrders.Get(expectedOrders[index + 1].id).status == "sent") end
     end
@@ -2274,4 +2367,483 @@ do
     assert(emptyReads == 0, "missing order journals should skip idle actor construction")
 end
 
+do
+    local itemID, orderID, variant = 8827, 89, "item:8827"
+    local function scenario(previouslySent, originalSource, previouslyCollected)
+        account = {}
+        logInAs(source)
+        mailVisible, sendVisible = true, true
+        local api, fc = loadOrders()
+        fc.Queue = {GetJob = function() end, AvailableCount = function(_, count) return count end}
+        local world = assert(api.GetScope(source))
+        local order = {id = orderID, kind = "item", status = "requested", quantity = 71, itemID = itemID,
+            sourceKey = source.key, requesterKey = requester.key, sourceLocation = originalSource or "mail"}
+        local ledger = {[orderID] = order}
+        account.networkOrders = {schema = 1, serial = orderID, worlds = {[world] = {revision = 0, orders = ledger}}}
+        local live = {}
+        for slot, quantity in ipairs(previouslySent and {20, 20, 11} or {20, 20, 20, 11}) do
+            live[slot] = {guid = "draught-" .. slot, itemID = itemID, count = quantity, bag = 0,
+                slot = slot, variantKey = variant, transfer = "mailable", locked = false, protected = false}
+        end
+        local draft, report
+        Flux = {Mail = {IsDisenchantShipment = function() return true end}, Disenchant = {
+            SupportsNetworkMaterialBatches = true,
+            Snapshot = function()
+                local items = {}
+                for _, item in pairs(live) do items[#items + 1] = item end
+                return {source = "forever", sourceGeneration = 1, generation = 1, reliable = true, items = items}
+            end,
+            PrepareShipment = function(parcel, items, confirm, authorize)
+                assert(not draft and current == source and parcel.recipient == requester.key)
+                local total, attached = 0, {}
+                for _, item in ipairs(items) do
+                    local stack = assert(live[item.slot])
+                    assert(authorize(stack, item, attached))
+                    live[item.slot], attached[stack.guid] = nil, true
+                    total = total + item.quantity
+                end
+                draft, report = {parcel = parcel, count = #items, total = total}, confirm
+                return true
+            end,
+            ObserveMaterialShipment = function() end,
+            CollectShipment = function() end,
+        }}
+        local dispatchID = orderID
+        if previouslySent then
+            local sentMail = {kind = "material", id = orderID, reference = "FL-NET-89-1", state = "in-transit",
+                sender = source.key, recipient = requester.key, itemID = itemID, quantity = 20,
+                identity = "sent-draught", variant = variant, sentAt = 1000}
+            order.status, order.mail, order.sourceMailWork = "sent", sentMail, true
+            if previouslyCollected then
+                order.status, order.receivedQuantity, sentMail.state = "ready", 20, "collected"
+            else
+                logInAs(requester)
+                api.ReconcileSupply()
+                assert(order.quantity == 71 and not ledger[90], "the recipient cannot create a fresh sender order")
+                logInAs(source)
+                api.ReconcileSupply()
+                assert(order.quantity == 20 and order.status == "sent" and order.mail == sentMail,
+                    "preserve the exact already-sent stack and its original envelope")
+                assert(ledger[90].quantity == 51 and ledger[90].status == "requested" and not ledger[90].mail)
+                api.ReconcileSupply()
+                assert(not ledger[91], "reconciliation must expose the unsent remainder once")
+                dispatchID = 90
+            end
+        end
+        assert(api.PrepareTrackedMail(dispatchID))
+        local whole = originalSource == nil
+        local quantity = previouslySent and 51 or 71
+        assert(draft.total == (whole and quantity or 20))
+        assert(draft.count == (whole and (previouslySent and 3 or 4) or 1))
+        if whole then
+            assert(draft.parcel.attachments and #draft.parcel.attachments == draft.count)
+            assert(report(draft.parcel.id, {kind = "sent", confirmed = true, reference = draft.parcel.reference,
+                sender = source.key, recipient = requester.key, itemID = itemID,
+                quantity = draft.parcel.quantity, attachmentCount = draft.count, exactDraft = true}))
+            local sent = 0
+            for _, member in pairs(ledger) do
+                assert(member.status == "sent" and member.mail.state == "in-transit")
+                sent = sent + member.mail.quantity + (member.receivedQuantity or 0)
+            end
+            assert(sent == 71, "the native acknowledgements account for the original 71 and no duplicates")
+            api.ReconcileSupply()
+            assert(account.networkOrders.serial == (previouslyCollected and 91 or 92))
+        end
+    end
+    scenario(false)
+    scenario(true)
+    scenario(true, nil, true)
+    scenario(false, "bags")
+    Flux = nil
+end
+
+do
+    account = {}
+    local oldLimit = ATTACHMENTS_MAX_SEND
+    ATTACHMENTS_MAX_SEND = 12
+    logInAs(source)
+    mailVisible, sendVisible = true, true
+    local api, fc = loadOrders()
+    fc.Queue = {AvailableCount = function(_, count) return count end}
+    local itemID, variant = 5634, "item:5634:0"
+    local world = assert(api.GetScope(source))
+    local request = {id = 1, kind = "item", status = "requested", quantity = 190, accountQuantity = 190,
+        itemID = itemID, sourceKey = source.key, requesterKey = requester.key, sourceLocation = "mail"}
+    local ledger = {[1] = request}
+    account.networkOrders = {schema = 1, serial = 1, worlds = {[world] = {revision = 0, orders = ledger}}}
+    local live, draft, report = {}, nil, nil
+    Flux = {Mail = {IsDisenchantShipment = function() return true end}, Disenchant = {
+        SupportsNetworkMaterialBatches = true,
+        Snapshot = function()
+            local items = {}
+            for _, item in pairs(live) do items[#items + 1] = item end
+            return {source = "forever", sourceGeneration = 1, generation = 1, reliable = true, items = items}
+        end,
+        PrepareShipment = function(parcel, items, confirm, authorize)
+            local attached = {}
+            for _, item in ipairs(items) do
+                local stack = assert(live[item.slot])
+                assert(authorize(stack, item, attached))
+                live[item.slot], attached[stack.guid] = nil, true
+            end
+            draft, report = {parcel = parcel, count = #items}, confirm
+            return true
+        end,
+        ObserveMaterialShipment = function() end,
+        CollectShipment = function() end,
+    }}
+    local sent = 0
+    for wave, stacks in ipairs({12, 12, 12, 2}) do
+        for slot = 1, stacks do
+            live[slot] = {guid = "pickup-" .. wave .. "-" .. slot, itemID = itemID, count = 5, bag = 0,
+                slot = slot, variantKey = variant, transfer = "mailable", locked = false, protected = false}
+        end
+        local nextID
+        for id, candidate in pairs(ledger) do
+            if candidate.status == "requested" then assert(not nextID); nextID = id end
+        end
+        assert(api.PrepareTrackedMail(assert(nextID)) and draft.count == stacks and next(live) == nil,
+            "a carried wave sends before the full account request fits in bags")
+        assert(report(draft.parcel.id, {kind = "sent", confirmed = true, reference = draft.parcel.reference,
+            sender = source.key, recipient = requester.key, itemID = itemID,
+            quantity = draft.parcel.quantity, attachmentCount = stacks, exactDraft = true}))
+        sent = sent + stacks * 5
+        local outstanding, total = 0, 0
+        for _, order in pairs(ledger) do
+            assert(order.accountQuantity == order.quantity)
+            total = total + order.accountQuantity
+            if order.status == "requested" then outstanding = outstanding + order.quantity end
+        end
+        assert(total == 190 and outstanding == 190 - sent,
+            "verified waves preserve every pending and sent unit under the same account request")
+    end
+    assert(sent == 190 and account.networkOrders.serial == 38)
+    Flux, ATTACHMENTS_MAX_SEND = nil, oldLimit
+end
+
+do
+    logInAs(requester)
+    account.networkOrders = nil
+    local api, ns = loadOrders()
+    local itemID, first, second = 92020, "item:92020:0:1", "item:92020:0:2"
+    local lots = {[first] = 4, [second] = 7}
+    inventory.GetItemIdentity = function(id, link)
+        if id == itemID and lots[link] then return link end
+    end
+    local function limit(identity)
+        if identity then return lots[identity] or 0 end
+        return lots[first] + lots[second]
+    end
+    ns.Network = {
+        Snapshot = function() return {} end,
+        CanRequestItem = function() return true end,
+        GetStockRequestLimit = function(_, _, _, _, _, _, identity) return limit(identity) end,
+        TransferSources = function(_, _, _, _, _, identity)
+            return {{characterKey = source.key, location = "bags", quantity = limit(identity)}}
+        end,
+    }
+    assert(not api.AdjustAccountStockRequest(itemID, 1, false, "bags", true, true, "item:92021"))
+    local left = assert(api.AdjustAccountStockRequest(itemID, 10, false, "bags", true, true, first))
+    local right = assert(api.AdjustStockRequest(itemID, source.key, "bags", 2, nil, nil, nil, true, second))
+    assert(left.quantity == 4 and right.quantity == 2 and left.orders[1].id ~= right.id)
+    assert(api.GetRequestedStock(source.key, "bags")[itemID] == 6
+        and api.GetRequestedStock(source.key, "bags", true)[first] == 4
+        and api.GetRequestedStock(source.key, "bags", true)[second] == 2)
+    assert(api.AdjustStockRequest(itemID, source.key, "bags", -1, false, nil, nil, true, second).quantity == 1
+        and api.GetRequestedAccountStock("bags", true, true)[first] == 4)
+    local legacy = assert(api.AdjustStockRequest(itemID, source.key, "bags", 1))
+    assert(legacy.id ~= right.id and legacy.requestedIdentity == nil
+        and api.GetRequestedSourceCount(itemID, source.key, "bags", first) == 5,
+        "an old-style generic request reserves stock without merging into an exact order")
+    local queued = left.orders[1].id
+    assert(not api.PrepareMail(queued))
+    assert(api.Cancel(legacy.id) and api.Cancel(right.id))
+
+    logInAs(source)
+    mailVisible, sendVisible, recipient, subject, attachment = true, true, "", "", nil
+    local rows = {
+        {guid = "wrong", itemID = itemID, count = 4, bag = 0, slot = 1, variantKey = second,
+            transfer = "mailable", locked = false, protected = false},
+    }
+    ns.Queue = {AvailableCount = function(_, carried) return carried end}
+    local staged = 0
+    Flux = {Mail = {IsDisenchantShipment = function() return true end}, Disenchant = {
+        Snapshot = function() return {reliable = true, source = "builtin", sourceGeneration = 1, generation = 1, items = rows} end,
+        GetNetworkMaterialStacks = function() return rows end,
+        PrepareShipment = function(_, items, _, validate)
+            local picked = items[1]
+            local valid = rows[2]
+            local changed = {}
+            for key, value in pairs(valid) do changed[key] = value end
+            changed.variantKey = second
+            assert(picked.identity == "right" and not validate(changed) and validate(valid),
+                "the live same-GUID sibling variant fails final native authorization")
+            staged = staged + 1
+            return true
+        end,
+        ObserveMaterialShipment = function() end,
+        CollectShipment = function() end,
+    }}
+    assert(not api.PrepareTrackedMail(queued, "wrong") and #api.GetMailOptions(queued) == 0 and staged == 0,
+        "a matching item ID alone cannot stage a shipment")
+    rows[2] = {guid = "right", itemID = itemID, count = 4, bag = 0, slot = 2,
+        variantKey = first, transfer = "mailable", locked = false, protected = false}
+    assert(api.PrepareTrackedMail(queued, "right") and staged == 1 and api.Get(queued).requestedIdentity == first)
+    Flux = nil
+
+    logInAs(requester)
+    local inventoryAt = {bank = {[first] = 7, [second] = 5}, bags = {[first] = 0, [second] = 0}}
+    inventory.GetLiveLocationCount = function(_, location, _, identity)
+        local found = inventoryAt[location]
+        if identity then return found[identity] end
+        return found[first] + found[second]
+    end
+    local function track(identity)
+        return assert(api.AdjustStockRequest(itemID, requester.key, "bank", 2, nil, nil, nil, nil, identity)).id
+    end
+    local pickup, sibling, generic = track(first), track(second), track()
+    inventoryAt.bank[first], inventoryAt.bags[first] = 5, 2
+    api.ReconcileStorageRequests("bank")
+    assert(api.Get(pickup).status == "complete" and not api.Get(sibling).receivedQuantity and not api.Get(generic).receivedQuantity)
+    inventoryAt.bank[second], inventoryAt.bags[second] = 3, 2
+    api.ReconcileStorageRequests("bank")
+    api.ReconcileStorageRequests("bank")
+    assert(api.Get(sibling).status == "complete" and not api.Get(generic).receivedQuantity,
+        "a variant pickup cannot also settle a saved generic request for the same item")
+    inventoryAt.bank[first], inventoryAt.bags[first] = 3, 4
+    api.ReconcileStorageRequests("bank")
+    assert(api.Get(generic).status == "complete", "later independent movement still fulfills the generic request")
+end
+
 print("network orders ownership, source queue, native mail recipient and completion tests passed")
+
+
+do
+    logInAs(requester)
+    account.networkOrders = nil
+    local api, ns = loadOrders()
+    local sync, transferHistory = {}, {}
+    local buyerGUID, bankGUID = "Player-1-00000001", "Player-1-00000002"
+    local itemID, variant, other = 13463, "item:13463:0:1", "item:13463:0:2"
+    source.providerKey, requester.providerKey = "HerbBank-TestRealm", "Crafter-TestRealm"
+    GetCurrentRegion = function() return 1 end
+    UnitGUID = function() return current == source and bankGUID or buyerGUID end
+    mailVisible, sendVisible, recipient, subject, attachment = true, true, "", "", nil
+    local bags, generation, draft, pending, envelope = {}, 1
+    local notifySend, returned = true, false
+    local function carried(tag, amount)
+        for _, row in ipairs(bags) do if row.variantKey == tag then row.count = row.count + amount; return end end
+        bags[#bags + 1] = {guid = "stack-" .. #bags, itemID = itemID, count = amount, variantKey = tag,
+            bag = 0, slot = #bags + 1, transfer = "mailable", locked = false, protected = false}
+    end
+    local ledger, bank, buyer
+    Flux = {
+        Client = {branch = "forever"},
+        Inventory = {Store = {GetSyncDB = function() return sync end}},
+        AccountInventory = {
+            GetCharacters = function() return {
+                {key = source.providerKey, costOwner = bank}, {key = requester.providerKey, costOwner = buyer},
+            } end,
+            RecordConfirmedLogisticsMail = function(event) transferHistory[#transferHistory + 1] = event end,
+        },
+        Mail = {IsDisenchantShipment = function(reference) return reference:match("^FL%-NET%-") ~= nil end},
+        Disenchant = {
+            Snapshot = function()
+                return {source = "builtin", sourceGeneration = 1, generation = generation, reliable = true, items = bags}
+            end,
+            PrepareShipment = function(shipment, chosen, report)
+                assert(#chosen == 1 and chosen[1].variantKey == variant and shipment.identity ~= variant)
+                draft = {shipment = shipment, report = report}
+                return true
+            end,
+            SendPreparedShipment = function(shipment)
+                envelope = shipment
+                if notifySend then
+                    local proof = {kind = "sent", confirmed = true, reference = shipment.reference, attachmentCount = 1,
+                        itemID = itemID, quantity = shipment.quantity, exactDraft = true, recipient = requester.key,
+                        storageSubject = shipment.storageSubject}
+                    assert(draft.report(shipment.id, proof) and not draft.report(shipment.id, proof))
+                end
+                return true
+            end,
+            ObserveMaterialShipment = function(shipment, _, isReturn)
+                if shipment.reference ~= envelope.reference or isReturn ~= returned then return nil, "mail-not-found" end
+                return {kind = isReturn and "returned" or "inbox", reference = shipment.reference, confirmed = true,
+                    exactEnvelope = true, itemID = itemID, quantity = shipment.quantity, variant = variant,
+                    sender = isReturn and requester.key or source.key, attachmentCount = 1, daysRemaining = 20}
+            end,
+            CollectShipment = function(shipment, _, item, capture, report)
+                pending = {shipment = shipment, before = assert(capture(shipment.id, item.id)), report = report}
+                return true
+            end,
+        },
+    }
+    assert(loadfile("../_FluxUI/Inventory/AcquisitionCosts.lua"))("_FluxUI", {Flux = Flux})
+    ledger = Flux.AcquisitionCosts
+    bank, buyer = ledger.OwnerForGUID(bankGUID), ledger.OwnerForGUID(buyerGUID)
+    assert(ledger.RecordAcquisition({id = "banker-herbs", identity = variant, owner = bank,
+        quantity = 10, copper = 370, source = "auction", confirmed = true, at = GetServerTime()}))
+    assert(ledger.RecordAcquisition({id = "sibling-herbs", identity = other, owner = bank,
+        quantity = 10, copper = 850, source = "auction", confirmed = true, at = GetServerTime()}))
+    inventory.GetItemIdentity = function(id, link) if id == itemID then return ledger.GetIdentity(link) end end
+    ns.Queue = {AvailableCount = function(_, amount) return amount end}
+
+    local function send(quantity, acknowledged, sentToStorage)
+        logInAs(requester)
+        local order = assert(api.Create({kind = "item", itemID = itemID, quantity = quantity,
+            requestedIdentity = variant, requesterKey = requester.key, sourceKey = source.key, inventoryIncrement = true,
+            mailboxRequest = sentToStorage, delivery = sentToStorage and "storage" or nil}))
+        logInAs(source)
+        bags = {}
+        carried(variant, quantity)
+        local staged = assert(api.PrepareTrackedMail(order.id))
+        notifySend = acknowledged
+        assert(api.SendPreparedMail(order.id, staged.mail.reference))
+        return order.id, staged.mail.reference
+    end
+    local function collect(id, reference, isReturn, quantity)
+        returned = isReturn
+        logInAs(isReturn and source or requester)
+        bags = {}
+        if isReturn then assert(api.InspectMail(id, reference)) end
+        assert(api.CollectMail(id, reference))
+        local evidence = {kind = isReturn and "return-collected" or "collected", before = pending.before,
+            confirmed = true, reference = reference, itemID = itemID, quantity = quantity,
+            sender = isReturn and requester.key or source.key, markID = id}
+        carried(other, quantity)
+        generation = generation + 1
+        assert(not pending.report(id, evidence), "a sibling carried increase is insufficient")
+        bags = {}
+        carried(variant, quantity)
+        generation = generation + 1
+        assert(pending.report(id, evidence) and not pending.report(id, evidence), "exact native receipt settles once")
+    end
+
+    local id, reference = send(4, true)
+    assert(ledger.GetSummary(variant, bank).known == 6 and ledger.GetSummary(variant, buyer).known == 0,
+        "an acknowledged send moves attributed cost out of the sender before collection")
+    local transit = assert(ledger.GetMailCostOwner(reference, variant, buyer))
+    assert(ledger.GetSummary(variant, transit).remainingCopper == 148
+        and transferHistory[#transferHistory].costCopper == 148)
+    collect(id, reference, false, 4)
+    assert(not ledger.GetMailTransfer(reference) and ledger.GetSummary(variant, buyer).remainingCopper == 148
+        and ledger.GetSummary(other, bank).remainingCopper == 850)
+
+    id, reference = send(3, false)
+    assert(not ledger.GetMailTransfer(reference), "submission without a receipt does not move cost")
+    api, ns = loadOrders()
+    ns.Queue = {AvailableCount = function(_, amount) return amount end}
+    logInAs(requester)
+    assert(api.InspectMail(id, reference) and ledger.GetMailCostOwner(reference, variant, buyer),
+        "a matching native envelope after reload proves the unchanged pre-send lots")
+    collect(id, reference, false, 3)
+    assert(not ledger.GetMailTransfer(reference) and ledger.GetSummary(variant, buyer).remainingCopper == 259)
+
+    id, reference = send(2, true)
+    collect(id, reference, true, 2)
+    assert(not ledger.GetMailTransfer(reference) and ledger.GetSummary(variant, bank).remainingCopper == 111,
+        "returned exact stock restores the original owner's cost")
+
+    Flux.Disenchant.SupportsStorageMail = true
+    ns.MailStorage = {CreateRequestSubject = function() return "Managed storage subject" end}
+    id, reference = send(1, true, true)
+    assert(not ledger.GetMailTransfer(reference) and ledger.GetSummary(variant, bank).remainingCopper == 111,
+        "the Mail Storage transport retains its existing cost owner")
+
+    ns.Stockpile = {GetPolicy = function(id) if id == itemID then return {enabled = true} end end}
+    logInAs(requester)
+    local exactOrder = assert(api.Create({kind = "item", itemID = itemID, quantity = 1, requestedIdentity = variant,
+        requesterKey = requester.key, sourceKey = source.key, inventoryIncrement = true}))
+    local generic = assert(api.Create({kind = "item", itemID = itemID, quantity = 1,
+        requesterKey = requester.key, sourceKey = source.key, inventoryIncrement = true}))
+    logInAs(source)
+    bags = {}
+    carried(variant, 1)
+    carried(other, 1)
+    local options = assert(api.GetMailOptions(generic.id))
+    assert(#options == 1 and options[1].variantKey == other,
+        "a broad shipment cannot prepare a Stockpile variant reserved by another exact order")
+    assert(api.Cancel(generic.id) and api.Cancel(exactOrder.id))
+
+    local oldCount = inventory.GetLocalPickupCount
+    inventory.GetLocalPickupCount = function(actorKey, location, material, identity)
+        assert(actorKey == source.key and location == "bags" and material == itemID)
+        local amount = 0
+        for _, row in ipairs(bags) do
+            if not identity or row.variantKey == identity then amount = amount + row.count end
+        end
+        return amount
+    end
+    local purchase = {stockpilePurchase = true, recipientKey = requester.key, receiptID = "stockpile-paid-fixture",
+        itemID = itemID, quantity = 3, requestedIdentity = variant, jobID = 25, requirementID = 1}
+    local verified = false
+    ns.Logistics = {ValidateStockpilePurchaseDelivery = function(data) return data == purchase and verified end}
+    ns.Procurement = {ValidateTransfer = function() error("ordinary procurement does not validate Stockpile receipts") end}
+    ns.Queue.GetJob = function() return {status = "complete", requirements = {}} end
+    assert(not api.CreateProcurementTransfer(purchase), "an unverified stock purchase cannot queue a transfer")
+    verified = true
+    bags = {}
+    carried(variant, 2)
+    carried(other, 5)
+    assert(not api.CreateProcurementTransfer(purchase), "sibling carried stock cannot fill the paid exact quantity")
+    bags[3] = {guid = "another-exact", itemID = itemID, count = 1, variantKey = variant,
+        bag = 0, slot = 3, transfer = "mailable", locked = false, protected = false}
+    local paidRoute = assert(api.CreateProcurementTransfer(purchase))
+    assert(paidRoute.stockpilePurchase and paidRoute.requestedIdentity == variant and paidRoute.quantity == 2,
+        "an exact paid receipt splits using only the verified variant's slots")
+    assert(api.HasActiveStockpilePurchaseDelivery(itemID, variant)
+        and not api.HasActiveStockpilePurchaseDelivery(itemID, other),
+        "only the exact paid variant can hold off another Stockpile fill")
+    assert(api.CreateProcurementTransfer(purchase).id == paidRoute.id, "replaying a verified purchase reuses its saved parcels")
+    purchase.requestedIdentity = other
+    assert(not api.CreateProcurementTransfer(purchase), "the paid receipt cannot be replayed for another item variant")
+    logInAs(requester)
+    api.ReconcileSupply()
+    assert(api.Get(paidRoute.id).status == "requested",
+        "settling the source purchase job does not cancel its Stockpiler delivery")
+    inventory.GetLocalPickupCount = oldCount
+    Flux = nil
+end
+
+do
+    logInAs(requester)
+    local api, ns = loadOrders()
+    ns.state.db = {}
+    local itemID, identity = 13463, "item:13463:0:1"
+    inventory.GetItemIdentity = function(id, link) if id == itemID and link == identity then return identity end end
+    assert(loadfile("FluxCraft/Network.lua"))("FluxLogistics", ns)
+    local currentExact, jobs = 4, {}
+    ns.Network.Snapshot = function() return {} end
+    ns.Network.GetStockRequestLimit = function(_, id, recipient, sender, location, _, requestedIdentity)
+        assert(id == itemID and recipient == requester.key and sender == source.key
+            and (location == "bags" or location == "bags-bank"))
+        return requestedIdentity and currentExact or 4
+    end
+    ns.Queue = {GetJob = function(id) return jobs[id] end}
+    local function job(id)
+        local entry = {id = id, status = "queued", characterKey = ns.state.characterKey, build = tostring(requester.interface),
+            requirements = {{itemID = itemID, quantity = 2}},
+            networkSupply = {{itemID = itemID, covered = 2, remaining = 0, routes = {{kind = "item", itemID = itemID,
+                quantity = 2, sourceKey = source.key, sourceLocation = "bags", requestedIdentity = identity}}}}}
+        jobs[id] = entry
+        return entry
+    end
+    local previous, replacement = job(1), job(2)
+    assert(api.CommitJobSupply(previous) and api.CanReplaceUntouchedJobSupply(previous))
+    local first = assert(api.GetLinkedSupply(previous.id, 1)[1])
+    local revision = api.GetRevision()
+    currentExact = 0
+    local ok, reason = api.CommitJobSupply(replacement, previous)
+    assert(not ok and reason == "request-stock-unavailable" and api.GetRevision() == revision
+        and api.Get(first.id).status == "requested",
+        "a sibling's matching aggregate cannot replace the original exact source")
+    currentExact = 4
+    assert(api.Create({kind = "item", itemID = itemID, quantity = 2, sourceLocation = "bags-bank",
+        requesterKey = requester.key, sourceKey = source.key, requestedIdentity = identity}))
+    currentExact = 3
+    assert(not api.CommitJobSupply(replacement, previous) and api.Get(first.id).status == "requested",
+        "the exact bank-and-bags request competes with the replacement's exact bag allocation")
+    currentExact = 4
+    assert(api.CommitJobSupply(replacement, previous) and api.Get(first.id).status == "cancelled",
+        "sufficient exact capacity across both locations permits safe replacement")
+end

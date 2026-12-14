@@ -155,9 +155,11 @@ function Pricing.ExpectedOutputText(projection, canSell)
     return table.concat(lines, "\n")
 end
 
-function Pricing.AcceptedExpectedOutputText(job, canSell)
-    local expected = Pricing.ExpectedOutputText(job and job.projection, canSell)
-    return expected and (FluxCraft.L.planExpectedQueued .. "\n" .. expected)
+function Pricing.AcceptedExpectedOutputText(job, canSell, cost, mode)
+    local projection = job and job.projection
+    local expected = Pricing.ExpectedOutputText(Pricing.ProjectDisplaySale(projection, cost, mode), canSell)
+    local label = mode and FluxCraft.L.planExpectedQueuedBasis or FluxCraft.L.planExpectedQueued
+    return expected and (label .. "\n" .. expected)
 end
 
 local function plannedSaleQuantity(summary)
@@ -253,18 +255,37 @@ function Pricing.AcceptedJobProjection(job)
     return projection
 end
 
-function Pricing.QueueTotals(jobs)
+function Pricing.QueueTotals(jobs, settings, representative)
+    local mode = settings and settings.displayCostBasis
+    if mode ~= "cash" and mode ~= "historical" and mode ~= "mixed" then mode = nil end
+    if mode then
+        local actor = FluxCraft.state and FluxCraft.state.characterKey
+        for _, job in ipairs(jobs) do
+            if not actor or actor ~= job.characterKey then mode = nil; break end
+        end
+    end
     local cost, output, profit = 0, 0, 0
+    local basis = mode and {coverage = {}, history = {}}
+    local displayTree
     for _, job in ipairs(jobs) do
         local summary = job.summary
         local value = summary and summary.valueKnown ~= false and summary.fullValue
+        if mode and summary then
+            local tree, priced
+            tree, priced = Pricing.ProjectAcceptedBasis(job, settings, basis)
+            value = mode == "cash" and priced.additionalCash or nil
+            if tree and mode ~= "cash" then value = priced.fullValue end
+            if job == representative then displayTree = tree end
+        end
         cost = cost and validAmount(value) and cost + value or nil
         output = output and summary and validAmount(summary.output) and output + summary.output or nil
-        local projection = profit and Pricing.AcceptedJobProjection(job)
+        local projection = mode ~= "cash" and profit and Pricing.AcceptedJobProjection(job)
+        if mode then projection = Pricing.ProjectDisplaySale(projection, value, mode) end
         local result = projection and projection.estimatedProfit
         profit = type(result) == "number" and profit + result or nil
     end
-    return cost, cost and output and output > 0 and cost / output or nil, profit
+    local unit = mode ~= "cash" and cost and output and output > 0 and cost / output or nil
+    return cost, unit, profit, output, mode, displayTree
 end
 
 -- This is an estimate over the exact planner revision supplied by the caller.
@@ -340,13 +361,14 @@ function Pricing.Project(plan, options)
     if average and validAmount(average) then
         local expected = {output = average}
         projection.expected = expected
+        if projection.estimatedNetSaleProceeds then
+            -- Value all produced units at the same quote and after-fee rate as the minimum.
+            local extraSales = (average - saleUnits) * quote.unitPrice * (1 - market.cutRate)
+            expected.netSaleProceeds = projection.estimatedNetSaleProceeds + extraSales
+        end
         if summary.valueKnown ~= false and validAmount(summary.fullValue) then
             expected.costPerOutput = summary.fullValue / average
-            if projection.estimatedNetSaleProceeds then
-                -- Value all produced units at the same quote and after-fee rate as the minimum.
-                local extraSales = (average - saleUnits) * quote.unitPrice * (1 - market.cutRate)
-                expected.profit = projection.estimatedNetSaleProceeds + extraSales - summary.fullValue
-            end
+            if expected.netSaleProceeds then expected.profit = expected.netSaleProceeds - summary.fullValue end
         end
     end
 
@@ -357,6 +379,249 @@ function Pricing.Project(plan, options)
         projection.realizedProfit = actual.netProceeds - actual.inputCost
     end
     return projection
+end
+
+-- Cost-basis choices are a presentation of the accepted allocations. The
+-- caller keeps the original plan, purchase limits and sourcing decisions.
+function Pricing.ProjectDisplayBasis(root, summary, settings, characterKey, basis)
+    local mode = settings and settings.displayCostBasis
+    if not root or not summary or not mode or mode == "market" then return root, summary end
+    if mode ~= "cash" and mode ~= "historical" and mode ~= "mixed" then return root, summary end
+    local flux = _G.Flux
+    local ledger = flux and flux.AcquisitionCosts
+    local localActor = FluxCraft.state and FluxCraft.state.characterKey
+    local owner = ledger and characterKey == localActor and ledger.GetCurrentOwner()
+    local coverage, history = basis and basis.coverage or {}, basis and basis.history or {}
+    local function historicalCost(identity, commodity)
+        if not owner or not identity then return nil, identity end
+        local cached = history[identity]
+        if cached then return cached.summary, cached.key end
+        local historical, key
+        if ledger.GetStockSummary then
+            historical, key = ledger.GetStockSummary(identity, owner)
+        else
+            historical = ledger.GetSummary(identity, owner)
+            if commodity and identity ~= commodity and (not historical or historical.known == 0) then
+                local getInfo = flux.Item and flux.Item.GetInfo
+                local itemID = tonumber(commodity:match("^item:(%d+)$"))
+                local canonical = getInfo and itemID and ledger.GetIdentity(select(2, getInfo(itemID)))
+                if canonical == identity then
+                    local fungible = ledger.GetSummary(commodity, owner)
+                    if fungible and fungible.known > 0 then historical, key = fungible, commodity end
+                end
+            end
+        end
+        key = key or identity
+        history[identity] = {summary = historical, key = key}
+        return historical, key
+    end
+    local function shown(node)
+        local result = {}
+        for key, value in pairs(node) do result[key] = value end
+        result.children = {}
+        local value = (node.recipeCashCost or 0) + (node.vendorSurplusValue or 0)
+            + (node.essenceSurplusValue or 0) - (node.essenceSpareValue or 0)
+        local known = true
+        local used = node.ownedUsed or 0
+        local stockpile = FluxCraft.Stockpile
+        local policy = stockpile and stockpile.GetPolicy(node.itemID)
+        local historical, stockKey
+        if used > 0 and policy and policy.enabled and policy.allowCrafting ~= false then
+            local commodity = "item:" .. node.itemID
+            local identity = ledger and ledger.GetIdentity(node.itemLink) or commodity
+            historical, stockKey = historicalCost(identity, commodity)
+            local item = {itemID = node.itemID, identity = identity}
+            local qualified = stockpile.GetPolicyForItem(item)
+            if not qualified and stockKey ~= identity then
+                item.identity = stockKey
+                qualified = stockpile.GetPolicyForItem(item)
+            end
+            if not qualified then
+                policy = nil
+                result.displayHistoricalKnown = 0
+                result.displayHistoricalRequired = used
+            end
+        end
+        if used > 0 and policy and policy.enabled and policy.allowCrafting ~= false then
+            local remaining = coverage[stockKey] or (historical and historical.known) or 0
+            local allocated = math.min(used, math.max(0, remaining - (policy.minimumReserve or 0)))
+            if stockKey then coverage[stockKey] = remaining - allocated end
+            result.displayHistoricalKnown = allocated
+            result.displayHistoricalRequired = used
+            result.displayHistoricalUnit = historical and historical.unitCopper
+            if allocated > 0 then
+                -- Apportion rounding over the shared lot coverage. Splitting
+                -- one owned input between graph nodes preserves its total.
+                local usedBefore = historical.known - remaining
+                local whole = math.floor(historical.remainingCopper / historical.known)
+                local remainder = historical.remainingCopper % historical.known
+                local before = math.floor(remainder * usedBefore / historical.known)
+                local after = math.floor(remainder * (usedBefore + allocated) / historical.known)
+                value = value + whole * allocated + after - before
+            end
+            local missing = used - allocated
+            if missing > 0 then
+                local fallback = settings.historicalFallback
+                if fallback == "manual" and validAmount(policy.manualReference) then
+                    value = value + missing * policy.manualReference
+                elseif fallback == "stockpileCap" and owner and validAmount(policy.hardCap) and policy.hardCap > 0 then
+                    value = value + missing * policy.hardCap
+                elseif fallback == "market" and validAmount(node.ownedValue) then
+                    value = value + node.ownedValue / used * missing
+                else
+                    known = false
+                end
+            end
+        elseif used > 0 then
+            if mode == "mixed" and validAmount(node.ownedValue) then value = value + node.ownedValue
+            else known = false end
+        end
+        for _, purchase in ipairs(node.purchases or {}) do
+            local material = purchase.materialValue or purchase.fullPrice
+            if purchase.quote and validAmount(material) then value = value + material else known = false end
+        end
+        for index, child in ipairs(node.children or {}) do
+            local projection = shown(child)
+            result.children[index] = projection
+            if projection.fullValue ~= nil then value = value + projection.fullValue else known = false end
+        end
+        if mode == "cash" then result.fullValue = node.additionalCash
+        else result.fullValue = known and value or nil end
+        result.displayUnitPrice, result.displayAverage = nil, nil
+        return result
+    end
+    local projectedRoot = shown(root)
+    local projectedSummary = {}
+    for key, value in pairs(summary) do projectedSummary[key] = value end
+    if mode == "cash" then projectedRoot.fullValue = summary.additionalCash end
+    projectedSummary.fullValue = projectedRoot.fullValue
+    projectedSummary.valueKnown = projectedSummary.fullValue ~= nil
+    projectedSummary.valuationBasis = mode
+    return projectedRoot, projectedSummary, mode
+end
+
+local function remainingPurchase(job, requirement, index, queue)
+    if requirement.kind == "bank" or requirement.accountStock then return 0, 0 end
+    local units = queue.PurchaseRemaining(job, requirement, index)
+    if not validAmount(units) then return end
+    local paidInMail = requirement.auctionAwaiting
+    if validAmount(paidInMail) then units = math.max(0, units - paidInMail) end
+    if units == 0 then return 0, 0 end
+    local offer = requirement.offer
+    if requirement.kind == "vendor" and type(offer) == "table" and validAmount(offer.bundlePrice)
+        and validAmount(offer.bundleSize) and offer.bundleSize > 0 then
+        local step = queue.VendorIncrement(job, offer)
+        return units, math.ceil(Pricing.VendorCost(offer, math.ceil(units / step) * step))
+    end
+    local unit = requirement.unitPrice
+    return units, validAmount(unit) and math.ceil(unit * units) or nil
+end
+
+-- Accepted estimates use the original quote and the acquisition ledger's
+-- current remainder. This is separate from the authorization cap or total paid.
+function Pricing.ProjectAcceptedBasis(job, settings, basis)
+    local mode, queue = settings and settings.displayCostBasis, FluxCraft.Queue
+    if mode ~= "cash" or type(job.requirements) ~= "table" or not queue or not queue.PurchaseRemaining
+        or not job.summary or not job.tree then
+        return Pricing.ProjectDisplayBasis(job.tree, job.summary, settings, job.characterKey, basis)
+    end
+    local shares, tasks = {}, {}
+    local total, known = 0, true
+    for index, requirement in ipairs(job.requirements) do
+        local units, copper = remainingPurchase(job, requirement, index, queue)
+        if not copper then known = false else total = total + copper end
+        local key = requirement.requirementId
+        if key and validAmount(requirement.quantity) and validAmount(units) then
+            shares[key] = {skip = math.max(0, requirement.quantity - units), units = units, copper = copper, used = 0}
+        end
+    end
+    for _, task in ipairs(job.tasks or {}) do
+        if task.taskId then tasks[task.taskId] = task end
+    end
+
+    local function present(node)
+        local result = {}
+        for key, value in pairs(node) do result[key] = value end
+        local fees = node.recipeCashCost or 0
+        if fees > 0 then
+            local casts, completed, sameRecipe = 0, 0, true
+            for _, craft in ipairs(node.crafts or {}) do
+                local task = tasks[craft.taskId]
+                sameRecipe = sameRecipe and craft.recipeId == node.recipeId
+                if task then
+                    casts = casts + craft.executions
+                    completed = completed + math.min(craft.executions, task.completedExecutions or 0)
+                end
+            end
+            if casts > 0 and casts == node.craftCount and (sameRecipe or completed == casts) then
+                fees = math.ceil(fees * (casts - completed) / casts)
+            end
+        end
+        total = total + fees
+        local value, allKnown = fees, true
+        for _, purchase in ipairs(node.purchases or {}) do
+            if purchase.kind ~= "bank" and not purchase.accountStock then
+                local share = shares[purchase.requirementId]
+                if not share or not validAmount(purchase.purchased) then allKnown = false
+                else
+                    local skipped = math.min(share.skip, purchase.purchased)
+                    share.skip = share.skip - skipped
+                    local units = math.min(purchase.purchased - skipped, share.units - share.used)
+                    if units > 0 then
+                        if share.copper then
+                            value = value + math.floor(share.copper * (share.used + units) / share.units)
+                                - math.floor(share.copper * share.used / share.units)
+                        else allKnown = false end
+                        share.used = share.used + units
+                    end
+                end
+            end
+        end
+        result.children = {}
+        for index, child in ipairs(node.children or {}) do
+            local projected = present(child)
+            result.children[index] = projected
+            if projected.fullValue ~= nil then value = value + projected.fullValue else allKnown = false end
+        end
+        result.fullValue = allKnown and value or nil
+        result.displayUnitPrice, result.displayAverage = nil, nil
+        return result
+    end
+    local projectedRoot = present(job.tree)
+    local summary = {}
+    for key, value in pairs(job.summary) do summary[key] = value end
+    summary.fullValue = known and total or nil
+    summary.additionalCash, summary.valueKnown, summary.valuationBasis = summary.fullValue, known, mode
+    projectedRoot.fullValue = summary.fullValue
+    return projectedRoot, summary, mode
+end
+
+function Pricing.ProjectDisplaySale(sale, cost, mode)
+    if not sale or not mode then return sale end
+    local result = {}
+    for key, value in pairs(sale) do result[key] = value end
+    result.estimatedProfit, result.profitOnCostPercent, result.salesMarginPercent, result.estimatedGrossProfit = nil, nil, nil, nil
+    local expected = sale.expected
+    if type(expected) == "table" and validAmount(expected.output) and expected.output > 0 then
+        result.expected = {output = expected.output}
+    end
+    if mode ~= "cash" and validAmount(cost) then
+        if validAmount(result.estimatedNetSaleProceeds) then projectProfit(result, cost) end
+        if validAmount(result.estimatedGrossSaleProceeds) then result.estimatedGrossProfit = result.estimatedGrossSaleProceeds - cost end
+        if result.expected then
+            result.expected.costPerOutput = cost / result.expected.output
+            local proceeds = expected.netSaleProceeds
+            -- Older accepted jobs saved profit and its original estimated cost.
+            if proceeds == nil and validAmount(sale.manufacturingEstimate)
+                and type(expected.profit) == "number" and validAmount(math.abs(expected.profit)) then
+                proceeds = expected.profit + sale.manufacturingEstimate
+            end
+            if type(proceeds) == "number" and validAmount(math.abs(proceeds)) then
+                result.expected.profit = proceeds - cost
+            end
+        end
+    end
+    return result
 end
 
 function Pricing.MaterialUnitPrice(node)

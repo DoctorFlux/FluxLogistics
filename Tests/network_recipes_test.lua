@@ -53,6 +53,31 @@ load("CraftOutput", ns)
 load("Locale", ns)
 load("Catalog", ns)
 local network = load("NetworkRecipes", ns)
+do
+    ns.NetworkInventory.GetActorByProviderKey = function(key)
+        if key == "Alice-Realm" then return current end
+        if key == "Bob-Realm" then return {key = "bob-realm", scopeVerified = true} end
+        if key == "Cara-Realm" then return {key = "cara-realm", scopeVerified = true} end
+        if key == "Unverified-Realm" then return {key = "bob-realm", scopeVerified = false} end
+    end
+    ownBuild.networkProfessions = {[197] = "Tailoring", [356] = "Fishing"}
+    altBuild.professions[171].observed = true
+    local aliceProfile = assert(network.GetCharacterProfessions("Alice-Realm"))
+    assert(#aliceProfile == 2 and aliceProfile[1].name == "Fishing" and not aliceProfile[1].rank
+        and aliceProfile[2].name == "Tailoring" and aliceProfile[2].rank == 217 and aliceProfile[2].maximum == 300)
+    local bobProfile = assert(network.GetCharacterProfessions("Bob-Realm"))
+    records["Player-1-00000001"] = records["Player-test-2"]
+    records["Player-test-2"] = nil
+    assert(network.GetCharacterProfessions("Bob-Realm", "Player-1-00000001")
+        and not network.GetCharacterProfessions("Bob-Realm", "Player-1-00000002"),
+        "a new character with the same provider name cannot borrow the previous actor GUID")
+    records["Player-test-2"], records["Player-1-00000001"] = records["Player-1-00000001"], nil
+    assert(#bobProfile == 1 and bobProfile[1].name == "Alchemy" and not bobProfile[1].rank,
+        "an alt shows its observed professions without borrowing another actor's rank")
+    assert(not network.GetCharacterProfessions("Cara-Realm") and not network.GetCharacterProfessions("Unverified-Realm")
+        and not network.GetCharacterProfessions("Bob"), "stale builds and unqualified names cannot resolve a profile")
+    ns.NetworkInventory.GetActorByProviderKey, ownBuild.networkProfessions, altBuild.professions[171].observed = nil, nil, nil
+end
 local snapshot = network.Snapshot()
 assert(#snapshot.characters == 2 and snapshot.characters[1].key == "alice-realm"
     and snapshot.characters[1].current and snapshot.characters[2].key == "bob-realm")
@@ -257,10 +282,14 @@ do
     ns.target = nil
     assert(fixed.seconds == remaining and fixed.duration == 95 * 3600 and fixed.observedAt == clock - 60,
         "a pre-update Forever Mooncloth snapshot supports the full native cooldown without changing its expiry")
-    assert(detail:find("2d 01:00:00", 1, true) and detail:find("3d23h", 1, true),
+    assert(detail:find("2d1h", 1, true) and detail:find("3d23h", 1, true),
         "the cooldown tooltip distinguishes time remaining from the full cooldown")
     local variable = {recipeId = 201, professionId = 197, characterKey = "alice-realm",
-        cooldownUntil = clock + 250, cooldownObservedAt = clock - 30}
+        cooldownUntil = clock + 3670, cooldownObservedAt = clock - 30}
+    assert(view.Text(variable, clock):find("Next in 1h", 1, true)
+        and not view.Text(variable, clock):find("1h0", 1, true))
+    assert(view.Text(variable, clock + 71):find("Next in 59:59", 1, true))
+    variable.cooldownUntil = clock + 250
     local reset = assert(view.TileState({variable}, variable, clock))
     assert(reset.seconds == 250 and not reset.duration and reset.observedAt == clock - 30,
         "an unknown reset schedule keeps the actual sample and does not invent a full duration")

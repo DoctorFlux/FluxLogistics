@@ -11,6 +11,8 @@ local retrievalLocation = {["retrieve-bank"] = "bank", ["retrieve-mail"] = "mail
 local settledMail = { failed = true, collected = true, ["return-collected"] = true }
 local MAIL_INSPECTIONS_PER_UPDATE = 4
 local HANDOFF_SECONDS = 30
+local MAILBOX_ACTION_LIMIT = 8
+local mailboxPhases = {"send-mail", "collect-mail", "check-mail", "retrieve-mail", "prepare-mail"}
 local handoffWake
 local staging
 local autoSendAttempts, autoSendRetries = {}, {}
@@ -23,6 +25,7 @@ local autoCollectPass, collectingAutomatically
 local stageRetry, hookedMailWorker
 local purchasePickupWaits = {}
 local localMailPickup
+local carriedDraft
 local bagPreparationItem
 local splitForMail, retryMaterial
 
@@ -167,7 +170,13 @@ local function clock()
     return GetServerTime and GetServerTime() or time and time() or 0
 end
 
-local function handoffExpiry(order, mail, actorKey)
+local function stockReminderOrder(ctx, order, actorKey)
+    return (not order.mail or settledMail[order.mail.state]) and order.kind == "item" and not order.linkedJobID and not order.chainRootID
+        and not order.deliveryFor and not order.procurementReceiptID
+        and order.requesterKey == ctx.actor.key and actorKey == order.sourceKey
+end
+
+local function handoffExpiry(ctx, order, mail, actorKey)
     local started
     if actorKey == order.requesterKey then
         if mail then started = mail.sentAt or mail.envelopeObservedAt
@@ -177,6 +186,16 @@ local function handoffExpiry(order, mail, actorKey)
     end
     started = started or order.readyAt or order.createdAt
     local now = clock()
+    if stockReminderOrder(ctx, order, actorKey) then
+        if ctx.stockHandoffAt == nil then
+            local getActivity = ctx.orders.GetStockHandoffAt
+            ctx.stockHandoffAt = getActivity and getActivity() or false
+        end
+        local activity = ctx.stockHandoffAt
+        if type(activity) == "number" and activity <= now then
+            started = math.max(started or 0, activity)
+        end
+    end
     if type(started) == "number" and started > 0 and started <= now and now - started < HANDOFF_SECONDS then
         return started + HANDOFF_SECONDS
     end
@@ -223,14 +242,19 @@ local function workflowStage(ctx, order)
     end
 end
 
+local function directMailboxSupply(order)
+    return order.kind == "item" and order.sourceLocation == "mail" and order.sourceKey ~= order.requesterKey
+        and not order.chainRootID and not order.linkedJobID and not order.procurementReceiptID
+end
+
 local function automaticCarriedOrder(ctx, order)
     return order.kind == "item" and not order.localRetrieval and order.sourceKey == ctx.actor.key
         and order.requesterKey ~= ctx.actor.key
-        and (order.mailboxRequest == true or workflowStage(ctx, order) == "supply")
+        and (directMailboxSupply(order) or order.mailboxRequest == true or workflowStage(ctx, order) == "supply")
 end
 
 local function automaticRecipientAllowed(ctx, order, carried)
-    if not carried and order.mailboxRequest ~= true then return true end
+    if not carried and order.mailboxRequest ~= true and not directMailboxSupply(order) then return true end
     if not automaticCarriedOrder(ctx, order) then return true end
     local recipient = actorInScope(ctx, order.requesterKey)
     local destination = recipient and recipient.mailRecipient
@@ -275,6 +299,12 @@ function Followup.HasSourceMailWork(orderID)
     return sourceMailWork[key] ~= nil or localMailPickup ~= nil and localMailPickup.sourceKey == key
 end
 
+local function matchesRequestedAttachment(order, attachment)
+    if not order.requestedIdentity then return true end
+    local costs = _G.Flux and _G.Flux.AcquisitionCosts
+    return costs and costs.GetIdentity and costs.GetIdentity(attachment.link) == order.requestedIdentity
+end
+
 local function prioritizedSourceMail(ctx, order, remaining, open, storageOnly)
     local find = ctx.inventory.FindLocalMailAttachment
     if not find or order.kind ~= "item" or not order.chainRootID or order.procurementReceiptID
@@ -289,13 +319,13 @@ local function prioritizedSourceMail(ctx, order, remaining, open, storageOnly)
         return
     end
     if not plannedMail and (order.mail or order.sourceLocation ~= "bags" and order.sourceLocation ~= "bank") then return end
-    local attachment = find(ctx.actor.key, order.itemID, needed, storageOnly)
-    if not attachment then return end
+    local attachment = find(ctx.actor.key, order.itemID, needed, storageOnly, nil, order.requestedIdentity)
+    if not attachment or not matchesRequestedAttachment(order, attachment) then return end
     if not plannedMail then
         local count, reservations = ctx.inventory.GetLiveLocationCount, ctx.orders.GetSupplyReservations
         local stockKey = FC.Network and FC.Network.SupplyStockKey
         if not (count and reservations and stockKey) then return end
-        local available = count(ctx.actor.key, "mail", order.itemID)
+        local available = count(ctx.actor.key, "mail", order.itemID, order.requestedIdentity)
         local held = reservations()[stockKey(ctx.actor.key, "mail", order.itemID)] or 0
         if type(available) ~= "number" or available - held < attachment.count then return end
     end
@@ -309,12 +339,13 @@ local function actionFor(ctx, order, revision, open, stage)
     local actor = actorInScope(ctx, key)
     if not actor then return end
     local mail = order.mail
+    if order.requestedIdentity and mail and not settledMail[mail.state] and mail.variant ~= order.requestedIdentity then return end
     local phase = mailPhase(order, mail)
     if not phase then return end
     if order.sourceKey == ctx.actor.key and not leadsShipment(order, mail)
         and (mail.state == "staged" or unresolvedShipment(mail) and not mail.sentAt) then return end
     local remaining = order.quantity - (order.receivedQuantity or 0)
-    local expiresAt = not active and not stage and handoffExpiry(order, mail, key) or nil
+    local expiresAt = not active and not stage and handoffExpiry(ctx, order, mail, key) or nil
     if not active and not stage and not expiresAt then return end
     local preferSourceMail
     if active and phase == "prepare-mail" and remaining > 0 and not order.procurementReceiptID then
@@ -335,7 +366,7 @@ local function actionFor(ctx, order, revision, open, stage)
     if count <= 0 then return end
     return {orderID = order.id, itemID = order.itemID, actorKey = key, actorName = label(actor), quantity = count,
         revision = revision, phase = active and phase or "log-out", viewerKey = ctx.actor.key, expiresAt = expiresAt,
-        workflowStage = stage, preferSourceMail = preferSourceMail,
+        workflowStage = stage, preferSourceMail = preferSourceMail, requestedIdentity = order.requestedIdentity,
         outboundRecipient = active and key == order.sourceKey and key ~= order.requesterKey
             and not (mail and mail.returnedAt) and order.requesterKey or nil,
         reference = mail and not settledMail[mail.state] and mail.reference or nil}
@@ -349,10 +380,11 @@ local function qualifyDraft(ctx, action, identity)
     for _, option in ipairs(options or {}) do
         if (not identity or identity == option.identity) and type(option.identity) == "string" and option.identity ~= ""
             and option.itemID == action.itemID and type(option.quantity) == "number"
+            and (not action.requestedIdentity or option.variantKey == action.requestedIdentity)
             and option.quantity > 0 and option.quantity <= action.quantity then
             if option.quantity < action.quantity then action.pendingQuantity = action.quantity end
             action.identity, action.quantity = option.identity, option.quantity
-            return action, nil, wantsSplit
+            return action, nil, wantsSplit, #options
         end
     end
     return nil, reason or "mail-no-exact-stack", wantsSplit
@@ -411,6 +443,15 @@ function Followup.GetActions()
         local bucket = candidates[stage or "ordinary"]
         local action = actionFor(ctx, order, revision, open, stage)
         if action and action.actorKey == ctx.actor.key then
+            if stockReminderOrder(ctx, order, action.actorKey) then
+                action.expiresAt = handoffExpiry(ctx, order, nil, action.actorKey)
+                if not action.expiresAt then action = nil end
+            end
+        end
+        if action and action.expiresAt and (not earliest or action.expiresAt < earliest.expiresAt) then
+            earliest = action
+        end
+        if action and action.actorKey == ctx.actor.key then
             if action.phase == "send-mail" and order.sourceKey == ctx.actor.key and order.mail.liveDraft then
                 return {action}, action.workflowStage
             end
@@ -424,9 +465,9 @@ function Followup.GetActions()
             end
         elseif action then
             bucket.remote[#bucket.remote + 1] = action
-            if action.expiresAt and (not earliest or action.expiresAt < earliest.expiresAt) then earliest = action end
         end
     end
+    wakeAtHandoffExpiry(earliest)
 
     -- Across the account, finish the currently available sender work before a
     -- prerequisite crafter, and finish that stage before a final recipient.
@@ -450,7 +491,6 @@ function Followup.GetActions()
     local ready, blocked = ordinary.ready, ordinary.blocked
     for _, action in ipairs(blocked) do ready[#ready + 1] = action end
     if #ready > 0 then return ready end
-    wakeAtHandoffExpiry(earliest)
     return ordinary.remote
 end
 
@@ -458,11 +498,89 @@ function Followup.GetAction()
     return Followup.GetActions()[1]
 end
 
+local function mailboxAction(ctx, order, revision)
+    local action = actionFor(ctx, order, revision, true, workflowStage(ctx, order))
+    if not action then return end
+    local supported
+    for _, phase in ipairs(mailboxPhases) do
+        if phase == action.phase then supported = true; break end
+    end
+    if not supported then return end
+    if action.phase == "prepare-mail" and not qualifyPendingDraft(ctx, action) then action.phase = "check-mail" end
+    local peerKey = order.sourceKey == ctx.actor.key and order.requesterKey or order.sourceKey
+    local peer = peerKey ~= ctx.actor.key and actorInScope(ctx, peerKey)
+    action.peerName = peer and label(peer) or nil
+    action.recipient = action.outboundRecipient and peer and peer.mailRecipient or nil
+    return action
+end
+
+function Followup.GetMailboxActions()
+    local ctx = context()
+    local orders = ctx and ctx.orders
+    if not (orders and orders.GetOpen and orders.GetRevision and mailboxOpen()) then return {} end
+    local revision, buckets = orders.GetRevision(), {}
+    for _, phase in ipairs(mailboxPhases) do buckets[phase] = {} end
+    -- Keep native inventory qualification bounded to the mailbox rows.
+    for _, order in ipairs(orders.GetOpen()) do
+        if order.nextActorKey == ctx.actor.key and not order.chainStopped
+            and order.status ~= "complete" and order.status ~= "cancelled" then
+            local mail = order.mail
+            local phase = mailPhase(order, mail)
+            if phase == "send-mail" and mail.liveDraft and order.sourceKey == ctx.actor.key then
+                local action = mailboxAction(ctx, order, revision)
+                if action then return {action} end
+            end
+            local bucket = buckets[phase]
+            if bucket and #bucket < MAILBOX_ACTION_LIMIT then bucket[#bucket + 1] = order end
+        end
+    end
+    local actions = {}
+    for _, phase in ipairs(mailboxPhases) do
+        for _, order in ipairs(buckets[phase]) do
+            local action = mailboxAction(ctx, order, revision)
+            if action then
+                actions[#actions + 1] = action
+                if #actions == MAILBOX_ACTION_LIMIT then return actions end
+            end
+        end
+    end
+    return actions
+end
+
+-- Prepared parcels have a known stack count. A future shipment contributes
+-- one estimated slot until its exact packing is available.
+function Followup.GetPostageFundingStacks(providerKey)
+    local ctx = context()
+    local lookup = ctx and ctx.inventory.GetActorByProviderKey
+    local source = lookup and lookup(providerKey)
+    if not (source and source.key ~= ctx.actor.key and actorInScope(ctx, source.key) and ctx.orders.GetOpen) then return 0 end
+    local stacks, batches = 0, {}
+    for _, order in ipairs(ctx.orders.GetOpen()) do
+        if order.sourceKey == source.key and order.nextActorKey == source.key then
+            local mail = order.mail
+            local phase = mailPhase(order, mail)
+            if phase == "send-mail" and mail.batchID and mail.reference then
+                local batch = batches[mail.reference]
+                if not batch then batch = {stacks = 0}; batches[mail.reference] = batch end
+                batch.stacks = batch.stacks + 1
+                batch.suppliesCraft = batch.suppliesCraft or workflowStage(ctx, order) == "supply"
+            elseif (phase == "prepare-mail" or phase == "send-mail") and workflowStage(ctx, order) == "supply" then
+                stacks = stacks + 1
+            end
+        end
+    end
+    for _, batch in pairs(batches) do
+        if batch.suppliesCraft then stacks = stacks + batch.stacks end
+    end
+    return stacks
+end
+
 local function matches(current, selected)
     return current and current.orderID == selected.orderID and current.itemID == selected.itemID
         and current.actorKey == selected.actorKey and current.viewerKey == selected.viewerKey
         and current.quantity == selected.quantity and current.revision == selected.revision
         and current.phase == selected.phase and current.identity == selected.identity
+        and current.requestedIdentity == selected.requestedIdentity
         and current.reference == selected.reference and current.expiresAt == selected.expiresAt
         and current.workflowStage == selected.workflowStage
 end
@@ -495,6 +613,7 @@ local function withdrawFromBank(ctx, order, action)
     local isBankLive = inventory and inventory.IsBankLive
     local carried = ctx.inventory.GetRequestCarriedCount
     local localPickup = order.localRetrieval == true
+    local requestedIdentity = order.requestedIdentity
     if not (policy and policy.GetActor and policy.GetAcquisitions and policy.ExecuteAcquisition and (localPickup or carried)
         and isBankLive) then
         return false, "bank-restock-unavailable"
@@ -503,8 +622,10 @@ local function withdrawFromBank(ctx, order, action)
     if InCombatLockdown and InCombatLockdown() then return false, "bank-withdraw-blocked" end
     if localPickup and ctx.orders.ReconcileStorageRequests then
         local count = ctx.inventory.GetLocalPickupCount
-        if count and (count(ctx.actor.key, "bank", order.itemID) == nil
-            or count(ctx.actor.key, "bags", order.itemID) == nil) then return false, "inventory-unavailable" end
+        if count and (count(ctx.actor.key, "bank", order.itemID, requestedIdentity) == nil
+            or count(ctx.actor.key, "bags", order.itemID, requestedIdentity) == nil) then
+            return false, "inventory-unavailable"
+        end
         ctx.orders.ReconcileStorageRequests("bank")
         local current = ctx.orders.Get(action.orderID)
         if not current or current.status == "complete" or current.receivedQuantity ~= order.receivedQuantity then
@@ -520,19 +641,22 @@ local function withdrawFromBank(ctx, order, action)
     -- The restock policy uses the live player identity rather than the journal key.
     local actorKey = policy.GetActor()
     if not actorKey then return false, "actor-unavailable" end
-    for _, offer in ipairs(policy.GetAcquisitions(action.itemID, actorKey) or {}) do
+    for _, offer in ipairs(policy.GetAcquisitions(action.itemID, actorKey, requestedIdentity) or {}) do
         if offer.kind == "bank" and offer.itemID == action.itemID and offer.actorKey == actorKey
+            and offer.requestedIdentity == requestedIdentity
             and offer.qualified == true and offer.unit == "item" and offer.bundleSize == 1 and offer.bundlePrice == 0
             and type(offer.availableUnits) == "number" and offer.availableUnits >= 1 then
             local quantity = math.min(needed, offer.availableUnits)
             local function validate(live, units)
                 if live.kind ~= "bank" or live.offerId ~= offer.offerId or live.actorKey ~= actorKey
                     or live.locationKey ~= offer.locationKey or live.itemID ~= action.itemID
+                    or live.requestedIdentity ~= requestedIdentity
                     or type(units) ~= "number" or units < 1 or units > quantity
                     or isBankLive() ~= true or policy.GetActor() ~= actorKey then return false end
                 local current = ctx.orders.Get(action.orderID)
                 if not current or current.sourceKey ~= ctx.actor.key or current.requesterKey ~= order.requesterKey
                     or current.itemID ~= order.itemID or current.quantity ~= order.quantity
+                    or current.requestedIdentity ~= requestedIdentity
                     or current.sourceLocation ~= order.sourceLocation or current.chainStopped
                     or mailPhase(current, current.mail) ~= (localPickup and "retrieve-bank" or "prepare-mail") then
                     return false
@@ -548,10 +672,29 @@ local function withdrawFromBank(ctx, order, action)
     return false, "bank-item-unavailable"
 end
 
+local sourcePickupWake
+
+local function pickupDelay()
+    local mail = _G.Flux and _G.Flux.Mail
+    return mail and mail.GetPickupDelay and mail.GetPickupDelay() or 0
+end
+
+local function craftBuyerMail(mail, attachment)
+    if attachment.storageID or not (mail and mail.ShouldCheckLogisticsMessage and mail.TakeRestockItems) then return false end
+    local subject = GetInboxHeaderInfo and select(4, GetInboxHeaderInfo(attachment.index))
+    return mail.ShouldCheckLogisticsMessage(attachment.index, subject)
+end
+
+local function sourceAttachmentLink(attachment)
+    local link = attachment.link or GetInboxItemLink and GetInboxItemLink(attachment.index, attachment.slot)
+    if not (issecretvalue and issecretvalue(link)) and type(link) == "string" then return link end
+end
+
 local function collectSourceMail(ctx, order, action, automatic, storageOnly)
     local orders = ctx.orders
     local mail = _G.Flux and _G.Flux.Mail
     local pickup = order.localRetrieval
+    local requestedIdentity = order.requestedIdentity
     if localMailPickup or storageMailBusy() or not mailboxOpen() or InCombatLockdown and InCombatLockdown()
         or C_Mail and C_Mail.IsCommandPending and C_Mail.IsCommandPending()
         or mail and mail.GetJobGroup and mail.GetJobGroup()
@@ -578,26 +721,71 @@ local function collectSourceMail(ctx, order, action, automatic, storageOnly)
         needed = prioritized or needed - before
         if needed <= 0 then return false, "action-changed" end
     end
-    attachment = attachment or ctx.inventory.FindLocalMailAttachment(ctx.actor.key, order.itemID, needed, storageOnly)
-    if not attachment then return false, "mail-attachment-not-found" end
+    local storage = FC.MailStorage
+    if not attachment and not storageOnly and directMailboxSupply(order)
+        and storage and storage.HasCollectibleStock and storage.HasCollectibleStock(order.itemID) then
+        attachment = ctx.inventory.FindLocalMailAttachment(ctx.actor.key, order.itemID, needed, true, nil, requestedIdentity)
+        if attachment then storageOnly = true end
+    end
+    attachment = attachment or ctx.inventory.FindLocalMailAttachment(ctx.actor.key, order.itemID, needed, storageOnly,
+        nil, requestedIdentity)
+    if not attachment or not matchesRequestedAttachment(order, attachment) then return false, "mail-attachment-not-found" end
+    local delay = automatic and pickupDelay() or 0
+    if delay > 0 then
+        if not sourcePickupWake then
+            local wake = {}
+            sourcePickupWake = wake
+            C_Timer.After(delay, function()
+                if sourcePickupWake ~= wake then return end
+                sourcePickupWake = nil
+                local storage = storageOnly and FC.MailStorage
+                if storage and storage.WakeSupplyCollection then storage.WakeSupplyCollection()
+                else Followup.AutoStageAtMailbox() end
+            end)
+        end
+        return true
+    end
+    local count = ctx.inventory.GetLocalPickupCount
+    if count and count(ctx.actor.key, "bags", order.itemID, requestedIdentity) == nil then
+        return false, "inventory-unavailable"
+    end
+    local validate = ctx.inventory.ValidateLocalMailAttachment
+    if not attachment.storageID and not (validate and validate(attachment)) then
+        return false, "mail-attachment-not-found"
+    end
     local queue, logistics = FC.Queue, FC.Logistics
     local job = pickup and order.linkedJobID and queue and queue.GetJob and queue.GetJob(order.linkedJobID)
     if job and job.rootRecipeId and job.characterKey == FC.state.characterKey and logistics then
-        local subject = GetInboxHeaderInfo and select(4, GetInboxHeaderInfo(attachment.index))
-        if mail and mail.ShouldCheckLogisticsMessage and mail.TakeRestockItems
-            and mail.ShouldCheckLogisticsMessage(attachment.index, subject) then
-            -- Every buyer attachment for this craft shares the staged mailbox worker.
+        if craftBuyerMail(mail, attachment) then
+            if requestedIdentity then return false, "mail-attachment-not-found" end
             return mail.TakeRestockItems(true)
         end
-        local link = GetInboxItemLink and GetInboxItemLink(attachment.index, attachment.slot)
-        if logistics.CanFitCraftAcquisitions and not logistics.CanFitCraftAcquisitions({[order.itemID] = attachment.count}, {
-            reserveSlots = logistics.GetCraftRestockBagReserve and logistics.GetCraftRestockBagReserve() or 0,
-            linksByItem = {[order.itemID] = link},
-            job = job,
-        }) then return false, "mail-space-unavailable" end
+        local fit = logistics.CanTakeLinkedCraftMail
+        local link = sourceAttachmentLink(attachment)
+        if fit and not fit(job, order.itemID, attachment.count, link) then
+            local fitting = {[link or false] = {[attachment.count] = false}}
+            local function accepts(quantity, exactLink)
+                local key = exactLink or false
+                local counts = fitting[key]
+                if not counts then counts = {}; fitting[key] = counts end
+                if counts[quantity] == nil then counts[quantity] = fit(job, order.itemID, quantity, exactLink) == true end
+                return counts[quantity]
+            end
+            attachment = ctx.inventory.FindLocalMailAttachment(ctx.actor.key, order.itemID, needed, storageOnly,
+                accepts, requestedIdentity)
+            if not attachment then return false, "mail-space-unavailable" end
+            if not matchesRequestedAttachment(order, attachment) then return false, "mail-attachment-not-found" end
+            local selectedLink = sourceAttachmentLink(attachment)
+            if not accepts(attachment.count, selectedLink) then return false, "mail-space-unavailable" end
+            if not attachment.storageID and not (validate and validate(attachment)) then
+                return false, "mail-attachment-not-found"
+            end
+            if craftBuyerMail(mail, attachment) then
+                if requestedIdentity then return false, "mail-attachment-not-found" end
+                return mail.TakeRestockItems(true)
+            end
+        end
     end
-    local count = ctx.inventory.GetLocalPickupCount
-    if count and count(ctx.actor.key, "bags", order.itemID) == nil then return false, "inventory-unavailable" end
     local waitFor = (before or order.receivedQuantity or 0) + (pickup and math.min(attachment.count, needed) or attachment.count)
     local sourceKey = not pickup and sourceMailWorkKey(ctx, order.id)
     local transfer = {submitting = true, sourceKey = sourceKey}
@@ -619,14 +807,27 @@ local function collectSourceMail(ctx, order, action, automatic, storageOnly)
         end
         transfer.verifying = nil
         if final or observed then localMailPickup = nil end
-        if observed and automatic then C_Timer.After(0, function() Followup.AutoStageAtMailbox() end) end
+        if observed and automatic then
+            local storage = storageOnly and FC.MailStorage
+            if storage and storage.WakeSupplyCollection then storage.WakeSupplyCollection() end
+            C_Timer.After(0, function() Followup.AutoStageAtMailbox() end)
+        end
         return observed
     end
     transfer.verify = verify
     localMailPickup = transfer
-    local called, result = pcall(TakeInboxItem, attachment.index, attachment.slot)
+    local called, result = true, nil
+    if storage and storage.TakeForSupply then
+        -- An ordinary lookup can still discover managed mail from its live subject.
+        if requestedIdentity then attachment.identity = requestedIdentity end
+        called, result = pcall(storage.TakeForSupply, attachment)
+    end
+    if called and result == nil and not attachment.storageID then
+        if mail and mail.NotePickup then mail.NotePickup() end
+        called, result = pcall(TakeInboxItem, attachment.index, attachment.slot)
+    end
     transfer.submitting = nil
-    if not called or result == false then
+    if not called or result == false or attachment.storageID and result == nil then
         localMailPickup = nil
         return false, "mail-receipt-unverified"
     end
@@ -671,8 +872,11 @@ function Followup.CollectStorageSupply()
         if order.kind == "item" and order.sourceKey == ctx.actor.key and order.nextActorKey == ctx.actor.key
             and automaticRecipientAllowed(ctx, order) then
             local action = actionFor(ctx, order, revision, true)
-            if action and action.phase == "retrieve-mail" and collectSourceMail(ctx, order, action, true, true) then
-                return true
+            if action and action.phase == "retrieve-mail" then
+                if directMailboxSupply(order) and carriedDraft(ctx, order, action) then
+                    return Followup.AutoStageAtMailbox()
+                end
+                if collectSourceMail(ctx, order, action, true, true) then return true end
             end
         end
     end
@@ -691,7 +895,7 @@ local function dispatchMailCommand(operation, id, evidence)
     return result, reason
 end
 
-function Followup.Click(selected)
+local function click(selected, fromMailbox)
     local ctx = context()
     local orders = ctx and ctx.orders
     if type(selected) ~= "table" or not (orders and orders.Get and orders.GetRevision) then
@@ -701,6 +905,9 @@ function Followup.Click(selected)
     local order = revision == selected.revision and orders.Get(selected.orderID)
     local stage = selected.workflowStage and order and workflowStage(ctx, order)
     local action = order and actionFor(ctx, order, revision, mailboxOpen(), stage)
+    if action and selected.expiresAt and not action.expiresAt and stockReminderOrder(ctx, order, action.actorKey) then
+        action.expiresAt = handoffExpiry(ctx, order, nil, action.actorKey)
+    end
     local draftProblem, needsSplit
     if action and action.phase == "prepare-mail" and action.actorKey == ctx.actor.key then
         if selected.identity then
@@ -716,9 +923,10 @@ function Followup.Click(selected)
     end
     if not matches(action, selected) then return false, "action-changed" end
     local id, phase = action.orderID, action.phase
-    if phase == "log-out" or phase == "craft-order" or stage then
+    if fromMailbox or phase == "log-out" or phase == "craft-order" or stage then
+        local read = fromMailbox and Followup.GetMailboxActions or Followup.GetActions
         local available
-        for _, pending in ipairs(Followup.GetActions()) do
+        for _, pending in ipairs(read()) do
             if matches(pending, selected) then available = true; break end
         end
         if not available then return false, "action-changed" end
@@ -777,6 +985,16 @@ function Followup.Click(selected)
         result, reason = FC.Clients.OpenNetworkCraftRecipe(order)
     end
     return not not result, reason, id
+end
+
+function Followup.Click(selected)
+    return click(selected)
+end
+
+function Followup.ClickMailboxAction(selected)
+    if not mailboxOpen() or InCombatLockdown and InCombatLockdown() then return false, "mail-unavailable" end
+    if staging or storageMailBusy() then return false, "mail-busy" end
+    return click(selected, true)
 end
 
 local function sendAutomatically(ctx, action)
@@ -971,20 +1189,37 @@ function splitForMail(ctx, order, wantsSplit)
     return false, problem
 end
 
-local function carriedDraft(ctx, order, action)
+function carriedDraft(ctx, order, action)
     if action.preferSourceMail or not retrievalLocation[action.phase] or not automaticCarriedOrder(ctx, order)
         or not automaticRecipientAllowed(ctx, order, true) then return end
     local transfer = FC.MailStorageTransfer
     if transfer and transfer.DraftReady and GetSendMailItem and GetSendMailItemLink
         and not transfer.DraftReady({}) then return end
-    local qualified, reason, wantsSplit = qualifyDraft(ctx, action)
+    local freeSlots = directMailboxSupply(order) and FC.Clients and FC.Clients.GetGenericFreeSlots
+        and FC.Clients.GetGenericFreeSlots()
+    local probe = action
+    local limit
+    if directMailboxSupply(order) and not order.mailboxRequest and action.phase == "retrieve-mail" and freeSlots ~= 0
+        and ctx.orders.GetMailAttachmentLimit then
+        limit = ctx.orders.GetMailAttachmentLimit(order)
+        -- A draft probe can choose a smaller stack. Leave the live pickup
+        -- quantity unchanged when there are still slots to fill.
+        probe = {}
+        for key, value in pairs(action) do probe[key] = value end
+    end
+    local qualified, reason, wantsSplit, stacks = qualifyDraft(ctx, probe)
+    if limit and (not stacks or stacks < limit) then return end
     if not qualified and not wantsSplit and reason ~= "mail-split-waiting" then return end
+    action = probe
     action.phase, action.carried = "prepare-mail", true
     return {order = order, action = action, carried = true, qualified = qualified, reason = reason, wantsSplit = wantsSplit}
 end
 
 function Followup.AutoStageAtMailbox(closed)
-    if closed then stageRetry, localMailPickup, purchasePickupWaits = nil, nil, {}; return false end
+    if closed then
+        stageRetry, localMailPickup, sourcePickupWake, purchasePickupWaits = nil, nil, nil, {}
+        return false
+    end
     local ctx = context()
     local orders = ctx and ctx.orders
     if staging or collectingAutomatically or storageMailBusy() or not mailboxOpen()
@@ -1032,7 +1267,8 @@ function Followup.AutoStageAtMailbox(closed)
             local ready = carriedDraft(ctx, order, action)
             if ready then
                 carried[#carried + 1] = ready
-            elseif action.phase == "retrieve-mail" and (order.chainRootID or order.linkedJobID or order.mailboxRequest == true) then
+            elseif action.phase == "retrieve-mail" and (directMailboxSupply(order)
+                or order.chainRootID or order.linkedJobID or order.mailboxRequest == true) then
                 sources[#sources + 1] = {order = order, action = action, storageOnly = order.mailboxRequest == true}
             elseif action.phase == "prepare-mail" then
                 prepare[#prepare + 1] = {order = order, action = action}
@@ -1113,6 +1349,7 @@ local function inboundDelivery(order, recipient)
     local mail = order and order.mail
     if not mail or order.chainStopped or mail.kind ~= "material" or order.requesterKey ~= recipient or mail.recipient ~= recipient
         or mail.sender ~= order.sourceKey or order.sourceKey == recipient or mail.itemID ~= order.itemID
+        or order.requestedIdentity and mail.variant ~= order.requestedIdentity
         or mail.returnedAt or mail.state == "returned"
         or settledMail[mail.state] or mail.sendPending or mail.liveDraft
         or order.status ~= "ready" and (order.status ~= "sent" or order.nextActorKey ~= recipient) then return end
@@ -1123,13 +1360,13 @@ local function inboundDelivery(order, recipient)
     return mail, received
 end
 
-local function retryAutoCollect(pass, moreCandidates)
-    local delay = moreCandidates and 0 or MAIL_RETRY_DELAYS[pass.retries + 1]
+local function retryAutoCollect(pass, moreCandidates, paceDelay)
+    local delay = paceDelay or (moreCandidates and 0 or MAIL_RETRY_DELAYS[pass.retries + 1])
     if not delay or not (C_Timer and C_Timer.After) then return end
-    if pass.retry and (pass.retry.immediate or not moreCandidates) then return end
-    local retry = {immediate = moreCandidates}
+    if pass.retry and (pass.retry.paced or not paceDelay and (pass.retry.immediate or not moreCandidates)) then return end
+    local retry = {immediate = moreCandidates, paced = paceDelay ~= nil}
     pass.retry = retry
-    if not moreCandidates then pass.retries = pass.retries + 1 end
+    if not paceDelay and not moreCandidates then pass.retries = pass.retries + 1 end
     C_Timer.After(delay, function()
         if autoCollectPass ~= pass or pass.retry ~= retry then return end
         pass.retry = nil
@@ -1150,6 +1387,8 @@ local function collectNextDelivery(ctx, pass)
     for _, order in ipairs(unobserved) do candidates[#candidates + 1] = order end
     local pending = #candidates
     if pending == 0 then return false end
+    local delay = pickupDelay()
+    if delay > 0 then retryAutoCollect(pass, false, delay); return false end
     if nativeMailBusy() then retryAutoCollect(pass); return false end
     local first, count = pass.cursor % pending, math.min(pending, MAIL_INSPECTIONS_PER_UPDATE)
     for offset = 0, count - 1 do

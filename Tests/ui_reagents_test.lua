@@ -116,6 +116,41 @@ end
 IsShiftKeyDown, GameTooltip = previousShift, nil
 
 do
+    local card = ui.graph.cards[2]
+    local node = assert(card.entry.node)
+    local priorStockpile, priorAccount = ns.Stockpile, Flux.AccountInventory
+    local priorControl, priorTime = IsControlKeyDown, GetTime
+    GetTime = function() return 7 end
+    local opens, snapshots, updates = 0, 0, 0
+    local policy = {}
+    local mark = "Verified material stock"
+    Flux.AccountInventory = {Snapshot = function() snapshots = snapshots + 1; return {fixture = true} end}
+    IsControlKeyDown = function() return true end
+    ns.Stockpile = {
+        GetMaterialPolicy = function(item) if item == node then return policy end end,
+        GetMaterialTooltip = function(item, qualified, snapshot)
+            assert(item == node and qualified == policy and snapshot.fixture)
+            updates = updates + 1
+            return mark
+        end,
+        Open = function(item) assert(item.itemID == node.itemID and item.link == node.itemLink); opens = opens + 1 end,
+    }
+    GameTooltip = graphTooltip
+    card:Fire("OnEnter")
+    assert(graphTooltip.lines[#graphTooltip.lines]:find(mark, 1, true))
+    assert(graphTooltip.lines[#graphTooltip.lines]:find(ns.L.materialStockpile.shortcut, 1, true))
+    local nativeLoads = graphTooltip.itemLoads
+    ui.graph:ShowTooltip(card, node)
+    assert(graphTooltip.itemLoads == nativeLoads and snapshots == 1 and updates == 2,
+        "an unchanged hover reuses its snapshot and native tooltip")
+    card:Fire("OnClick", "RightButton")
+    assert(opens == 1)
+    card:Fire("OnLeave")
+    ns.Stockpile, Flux.AccountInventory = priorStockpile, priorAccount
+    IsControlKeyDown, GetTime, GameTooltip = priorControl, priorTime, nil
+end
+
+do
     local graph, previousStock = ui.graph, stock[300]
     local card = graph.cards[1]
     local overCard = true
@@ -302,6 +337,11 @@ ui.estimate:Fire("OnClick", "RightButton")
 chooseMenu(ns.L.pricesAuto)
 ui.estimate:Fire("OnClick", "RightButton")
 chooseMenu(ns.L.planner.minValue)
+ui.estimate:Fire("OnClick", "LeftButton")
+chooseMenu(ns.L.displayCostBasis.capFallback)
+assert(ns.Logistics.GetSettings().historicalFallback == "stockpileCap")
+ui.estimate:Fire("OnClick", "LeftButton")
+chooseMenu(ns.L.displayCostBasis.unknown)
 ns.MarketAdapter.QuoteItems = quoteItems
 
 AuctionatorCraftingInfoProfessionsFrame = CreateFrame("Frame", nil, page.SchematicForm)
@@ -1063,6 +1103,49 @@ do
             .. fixture.Pricing.ExpectedOutputText(job.projection, true),
         "accepting a plan retains its full-batch yield and price estimate alongside guaranteed output")
     local savedDetail = work.planExpectedDetail
+    local settings = fixture.Logistics.GetSettings()
+    settings.displayCostBasis = "cash"
+    bind = 2
+    work.Refresh()
+    settle()
+    assert(work.planCostDetail:find(fixture.L.displayCostBasis.cashCaption:match("^([^%%]+)"), 1, true)
+        and work.planExpectedDetail:find(fixture.L.planExpectedOutput:format(expectedOutput), 1, true)
+        and not work.planExpectedDetail:find(fixture.L.planExpectedCost:match("^([^%%]+)"), 1, true)
+        and not work.planExpectedDetail:find(fixture.L.planExpectedProfit:match("^([^%%]+)"), 1, true),
+        "additional-cash mode keeps the accepted yield without turning spend into expected production cost")
+    assert(work.job == job and job.projection.expected == acceptedExpected)
+    local cash, cashUnit, cashProfit, _, cashExpected, cashMode = work.QueueTooltipEconomics({job = job})
+    assert(cashMode == "cash" and cash == job.summary.additionalCash and cashUnit == nil and cashProfit == nil
+        and cashExpected == work.planExpectedDetail, "the queue tooltip uses the same cash basis as the workbench")
+    local acceptedRequirements, acceptedCash = job.requirements, job.summary.additionalCash
+    local purchase = {id = 1, requirementId = "cash-fixture", itemID = 200, kind = "auction",
+        quantity = 4, remaining = 4, unitPrice = 80, maxTotalPrice = 320, maxUnitPrice = 80, consumers = {}}
+    job.requirements, job.summary.additionalCash = {purchase}, 320
+    work.Refresh()
+    settle()
+    assert(work.QueueTooltipEconomics({job = job}) == 320
+        and work.planCostDetail == fixture.L.displayCostBasis.cashCaption:format(fixture.Pricing.FormatCopper(320)))
+    purchase.remaining, purchase.auctionAwaiting = 3, 2
+    work.Refresh()
+    settle()
+    assert(work.QueueTooltipEconomics({job = job}) == 80
+        and work.planCostDetail == fixture.L.displayCostBasis.cashCaption:format(fixture.Pricing.FormatCopper(80))
+        and job.summary.additionalCash == 320 and purchase.maxTotalPrice == 320,
+        "queue and workbench use the same outstanding quantity and preserve the accepted spending limit")
+    job.requirements, job.summary.additionalCash = acceptedRequirements, acceptedCash
+    local remote = {itemID = job.rootItemID, quantity = 2,
+        economics = {cost = 40, unit = 20, profit = 10}}
+    local recordedCost, recordedUnit, recordedProfit = work.QueueTooltipEconomics({remote = remote})
+    assert(recordedCost == 40 and recordedUnit == 20 and recordedProfit == 10,
+        "remote economics remain in the recorded basis")
+    local groupedCost, groupedUnit, _, _, groupedExpected, groupedMode = work.QueueTooltipEconomics(
+        {job = job, jobs = {job}, remoteMembers = {remote}})
+    assert(groupedCost == job.summary.fullValue + 40 and groupedUnit == groupedCost / (job.summary.output + 2)
+        and groupedExpected == nil and groupedMode == nil, "a cross-character line combines recorded economics only")
+    settings.displayCostBasis = "market"
+    work.Refresh()
+    settle()
+    assert(work.planExpectedDetail == savedDetail, "switching back restores the original accepted forecast")
     local _, _, _, _, queuedExpected = work.QueueTooltipEconomics({job = job})
     assert(queuedExpected == savedDetail, "queue hover must retain the saved full-batch expected estimate")
     local _, _, _, _, groupExpected = work.QueueTooltipEconomics({job = job, jobs = {job, job}})

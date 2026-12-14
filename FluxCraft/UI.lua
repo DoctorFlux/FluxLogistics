@@ -801,7 +801,7 @@ local function updatePlanCooldown(recipe)
     if remaining >= 86400 then
         duration = L.planCooldownDays:format(math.floor(remaining / 86400), math.floor(remaining / 3600) % 24)
     elseif remaining >= 3600 then
-        duration = L.planCooldownHours:format(math.floor(remaining / 3600), math.floor(remaining / 60) % 60)
+        duration = L.planCooldownHours:format(math.floor(remaining / 3600))
     elseif remaining > 0 then
         duration = ("%d:%02d"):format(math.floor(remaining / 60), remaining % 60)
     end
@@ -1141,8 +1141,19 @@ local function inspect(quantityOnly)
             outputAmount = tostring(math.max(0, remaining))
         end
     end
+    local displayBasis
+    if FC.Pricing.ProjectDisplayBasis and FC.Logistics and FC.Logistics.GetSettings then
+        local actor = UI.job and UI.job.characterKey or UI.preview and UI.preview.goal and
+            (UI.preview.goal.actorKey or UI.preview.goal.characterKey) or FC.state.characterKey
+        local settings = FC.Logistics.GetSettings()
+        if UI.job and settings.displayCostBasis == "cash" then
+            root, summary, displayBasis = FC.Pricing.ProjectAcceptedBasis(UI.job, settings)
+        else
+            root, summary, displayBasis = FC.Pricing.ProjectDisplayBasis(root, summary, settings, actor)
+        end
+    end
     local craftTotal = summary and summary.valueKnown ~= false and summary.fullValue or nil
-    local cost = summary and totalAndUnit(craftTotal, FC.Pricing.OutputUnitCost(summary))
+    local cost = summary and totalAndUnit(craftTotal, displayBasis ~= "cash" and FC.Pricing.OutputUnitCost(summary) or nil)
     local outputDefinition = UI.job and FC.Catalog.Get(UI.job.rootRecipeId) or recipe
     local acceptedSale = UI.job and UI.job.projection and UI.job.projection.saleAssumptions
     local saleLink = acceptedSale and acceptedSale.itemLink
@@ -1154,12 +1165,14 @@ local function inspect(quantityOnly)
         if exactOutput then sale = nativeSale
         else sale = context and context.projection or UI.job and FC.Pricing.AcceptedJobProjection(UI.job) end
     end
+    if displayBasis then sale = FC.Pricing.ProjectDisplaySale(sale, craftTotal, displayBasis) end
     local saleQuantity = sale and sale.saleAssumptions and sale.saleAssumptions.quantity
     local prices
     if outputAmount then
+        local costLabel = displayBasis == "cash" and L.displayCostBasis.cashCaption or L.outputCost
         prices = {
-            cost = L.outputCost:format(cost),
-            compactCost = L.outputCost:format(amount(craftTotal)),
+            cost = costLabel:format(cost),
+            compactCost = costLabel:format(amount(craftTotal)),
         }
         if canSell then
             local saleTotal = sale and sale.estimatedGrossSaleProceeds
@@ -1285,24 +1298,28 @@ local function inspect(quantityOnly)
     local percent = sale and FC.Pricing.FormatProfitPercent(sale.profitOnCostPercent)
     local percentText = percent and L.planProfitRate:format(percent) or ""
     local netSale = sale and sale.estimatedNetSaleProceeds
-    UI.planCostDetail = summary and L.planCost:format(cost, amount(summary.additionalCash))
+    UI.planCostDetail = summary and (displayBasis == "cash"
+        and L.displayCostBasis.cashCaption:format(amount(summary.additionalCash))
+        or L.planCost:format(cost, amount(summary.additionalCash)))
     UI.planObjective = summary and summary.objective
     UI.planPrice, UI.planPriceUnknown = itemPriceEvidence(context, root and root.itemID)
     if UI.job then UI.planPrice = sale and sale.saleAssumptions end
     UI.planProfitDetail = profitText and L.planProfitNet:format(profitText, percentText)
     if UI.job then
-        UI.planExpectedDetail = FC.Pricing.AcceptedExpectedOutputText(UI.job, not not canSell)
+        UI.planExpectedDetail = FC.Pricing.AcceptedExpectedOutputText(UI.job, not not canSell, craftTotal, displayBasis)
     else
-        UI.planExpectedDetail = FC.Pricing.ExpectedOutputText(
-            nativeSale or sale or context and context.projection, not not canSell)
+        local forecast = nativeSale or context and context.projection
+        forecast = FC.Pricing.ProjectDisplaySale(forecast, craftTotal, displayBasis)
+        UI.planExpectedDetail = FC.Pricing.ExpectedOutputText(forecast, not not canSell)
     end
     UI.planSaleDetail = netSale and (saleQuantity and L.planSaleQuantity:format(saleQuantity, amount(netSale))
         or L.planSale:format(amount(netSale)))
     UI.planSurplusDetail = saleQuantity and summary and summary.output > saleQuantity
         and L.planSurplusValue:format(summary.output - saleQuantity)
-    local costLabel = enchanting and L.enchanting.cost or L.planToCraft
+    local costLabel = displayBasis == "cash" and L.displayCostBasis.cashCaption
+        or enchanting and L.enchanting.cost or L.planToCraft
     UI.planCost:SetText(covered and L.alreadyCovered or cost and costLabel:format(cost) or "")
-    UI.planProfit:SetText(canSell and not covered and summary
+    UI.planProfit:SetText(canSell and displayBasis ~= "cash" and not covered and summary
         and L.planProfitCompact:format(profitText or L.unknown, percentText) or "")
     updatePlanCooldown(recipe)
 end
@@ -2310,7 +2327,11 @@ do
         if not host or not host.toggle then return end
         local pane = UI.auctionShopping
         local visible = pane and pane.anchor == auction and pane:IsVisible()
-        host.toggle:SetText(visible and L.closeAuctionShopping or L.auctionShopping)
+        host.toggle:SetText(visible and pane.scope == "crafting" and L.closeAuctionShopping or L.auctionShopping)
+        if host.stockpileList then
+            host.stockpileList:SetText(visible and pane.scope == "stockpile"
+                and L.closeAuctionStockpileList or L.auctionStockpileListButton)
+        end
     end
 end
 
@@ -2352,7 +2373,7 @@ end
 
 local function canBuyAuction(entry, need)
     return entry and entry.job and not entry.searchOnly and not entry.job.acquisition
-        and need and need.mailUsable
+        and need and need.mailUsable and not need.stockpileNeedsNewQuote and not need.stockpileCheckoutBlocked
         and (need.craftingOrder == true or not entry.requirement.auctionNeedsReplan)
         and type(need.toBuy) == "number" and need.toBuy > 0
         and not UI.ShoppingPrefersVendor(need) and not need.lotBlocked
@@ -2362,12 +2383,16 @@ end
 
 local function auctionOfferRevision(entry, need)
     if need.groupRevision then return need.groupRevision end
-    return table.concat({entry.job.id, entry.id, entry.job.planRevision, need.toBuy,
+    local revision = table.concat({entry.job.id, entry.id, entry.job.planRevision, need.toBuy,
         need.craftingOrder and "craft" or need.maxUnitPrice or 0,
         need.craftingOrder and 0 or need.maxTotalPrice or 0, need.minQuantity or 0, need.stackSize or 0,
         need.stackMaxTotalPrice or 0, need.livePrice and 1 or 0,
         need.vendorBounded and need.vendorBundlePrice or 0, need.vendorBounded and need.vendorBundleSize or 0,
         need.vendorBounded and need.vendorExactQuantity and 1 or 0}, ":")
+    if need.stockpilePriceRevision ~= nil then
+        revision = revision .. ":stockpile:" .. need.stockpilePriceRevision
+    end
+    return revision
 end
 
 function UI.ShoppingRequirementKey(entry)
@@ -2375,7 +2400,8 @@ function UI.ShoppingRequirementKey(entry)
 end
 
 local function recordAuctionFailure(selection, entry, need, reason)
-    if not selection or not canBuyAuction(entry, need) or reason ~= "noOffer" and reason ~= "overCap" then return end
+    if not selection or not canBuyAuction(entry, need) or need.stockpileCanRefresh
+        or reason ~= "noOffer" and reason ~= "overCap" then return end
     if need.groupRevision then
         if selection.failedGroups[entry.itemID] == need.groupRevision then return end
         selection.failedGroups[entry.itemID] = need.groupRevision
@@ -2389,8 +2415,69 @@ local function recordAuctionFailure(selection, entry, need, reason)
     return true
 end
 
-local function queueAuctionEntries(preferred, compareVendors)
-    local entries, needs = FC.Logistics.GetAuctionShoppingEntries(preferred, compareVendors)
+function UI.AuctionShoppingScope(entry)
+    if entry and entry.stockpileFillPolicy then return "stockpile" end
+    local stockpile = FC.Stockpile
+    if entry and entry.job and stockpile and stockpile.GetPurchasePolicyKey
+        and stockpile.GetPurchasePolicyKey(entry.job) then return "stockpile" end
+    return "crafting"
+end
+
+function UI.GetUnconfirmedStockpileAuction(entry)
+    local stockpile = FC.Stockpile
+    if not entry or entry.procurementKey or not stockpile or not stockpile.GetUnconfirmedAuctionPurchase then return end
+    local action = stockpile.GetUnconfirmedAuctionPurchase(entry.job)
+    if action and action.index == entry.id then return action end
+end
+
+local function queueAuctionEntries(preferred, compareVendors, scope)
+    local candidates, needs = FC.Logistics.GetAuctionShoppingEntries(preferred, compareVendors)
+    local entries = {}
+    local stockpile = FC.Stockpile
+    local directJobs, byJob, byItem, included
+    local function AddDirect(job, requirement, index, uncertain)
+        if not byJob[job] then
+            local direct = {job = job, requirement = requirement, id = index,
+                itemID = requirement.itemID, kind = "auction", stockpileDirect = true, searchOnly = uncertain}
+            directJobs[#directJobs + 1] = direct
+            byJob[job], byItem[requirement.itemID] = direct, true
+        end
+    end
+    if scope == "stockpile" and stockpile and stockpile.ListUnconfirmedAuctionPurchases then
+        directJobs, byJob, byItem, included = {}, {}, {}, {}
+        for _, recovery in ipairs(stockpile.ListUnconfirmedAuctionPurchases()) do
+            AddDirect(recovery.job, recovery.requirement, recovery.action.index, true)
+        end
+        for _, job in ipairs(FC.Queue.GetOpenJobs()) do
+            local requirement = stockpile.GetActiveAuctionPurchaseRequirement(job)
+            if requirement then AddDirect(job, requirement, 1) end
+        end
+    end
+    for _, entry in ipairs(candidates) do
+        if UI.AuctionShoppingScope(entry) == (scope or "crafting") then
+            local kind, status = entry.requirement.kind, entry.job.status
+            local searchOnly = entry.searchOnly or kind ~= "auction" and kind ~= "vendor"
+                or status ~= "queued" and status ~= "running"
+            local direct = byJob and byJob[entry.job]
+            local isDirect = direct and direct.requirement == entry.requirement
+            local duplicate = not isDirect and byItem and byItem[entry.itemID] and searchOnly and not entry.procurementKey
+                and entry.job.characterKey == FC.state.characterKey
+            if not duplicate then
+                entries[#entries + 1] = entry
+                entry.searchOnly, entry.stockpileDirect = searchOnly, isDirect or nil
+                if isDirect then included[direct] = true end
+            end
+        end
+    end
+    if directJobs then
+        for _, direct in ipairs(directJobs) do
+            if not included[direct] then
+                direct.quantity = FC.Queue.AcquisitionRemaining(direct.job, direct.requirement)
+                if not direct.searchOnly then needs[direct] = FC.Logistics.GetAuctionNeed(direct, nil, {}) end
+                entries[#entries + 1] = direct
+            end
+        end
+    end
     if preferred and preferred.shoppingBatch then
         local selected = {}
         for _, entry in ipairs(entries) do
@@ -2401,11 +2488,6 @@ local function queueAuctionEntries(preferred, compareVendors)
             end
         end
         entries, needs = selected, FC.Logistics.GetAuctionNeeds(selected)
-    end
-    for _, entry in ipairs(entries) do
-        local kind = entry.requirement.kind
-        entry.searchOnly = (kind ~= "auction" and kind ~= "vendor")
-            or entry.job.status ~= "queued" and entry.job.status ~= "running"
     end
     return entries, needs
 end
@@ -2426,9 +2508,9 @@ local function draftAuctionEntries(compareVendors)
     return entries
 end
 
-local function shoppingEntries(previewOnly, preferred, compareVendors)
+local function shoppingEntries(previewOnly, preferred, compareVendors, scope)
     if previewOnly then return draftAuctionEntries(compareVendors) end
-    return queueAuctionEntries(preferred, compareVendors)
+    return queueAuctionEntries(preferred, compareVendors, scope)
 end
 
 local function draftHasPurchaseLimit(entry)
@@ -2473,6 +2555,28 @@ function UI.ShoppingVendorGroupNeed(group, needs)
     return combined
 end
 
+local function stockpileVendorGroupLimit(group, needs)
+    local roots = {}
+    local total
+    for _, entry in ipairs(group.members) do
+        local need = needs[entry]
+        if need and type(need.stockpileSpendingLimit) == "number"
+            and FC.Logistics.GetAuctionSearchQuantity(entry, need) > 0 then
+            local key = entry.craftOrderID or entry
+            local root = roots[key]
+            if not root then
+                root = {limit = need.stockpileRemainingBudget, total = 0}
+                roots[key] = root
+            end
+            root.total = root.total + need.stockpileSpendingLimit
+        end
+    end
+    for _, root in pairs(roots) do
+        total = (total or 0) + math.min(root.total, root.limit or root.total)
+    end
+    return total
+end
+
 local function groupAuctionEntries(entries, failures, preferred, needs, failedGroups)
     local groups, byItem = {}, {}
     needs = needs or FC.Logistics.GetAuctionNeeds(entries)
@@ -2488,6 +2592,8 @@ local function groupAuctionEntries(entries, failures, preferred, needs, failedGr
             groups[#groups + 1], byItem[key] = group, group
         end
         group.members[#group.members + 1] = entry
+        if UI.GetUnconfirmedStockpileAuction(entry) then group.uncertain = entry end
+        if entry.stockpileDirect then group.direct = entry end
         local quantity = FC.Logistics.GetAuctionSearchQuantity(entry, need)
         local eligible = canBuyAuction(entry, need)
         local failedRevision = eligible and failures[UI.ShoppingRequirementKey(entry)]
@@ -2516,7 +2622,7 @@ local function groupAuctionEntries(entries, failures, preferred, needs, failedGr
         if quantity > 0 and group.budget then
             local total = need and need.maxTotalPrice or entry.requirement.maxTotalPrice
             local unit = need and need.maxUnitPrice or entry.requirement.maxUnitPrice
-            if need and (need.craftingOrder or need.livePrice) then
+            if need and (need.craftingOrder or need.livePrice or need.stockpileSpendingLimit ~= nil) then
                 group.budget = nil
             elseif type(total) == "number" and total >= 0 and type(unit) == "number" and unit > 0 then
                 group.budget = group.budget + math.min(math.floor(total), math.floor(unit) * quantity)
@@ -2525,21 +2631,26 @@ local function groupAuctionEntries(entries, failures, preferred, needs, failedGr
     end
     local visible = {}
     for _, group in ipairs(groups) do
-        if group.quantity > 0 or group.incoming > 0 or group.pending then
-            group.entry = group.pending or group.preferred or group.actionable or group.failedPreferred
-                or group.eligible or group.draft or group.entry
+        if group.quantity > 0 or group.incoming > 0 or group.pending or group.uncertain then
+            if group.uncertain then
+                local action = UI.GetUnconfirmedStockpileAuction(group.uncertain)
+                group.quantity = action and type(action.quantity) == "number" and action.quantity or 0
+            end
+            group.entry = group.uncertain or group.pending or group.direct or group.preferred or group.actionable
+                or group.failedPreferred or group.eligible or group.draft or group.entry
             group.need = needs[group.entry]
             group.offerFailed = group.eligible ~= nil and group.actionable == nil
             if group.vendorKey and #group.members > 1 then
                 group.vendorMerged = true
                 group.need = UI.ShoppingVendorGroupNeed(group, needs)
+                group.need.stockpileSpendingLimit = stockpileVendorGroupLimit(group, needs)
                 group.actionable, group.eligible, group.offerFailed, group.budget = nil, nil, nil, nil
                 if group.quantity == 0 then
                     for _, member in ipairs(group.members) do
                         if member.procurementVendorPending then group.entry = member; break end
                     end
                 end
-            elseif failedGroups and not group.recipient and not group.pending and #group.members > 1
+            elseif failedGroups and not group.recipient and not group.pending and not group.uncertain and #group.members > 1
                 and FC.Logistics.GetGroupedAuctionNeed then
                 local need = FC.Logistics.GetGroupedAuctionNeed(group.members, needs)
                 if need and need.groupRevision ~= failedGroups[group.itemID] then
@@ -2562,11 +2673,12 @@ local function currentShoppingNeed(group)
 end
 
 local function shoppingPriceItems(pane)
-    local entries, needs = shoppingEntries(pane.previewOnly, pane.preferred, true)
+    local entries, needs = shoppingEntries(pane.previewOnly, pane.preferred, true, pane.scope)
     local items, byItem = {}, {}
     needs = needs or FC.Logistics.GetAuctionNeeds(entries)
     for _, entry in ipairs(entries) do
-        local quantity = FC.Logistics.GetAuctionSearchQuantity(entry, needs[entry])
+        local quantity = not UI.GetUnconfirmedStockpileAuction(entry)
+            and FC.Logistics.GetAuctionSearchQuantity(entry, needs[entry]) or 0
         if quantity > 0 then
             local item = byItem[entry.itemID]
             if item then item.quantity = item.quantity + quantity
@@ -2602,6 +2714,7 @@ end
 
 local function shoppingStatus(group, entry, need, auctionOpen)
     if not group then return "" end
+    if group.uncertain then return L.acquisitionUncertain end
     if group.pending then return L.auctionFeedback.buying end
     if group.quantity == 0 then
         local recipient = entry.procurementRecipient
@@ -2617,6 +2730,8 @@ local function shoppingStatus(group, entry, need, auctionOpen)
     if entry.job.acquisition and entry.job.acquisition.status == "uncertain" then return L.acquisitionUncertain end
     if entry.requirement.auctionNeedsReplan and not (need and need.craftingOrder) then return L.offerChanged end
     if not need or not need.mailUsable then return need and need.mailBlocker or L.auctionMailboxUnknown end
+    if need.stockpileCheckoutBlocked then return L.auctionFeedback.invalid end
+    if need.stockpileNeedsNewQuote then return L.offerChanged end
     if need.toBuy == 0 and (need.pendingIncoming or 0) > 0 then return L.shoppingCollectMail end
     if need.quote then return L.auctionLiveOffer:format(need.quote.quantity, amount(need.quote.totalCopper)) end
     local phase = UI.ShoppingAuctionFeedback(need, need.phase)
@@ -2819,12 +2934,18 @@ local function prepareShoppingOffer(pane, group, need, key, explicit, review)
     return ok, reason
 end
 
+function UI.CanRefreshStockpileShopping(need)
+    return need and need.stockpileCanRefresh == true and not need.stockpileCheckoutBlocked
+        and type(FC.Logistics.RefreshStockpilePurchase) == "function"
+end
+
 local function canReviewAuctionPrice(entry, need)
-    return need and not need.craftingOrder
+    return need and not need.craftingOrder and not UI.CanRefreshStockpileShopping(need)
+        and not need.stockpileNeedsNewQuote and not need.stockpileCheckoutBlocked
         and FC.Logistics.CanReviewAuctionPrice and FC.Logistics.CanReviewAuctionPrice(entry, need)
 end
 
-local function setShoppingAction(row, need, auctionOpen, busy, deferred, purchaseKey)
+local function setShoppingAction(row, need, auctionOpen, busy, deferred, purchaseKey, stockpileRefresh)
     local auction = _G.FluxAuctionRestock
     local canSearch = auction and auction.PrepareLogisticsSearch
     local group = row.entry
@@ -2834,11 +2955,26 @@ local function setShoppingAction(row, need, auctionOpen, busy, deferred, purchas
         local entry = group.entry
         local eligible = canBuyAuction(entry, need)
         local reviewable = not group.grouped and not group.vendorMerged and canReviewAuctionPrice(entry, need)
-        if group.pending or deferred and deferred.requirement == UI.ShoppingRequirementKey(entry) then
+        if group.uncertain then
+            label = L.uncertain
+            if type(FC.Logistics.ResolveStockpileAcquisition) == "function" then action = "reviewStockpileAcquisition" end
+        elseif group.pending or stockpileRefresh and stockpileRefresh.job == entry.job
+            or deferred and deferred.requirement == UI.ShoppingRequirementKey(entry) then
             label = L.pending
         elseif group.quantity <= 0 then
             label = entry.procurementVendorPending and L.network.sendShipment
                 or entry.procurementVendorSent and L.network.orderStatus.sent or L.reviseCollect
+        elseif need and need.stockpileCheckoutBlocked then
+            label = L.shoppingFindOffer
+        elseif UI.CanRefreshStockpileShopping(need) then
+            if auctionWaiting(need) then
+                label = L.pending
+            elseif eligible and need.ready and need.quote then
+                label, action = L.shoppingBuyQuantity:format(need.quote.quantity), "buy"
+                offer, revision = need.quote, auctionOfferRevision(entry, need)
+            else
+                label, action = L.shoppingFindOffer, "refreshStockpile"
+            end
         elseif vendorPreferred or not auctionOpen and entry.requirement.kind == "vendor" then
             label = L.Vendor
         elseif auction and auction.ExecuteLogistics and canQueueShopping(entry) then
@@ -2856,6 +2992,8 @@ local function setShoppingAction(row, need, auctionOpen, busy, deferred, purchas
             else
                 label, action = L.shoppingFindOffer, "quote"
             end
+        elseif entry.stockpileDirect then
+            label = L.shoppingFindOffer
         elseif canSearch then
             action = "search"
         end
@@ -2867,15 +3005,31 @@ local function setShoppingAction(row, need, auctionOpen, busy, deferred, purchas
     row.action:SetEnabled(row.actionKind ~= nil)
     row.action:SetShown(group ~= nil)
     if row.price then
-        local maximum = group and group.quantity > 0 and group.budget
+        local maximum = group and group.quantity > 0 and not group.entry.stockpileDirect and group.budget
         local vendor = group and need and need.vendorCost
             and (vendorPreferred or not group.entry.procurementKey
                 and (group.offerFailed or not canBuyAuction(group.entry, need))) and need.vendorCost
         local live = group and group.marketPrice and group.marketPrice.totalCopper
         local showVendor = vendor and (vendorPreferred or not live or vendor <= live)
-        row.price:SetText(offer and amount(offer.totalCopper) or showVendor and L.shoppingVendorCost:format(amount(vendor))
-            or live and amount(live)
-            or maximum and L.shoppingBudget:format(amount(maximum)) or "")
+        local limit = need and (need.stockpileDisplayLimit or need.stockpileSpendingLimit)
+        local noMaxPrice = need and need.stockpileHasNoMaxPrice == true
+        local priceText
+        if group and group.uncertain then
+            local action = UI.GetUnconfirmedStockpileAuction(group.uncertain)
+            local copper = action and (action.authorized and action.authorized.totalCopper or action.totalCopper)
+            priceText = type(copper) == "number" and amount(copper) or ""
+        else
+            priceText = offer and amount(offer.totalCopper) or showVendor and L.shoppingVendorCost:format(amount(vendor))
+                or live and amount(live)
+                or not limit and maximum and L.shoppingBudget:format(amount(maximum)) or ""
+        end
+        local limitText = group and group.quantity > 0
+            and (noMaxPrice and "No max price" or type(limit) == "number" and L.shoppingBudget:format(amount(limit))) or ""
+        local separateLines = limitText ~= "" and priceText ~= ""
+        row.price:SetText(priceText)
+        row.price:SetPoint("RIGHT", -(SHOPPING_ACTION_WIDTH + 7), separateLines and 5 or 0)
+        row.limit:SetText(limitText)
+        row.limit:SetPoint("RIGHT", -(SHOPPING_ACTION_WIDTH + 7), separateLines and -5 or 0)
     end
 end
 
@@ -2884,12 +3038,12 @@ local function updateShoppingRowActions(pane, selected, selectedNeed, auctionOpe
     for _, row in ipairs(pane.rows) do
         local group = row.entry
         setShoppingAction(row, group == selected and selectedNeed or group and group.need,
-            auctionOpen, busy, pane.deferredQuote, pane.purchaseKey)
+            auctionOpen, busy, pane.deferredQuote, pane.purchaseKey, pane.stockpileRefresh)
     end
     if pane.primary then
         pane.primary.entry = selected
         setShoppingAction(pane.primary, selectedNeed or selected and selected.need,
-            auctionOpen, busy, pane.deferredQuote, pane.purchaseKey)
+            auctionOpen, busy, pane.deferredQuote, pane.purchaseKey, pane.stockpileRefresh)
     end
 end
 
@@ -2914,7 +3068,7 @@ function UI.RetryShoppingOffer(pane, auction, refresh)
     end)
 end
 
-local function refreshShoppingPane(pane, layoutOnly)
+local function refreshShoppingPane(pane, layoutOnly, displayOnly)
     if not pane or not pane:IsVisible() or pane.refreshing then return end
     pane.refreshing = true
     local maxRows = pane.maxRows
@@ -2925,7 +3079,7 @@ local function refreshShoppingPane(pane, layoutOnly)
         return
     end
     local previous = pane.entry
-    if previous and pane.prepareKey then
+    if not displayOnly and previous and pane.prepareKey then
         local need = currentShoppingNeed(pane.group)
         if canBuyAuction(previous, need) and (not need.livePrice or pane.continueOffers)
             and pane.prepareKey == auctionOfferRevision(previous, need) then
@@ -2933,17 +3087,23 @@ local function refreshShoppingPane(pane, layoutOnly)
         end
     end
     local auctionOpen = activeAuctionHouse()
-    local candidates, needs = shoppingEntries(pane.previewOnly, pane.preferred, pane.anchor == UIParent)
+    local candidates, needs = shoppingEntries(pane.previewOnly, pane.preferred, pane.anchor == UIParent, pane.scope)
     local entries = groupAuctionEntries(candidates, pane.failedOffers, pane.preferred, needs, pane.failedGroups)
     if #entries == 0 then
         pane.notice, pane.prepareKey, pane.deferredQuote = nil, nil, nil
     end
-    local index, nextIndex, waitingIndex, purchaseIndex
+    local index, nextIndex, automaticIndex, recoveryIndex, waitingIndex, purchaseIndex, canReviewAll
     for i, group in ipairs(entries) do
         if group.key == pane.selectionKey then index = i end
-        group.autoReview = pane.continueOffers and not group.offerFailed and not group.grouped and not group.vendorMerged
-            and canReviewAuctionPrice(group.entry, group.need)
-        if (group.actionable or group.autoReview) and not nextIndex then nextIndex = i end
+        local reviewable = not group.grouped and not group.vendorMerged and canReviewAuctionPrice(group.entry, group.need)
+        group.autoReview = pane.continueOffers and not group.offerFailed and reviewable
+        local automatic = not group.uncertain and not UI.CanRefreshStockpileShopping(group.need)
+        if group.uncertain then recoveryIndex = recoveryIndex or i end
+        canReviewAll = canReviewAll or automatic and (group.eligible or group.actionable or reviewable)
+        if group.actionable or group.autoReview then
+            nextIndex = nextIndex or i
+            if automatic then automaticIndex = automaticIndex or i end
+        end
         if pane.continueOffers and not waitingIndex and group.quantity > 0 and not group.entry.searchOnly
             and group.need and group.need.mailUsable == false then waitingIndex = i end
         if group.key == pane.purchaseKey and (group.quantity > 0 or group.pending) then purchaseIndex = i end
@@ -2959,7 +3119,8 @@ local function refreshShoppingPane(pane, layoutOnly)
         local current = entries[index]
         local vendorSelected = current and current.quantity > 0 and UI.ShoppingPrefersVendor(current.need)
         if not index or pane.advance and not (current.actionable or current.autoReview or current.pending or vendorSelected) then
-            index = nextIndex or (pane.advance and waitingIndex) or index or 1
+            index = pane.continueOffers and automaticIndex or recoveryIndex or nextIndex
+                or (pane.advance and waitingIndex) or index or 1
         end
     end
     local group, previousKey = entries[index], pane.selectionKey
@@ -2982,9 +3143,11 @@ local function refreshShoppingPane(pane, layoutOnly)
     pane.next:SetEnabled(pane.offset < lastOffset)
     local hasShortage, budget, listedTotal = false, 0, 0
     for _, item in ipairs(entries) do
-        if item.quantity > 0 then
+        if item.quantity > 0 and not item.uncertain then
             hasShortage = true
-            budget = budget and item.budget and budget + item.budget
+            local limit = item.budget
+            if item.entry.stockpileDirect then limit = item.need and item.need.stockpileDisplayLimit end
+            budget = budget and limit and budget + limit
             item.marketPrice = FC.Logistics.GetObservedAuctionPrice(item.itemID, item.quantity)
             local price = item.marketPrice
             listedTotal = listedTotal and price and price.complete and listedTotal + price.totalCopper or nil
@@ -3023,9 +3186,10 @@ local function refreshShoppingPane(pane, layoutOnly)
     local auction = _G.FluxAuctionRestock
     local canQueue = auctionOpen and auction and auction.ExecuteLogistics and pane.detail and group and group.quantity > 0
         and canQueueShopping(entry)
-    local status = (pane.detail or vendorSelected or vendorDelivery) and (canQueue and L.shoppingQueueBeforeBuy
+    local uncertain = group and group.uncertain
+    local status = (pane.detail or vendorSelected or vendorDelivery or uncertain) and (canQueue and L.shoppingQueueBeforeBuy
         or shoppingStatus(group, entry, statusNeed, auctionOpen))
-    displayShoppingStatus(pane, (vendorSelected or vendorDelivery) and status or pane.notice or status)
+    displayShoppingStatus(pane, (vendorSelected or vendorDelivery or uncertain) and status or pane.notice or status)
     local canSearchList = auctionOpen and auctionatorListAvailable()
     updateShoppingRowActions(pane, group, need, auctionOpen)
     pane.budgetText:SetText(hasShortage and (listedTotal and L.shoppingListedTotal:format(amount(listedTotal))
@@ -3033,15 +3197,18 @@ local function refreshShoppingPane(pane, layoutOnly)
     pane.search:SetText(canSearchList and L.auctionatorButton or L.searchAuction)
     local compare = canSearchList and (hasShortage or #shoppingPriceItems(pane) > 0)
     pane.search:SetShown(not not (compare or auctionOpen and group and auction and auction.PrepareLogisticsSearch))
-    pane.search:SetEnabled(not not (compare or not canSearchList and group and group.quantity > 0))
+    pane.search:SetEnabled(not not (compare or not canSearchList and group and not group.uncertain and group.quantity > 0))
+    pane.reviewAll:SetShown(not not (auctionOpen and not pane.previewOnly and auction and auction.PrepareLogistics and canReviewAll))
+    pane.reviewAll:SetEnabled(not shoppingBusy())
     pane.refreshing = nil
 
-    if not (auctionOpen and auction and auction.PrepareLogistics and mayPrepare) or pane.externalSearch
+    if displayOnly or not (auctionOpen and auction and auction.PrepareLogistics and mayPrepare) or pane.externalSearch
         or pane.besideAuctionResults or pane.preparing
         or pane.purchasing or pane.deferredQuote or need.livePrice and not pane.continueOffers then return end
     local key = auctionOfferRevision(entry, need)
     if need.ready then pane.offerRetry, pane.prepareKey = nil, key; return end
     if auctionWaiting(need) then pane.prepareKey = key; return end
+    if UI.CanRefreshStockpileShopping(need) then return end
     if pane.continueOffers and pane.prepareKey == key and UI.IsShoppingOfferDelayed(need.reason) then
         pane.prepareKey = nil
         UI.RetryShoppingOffer(pane, auctionOpen, refreshShoppingPane)
@@ -3072,7 +3239,7 @@ end
 local function resetShopping(pane)
     pane.prepareKey, pane.externalSearch, pane.advance = nil, nil, nil
     pane.purchaseKey = nil
-    pane.deferredQuote, pane.offerRetry = nil, nil
+    pane.deferredQuote, pane.offerRetry, pane.stockpileRefresh = nil, nil, nil
     pane.detail, pane.notice, pane.itemID, pane.selectionKey = nil, nil, nil, nil
     pane.preferred, pane.previewOnly, pane.ownerSession, pane.continueOffers = nil, nil, nil, nil
     pane.group, pane.offset, pane.failedOffers, pane.failedGroups = nil, 0, {}, {}
@@ -3080,12 +3247,34 @@ end
 
 local shoppingAnchorHooks = {}
 
-local function showShopping(pane, anchor, itemID, previewOnly, preferred)
-    local returning = not pane:IsShown() and pane.returnFromSearch == anchor and pane.previewOnly == previewOnly
+local function showShopping(pane, anchor, itemID, previewOnly, preferred, scope)
+    scope = scope or UI.AuctionShoppingScope(preferred)
+    local changed = pane.previewOnly ~= previewOnly or pane.scope ~= scope
+    local returning = not pane:IsShown() and pane.returnFromSearch == anchor and not changed
+    local auction = _G.FluxAuctionRestock
+    local previousOffer = pane.scope and pane.scope ~= scope and pane.prepareKey
+        and auction and auction.Invalidate and not auction.ownsQuote and not auction.transaction
+        and currentShoppingNeed(pane.group)
     pane.returnFromSearch = nil
-    if not returning and (not pane:IsShown() or pane.previewOnly ~= previewOnly) then resetShopping(pane) end
+    if not returning and (not pane:IsShown() or changed) then resetShopping(pane) end
     if returning then pane.prepareKey, pane.notice = nil, nil end
-    pane.previewOnly = previewOnly
+    pane.previewOnly, pane.scope = previewOnly, scope
+    if previousOffer and (previousOffer.ready or previousOffer.phase == "searching" or previousOffer.phase == "classifying") then
+        auction.Invalidate("changed")
+    end
+    local title = previewOnly and L.auctionRecipeShopping
+        or scope == "stockpile" and L.auctionStockpileShopping or L.auctionCraftingShopping
+    pane.title:SetText(title)
+    local account = Flux and Flux.AccountInventory
+    local inventoryAvailable = scope == "stockpile" and account and type(account.Open) == "function"
+    pane.inventory:SetShown(not not inventoryAvailable)
+    pane.title:ClearAllPoints()
+    if inventoryAvailable then
+        pane.title:SetPoint("LEFT", pane.header, "LEFT", 8, 0)
+    else
+        pane.title:SetPoint("CENTER")
+    end
+    pane.empty:SetText(scope == "stockpile" and L.auctionStockpileShoppingEmpty or L.auctionShoppingEmpty)
     if itemID then
         pane.itemID, pane.detail, pane.notice, pane.preferred = itemID, true, nil, preferred
         pane.selectionKey = preferred and preferred.procurementKey or itemID
@@ -3093,8 +3282,9 @@ local function showShopping(pane, anchor, itemID, previewOnly, preferred)
         pane.deferredQuote, pane.offerRetry = nil, nil
     end
     local host = UI.GetNativeAuctionShoppingHost(anchor)
-    pane.besideAuctionResults = host and host.shoppingBesideResults
-    if host and not UI.IsNativeAuctionShoppingIdle(anchor, host) then host = nil end
+    pane.besideAuctionResults = host and (scope == "stockpile" or host.shoppingBesideResults)
+    if scope == "stockpile" or host and not UI.IsNativeAuctionShoppingIdle(anchor, host) then host = nil end
+    pane.materialHeading:SetText(host and title or L.shoppingMaterial)
     -- Native results can refresh during a managed offer lookup or purchase.
     -- Keep the embedded list until a native search explicitly takes over.
     if host then host.shoppingOwnsBrowse = true end
@@ -3157,6 +3347,41 @@ local function coversAuction(pane, auction)
     return right and right * auctionScale + width > UIParent:GetWidth()
 end
 
+function UI.ReviewStockpileAuctionResult(job, expectedAction)
+    local stockpile, logistics = FC.Stockpile, FC.Logistics
+    local action, requirement
+    if stockpile and stockpile.GetUnconfirmedAuctionPurchase then
+        action, requirement = stockpile.GetUnconfirmedAuctionPurchase(job)
+    end
+    if not (action and action == expectedAction and StaticPopupDialogs and StaticPopup_Show
+        and logistics and logistics.ResolveStockpileAcquisition) then return false end
+    local popup = "FLUXLOGISTICS_STOCKPILE_AUCTION_RESULT"
+    StaticPopupDialogs[popup] = StaticPopupDialogs[popup] or {
+        text = L.shoppingStockpileUncertain, button1 = RETRY or "Retry", button2 = CANCEL or "Cancel",
+        timeout = 0, whileDead = true, hideOnEscape = true,
+        OnAccept = function(_, data)
+            if FC.Stockpile.GetUnconfirmedAuctionPurchase(data.job) ~= data.action then
+                notify(L.offerChanged)
+                return
+            end
+            local ok, reason = FC.Logistics.ResolveStockpileAcquisition(data.job, data.action)
+            local pane = UI.auctionShopping
+            if ok and pane and pane.scope == "stockpile" then
+                pane.continueOffers, pane.prepareKey, pane.notice = nil, nil, nil
+                refreshShoppingPane(pane)
+            elseif not ok then notify(reason or L.offerChanged) end
+        end,
+    }
+    local purchase = itemInfo(requirement.itemID)
+    if type(action.quantity) == "number" and action.quantity > 0 then
+        purchase = L.shoppingStockpileAttemptQuantity:format(action.quantity, purchase)
+    end
+    local copper = action.authorized and action.authorized.totalCopper or action.totalCopper
+    if type(copper) == "number" and copper > 0 then purchase = purchase .. " · " .. amount(copper) end
+    StaticPopup_Show(popup, purchase, nil, {job = job, action = action})
+    return true
+end
+
 local function createShoppingPane()
     local name = "FluxLogisticsShoppingList"
     local pane = CreateFrame("Frame", name, UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
@@ -3164,7 +3389,7 @@ local function createShoppingPane()
     resetShopping(pane)
     pane:Hide()
     pane:HookScript("OnHide", function()
-        pane.deferredQuote, pane.offerRetry = nil, nil
+        pane.deferredQuote, pane.offerRetry, pane.stockpileRefresh = nil, nil, nil
         UI.UpdateNativeAuctionShoppingToggle(pane.anchor)
     end)
     pane:EnableMouse(true)
@@ -3201,12 +3426,17 @@ local function createShoppingPane()
     tint(header, 0.21, 0.15, 0.08)
     header:EnableMouse(true)
     header:RegisterForDrag("LeftButton")
-    header:SetScript("OnDragStart", function() if not pane.auctionShoppingHost then pane:StartMoving() end end)
+    header:SetScript("OnDragStart", function()
+        if not pane.auctionShoppingHost then
+            pane.dragged = true
+            pane:StartMoving()
+        end
+    end)
     header:SetScript("OnDragStop", function()
         if not pane.auctionShoppingHost then pane:StopMovingOrSizing(); pane.dragged = true end
     end)
-    local title = label(header, L.auctionShopping, "GameFontNormal")
-    title:SetPoint("CENTER")
+    pane.title = label(header, L.auctionShopping, "GameFontNormal")
+    pane.title:SetPoint("CENTER")
     pane.qtyHeading = label(pane, L.shoppingQty, "GameFontHighlightSmall")
     pane.materialHeading = label(pane, L.shoppingMaterial, "GameFontHighlightSmall")
     pane.costHeading = label(pane, L.shoppingCost, "GameFontHighlightSmall")
@@ -3215,6 +3445,12 @@ local function createShoppingPane()
     close:SetSize(20, 20)
     close:SetPoint("TOPRIGHT", -1, -1)
     close:SetScript("OnClick", function() hideShopping(pane, nil, true) end)
+    pane.inventory = button(header, L.network.accountInventory, 146, function()
+        local account = Flux and Flux.AccountInventory
+        if account and type(account.Open) == "function" and account.Open() then hideShopping(pane, nil, true) end
+    end)
+    pane.inventory:SetPoint("RIGHT", header, "RIGHT", -22, 0)
+    pane.inventory:Hide()
 
     local function scroll(delta)
         pane.scrolling = true
@@ -3243,6 +3479,7 @@ local function createShoppingPane()
     pane.next:SetSize(17, 17)
     pane.next:SetPoint("BOTTOMRIGHT", -2, 3)
     local function selectRow(group, keepFailedOffer)
+        if pane.stockpileRefresh and pane.stockpileRefresh.job ~= group.entry.job then pane.stockpileRefresh = nil end
         if pane.purchaseKey ~= group.key then pane.purchaseKey = nil end
         pane.itemID, pane.selectionKey, pane.detail, pane.notice = group.itemID, group.key, true, nil
         pane.prepareKey, pane.externalSearch, pane.advance = nil, nil, nil
@@ -3259,7 +3496,7 @@ local function createShoppingPane()
     local function prepareRowOffer(group, review)
         local entry = group and group.entry
         local need = currentShoppingNeed(group)
-        if not need or need.ready or auctionWaiting(need) then return end
+        if not need or UI.CanRefreshStockpileShopping(need) or need.ready or auctionWaiting(need) then return end
         if review then
             if not canReviewAuctionPrice(entry, need) then return end
         elseif not canBuyAuction(entry, need) then return end
@@ -3294,7 +3531,34 @@ local function createShoppingPane()
             pane.notice = UI.ShoppingAuctionFeedback(need, reason) or reason
         end
     end
+    local function refreshStockpileRow(group, auction)
+        local entry = group.entry
+        local need = currentShoppingNeed(group)
+        if not UI.CanRefreshStockpileShopping(need) or pane.stockpileRefresh then return end
+        local refresh = {job = entry.job}
+        pane.stockpileRefresh = refresh
+        local function complete(replacement, reason)
+            if pane.stockpileRefresh ~= refresh then return end
+            pane.stockpileRefresh = nil
+            if not pane:IsVisible() or pane.scope ~= "stockpile" or activeAuctionHouse() ~= auction
+                or pane.anchor ~= auction then return end
+            if replacement then
+                pane.failedOffers[UI.ShoppingRequirementKey(entry)] = nil
+                pane.failedGroups[group.itemID] = nil
+                local opened, openReason = UI.OpenAuctionShopping(auction, {
+                    jobId = replacement.id, id = entry.id, itemID = entry.itemID, planRevision = replacement.planRevision,
+                }, "stockpile")
+                if opened and not reason then return end
+                reason = reason or openReason
+            end
+            pane.notice = UI.ShoppingAuctionFeedback(need, reason) or reason
+            refreshShoppingPane(pane)
+        end
+        local started, reason = FC.Logistics.RefreshStockpilePurchase(entry.job, complete)
+        if not started then complete(nil, reason) end
+    end
     local function prepareNativeSearch(entry)
+        if UI.GetUnconfirmedStockpileAuction(entry) then return end
         local auction = _G.FluxAuctionRestock
         local search = auction and auction.PrepareLogisticsSearch
         pane.externalSearch = true
@@ -3308,6 +3572,7 @@ local function createShoppingPane()
         local auctionHouse = activeAuctionHouse()
         if not (group and action and auctionHouse) or shoppingBusy() then return end
         local entry = group.entry
+        if not pane.previewOnly and UI.AuctionShoppingScope(entry) ~= pane.scope then return end
         if pressed then
             if pressed.requirement ~= UI.ShoppingRequirementKey(entry) then return end
             local refreshOnly = pressed.action == "buy" and (action == "quote" or action == "reviewQuote")
@@ -3351,7 +3616,12 @@ local function createShoppingPane()
             and (action == "quote" or action == "reviewQuote") then
             pane.purchaseKey = group.key
         end
-        if action == "queue" then
+        if action == "refreshStockpile" then
+            refreshStockpileRow(group, auctionHouse)
+            refreshShoppingPane(pane)
+        elseif action == "reviewStockpileAcquisition" then
+            UI.ReviewStockpileAuctionResult(entry.job, UI.GetUnconfirmedStockpileAuction(entry))
+        elseif action == "queue" then
             local job, reason = acceptPlan(entry)
             if job and pane.entry and pane.entry.job == job and pane.entry.id == entry.id then
                 prepareRowOffer(pane.group)
@@ -3405,6 +3675,11 @@ local function createShoppingPane()
         row.price = label(row)
         row.price:SetPoint("RIGHT", -(SHOPPING_ACTION_WIDTH + 7), 0)
         row.price:SetJustifyH("RIGHT")
+        row.limit = label(row, nil, "GameFontHighlightSmall")
+        row.limit:SetWidth(76)
+        row.limit:SetWordWrap(false)
+        row.limit:SetJustifyH("RIGHT")
+        row.limit:SetTextColor(0.8, 0.73, 0.59)
         row.incoming = label(row)
         row.incoming:SetPoint("RIGHT", -(SHOPPING_ACTION_WIDTH + 86), 0)
         row.incoming:SetTextColor(0.8, 0.73, 0.59)
@@ -3483,11 +3758,27 @@ local function createShoppingPane()
         end
     end)
     pane.search:SetPoint("BOTTOMLEFT", 7, 4)
+    pane.reviewAll = button(pane, L.shoppingReviewAll, 72, function()
+        if not activeAuctionHouse() or shoppingBusy() then return end
+        pane.purchaseKey, pane.selectionKey, pane.prepareKey, pane.preferred = nil, nil, nil, nil
+        pane.externalSearch, pane.deferredQuote, pane.offerRetry, pane.notice = nil, nil, nil, nil
+        pane.failedOffers, pane.failedGroups = {}, {}
+        pane.continueOffers, pane.advance, pane.detail = true, true, true
+        refreshShoppingPane(pane)
+    end)
+    pane.reviewAll:SetPoint("LEFT", pane.search, "RIGHT", 4, 0)
+    pane.reviewAll:SetScript("OnEnter", function(self)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(L.shoppingReviewAllHint)
+        GameTooltip:Show()
+    end)
+    pane.reviewAll:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
     pane.primary = {}
     pane.primary.action = shoppingButton(pane, pane.primary, 96)
     pane.primary.action:SetPoint("BOTTOMRIGHT", -7, 4)
     pane.budgetText = label(pane)
-    pane.budgetText:SetPoint("LEFT", pane.search, "RIGHT", 4, 0)
+    pane.budgetText:SetPoint("LEFT", pane.reviewAll, "RIGHT", 4, 0)
     pane.budgetText:SetPoint("RIGHT", pane.primary.action, "LEFT", -4, 0)
     pane.budgetText:SetWordWrap(false)
     return pane
@@ -3497,13 +3788,13 @@ local function refreshShopping(layoutOnly)
     refreshShoppingPane(UI.auctionShopping, layoutOnly)
 end
 
-local function openShoppingAt(anchor, itemID, previewOnly, preferred)
+local function openShoppingAt(anchor, itemID, previewOnly, preferred, scope)
     if not UI.auctionShopping then UI.auctionShopping = createShoppingPane() end
     UI.auctionShopping.dismissedAuction = nil
-    showShopping(UI.auctionShopping, anchor, itemID, previewOnly, preferred)
+    showShopping(UI.auctionShopping, anchor, itemID, previewOnly, preferred, scope)
 end
 
-function UI.OpenAuctionShopping(parent, selected)
+function UI.OpenAuctionShopping(parent, selected, scope)
     parent = activeAuctionHouse() or parent
     if not parent or not parent:IsVisible() then return false, L.auctionFeedback.openAH end
     local preferred
@@ -3522,6 +3813,7 @@ function UI.OpenAuctionShopping(parent, selected)
             end
         end
         if not preferred then return false, L.alreadyCovered end
+        if scope and scope ~= UI.AuctionShoppingScope(preferred) then return false, L.alreadyCovered end
         if preferred.job.status == "paused" then return false, L.paused end
         if selected.batch then
             local need = FC.Logistics.GetAuctionNeed(preferred, nil, {})
@@ -3531,7 +3823,7 @@ function UI.OpenAuctionShopping(parent, selected)
             preferred.shoppingBatch = {quantity = quantity, before = need.toBuy}
         end
     end
-    openShoppingAt(parent, preferred and preferred.itemID, nil, preferred)
+    openShoppingAt(parent, preferred and preferred.itemID, nil, preferred, scope)
     local auction = _G.FluxAuctionRestock
     if preferred and auction and auction.active and UI.auctionShopping then
         UI.auctionShopping.ownerSession = true
@@ -3546,7 +3838,7 @@ end
 
 local function toggleShoppingList()
     local pane = UI.auctionShopping
-    if pane and pane:IsVisible() then hideShopping(pane, nil, true)
+    if pane and pane:IsVisible() and pane.scope == "crafting" then hideShopping(pane, nil, true)
     else
         if UI.IsQuantityPreviewPending() then refreshQuantity()
         elseif UI.recipeSelectionPending then UI.Refresh() end
@@ -3683,6 +3975,101 @@ function UI.PositionNativeAuctionShoppingToggle(auction, host)
         else toggle:SetPoint("TOPRIGHT", auction, "TOPRIGHT", -28, -3) end
     end
     toggle:Show()
+    if host.stockpileList then UI.PositionAuctionStockpileButtons(auction, host) end
+end
+
+function UI.PositionAuctionStockpileButtons(auction, host)
+    local title = auction.TitleText or auction.TitleContainer and auction.TitleContainer.TitleText
+    local titleWidth = title and title.GetStringWidth and title:GetStringWidth() or 0
+    local auctionLeft = auction:GetLeft()
+    local titleCenter = title and title.GetCenter and title:GetCenter()
+    local center = titleCenter and auctionLeft and titleCenter - auctionLeft or auction:GetWidth() / 2
+    -- Reserve the portrait and keep these launchers away from the native title,
+    -- search strip, close button and Auctionator's bottom tabs.
+    local left, menuWidth = 66, 146
+    local portrait = auction.PortraitContainer or host.legacy and _G.AuctionFramePortrait
+    local portraitRight = portrait and portrait.GetRight and portrait:GetRight()
+    if portraitRight and auctionLeft then left = math.max(left, portraitRight - auctionLeft + 6) end
+    local available = center - math.max(60, titleWidth / 2) - left - 12
+    local showPair = available >= host.stockpile:GetWidth() + host.stockpileList:GetWidth() + 4
+    local dropdown = _G.FluxBlizzardDropdown
+    if not showPair and available >= menuWidth + 4 and dropdown and dropdown.Create and not host.stockpileMenu then
+        local name = auction:GetName()
+        local menu = dropdown.Create(auction, name and name .. "FluxLogisticsStockpileMenu", menuWidth, {stretch = true})
+        menu:SetSize(menuWidth, 18)
+        menu:SetPoint("TOPLEFT", auction, "TOPLEFT", left, -3)
+        menu:SetFrameStrata("DIALOG")
+        menu:SetFrameLevel(auction:GetFrameLevel() + 20)
+        menu:FluxSetText(L.auctionStockpile)
+        menu:FluxSetMenu(function()
+            local pane = UI.auctionShopping
+            return {
+                {text = L.auctionStockpile, func = function() UI.OpenNativeAuctionStockpile(auction) end},
+                {text = pane and pane.anchor == auction and pane:IsVisible() and pane.scope == "stockpile"
+                    and L.closeAuctionStockpileList or L.auctionStockpileShopping,
+                    func = function() UI.ToggleNativeAuctionList(auction, host, "stockpile") end},
+            }
+        end)
+        host.stockpileMenu = menu
+    end
+    if host.stockpileLeft ~= left then
+        host.stockpileLeft = left
+        host.stockpile:ClearAllPoints()
+        host.stockpile:SetPoint("TOPLEFT", auction, "TOPLEFT", left, -3)
+        if host.stockpileMenu then
+            host.stockpileMenu:ClearAllPoints()
+            host.stockpileMenu:SetPoint("TOPLEFT", auction, "TOPLEFT", left, -3)
+        end
+    end
+    host.stockpile:SetShown(showPair)
+    host.stockpileList:SetShown(showPair)
+    if host.stockpileMenu then host.stockpileMenu:SetShown(not showPair and available >= menuWidth + 4) end
+end
+
+function UI.IsAuctionNavigationBlocked(auction)
+    return InCombatLockdown and InCombatLockdown() or shoppingBusy()
+        or auction.BuyDialog and auction.BuyDialog:IsVisible()
+        or auction.DialogOverlay and auction.DialogOverlay:IsVisible()
+        or StaticPopup_Visible and (StaticPopup_Visible("BUYOUT_AUCTION") or StaticPopup_Visible("BID_AUCTION")
+            or StaticPopup_Visible("PURCHASE_AUCTION_UNIQUE"))
+end
+
+function UI.ToggleNativeAuctionList(auction, host, scope)
+    if activeAuctionHouse() ~= auction then return end
+    local shopping = UI.auctionShopping
+    if shopping and shopping.anchor == auction and shopping:IsVisible() and shopping.scope == scope then
+        hideShopping(shopping, auction)
+        shopping.dismissedAuction = auction
+    elseif not UI.IsAuctionNavigationBlocked(auction) then
+        if scope == "stockpile" or UI.ClearNativeAuctionShoppingSearch(auction, host) then
+            if shopping then shopping.externalSearch = nil end
+            UI.OpenAuctionShopping(auction, nil, scope)
+        end
+    end
+end
+
+function UI.OpenNativeAuctionStockpile(auction)
+    if activeAuctionHouse() ~= auction or UI.IsAuctionNavigationBlocked(auction) then return end
+    local account = Flux and Flux.AccountInventory
+    if account and type(account.OpenStockpile) == "function" and account.OpenStockpile(nil, auction) then return end
+    local stockpile = FC.Stockpile
+    if stockpile and stockpile.Open then stockpile.Open() end
+end
+
+function UI.AttachNativeAuctionStockpile(auction, host)
+    if host.stockpile or not (FC.Stockpile and FC.Stockpile.Open) then return end
+    host.stockpileList = button(auction, L.auctionStockpileListButton, 114, function()
+        UI.ToggleNativeAuctionList(auction, host, "stockpile")
+    end)
+    host.stockpile = button(auction, L.auctionStockpile, 99, function()
+        UI.OpenNativeAuctionStockpile(auction)
+    end)
+    for _, control in ipairs({host.stockpileList, host.stockpile}) do
+        control:SetHeight(18)
+        control:SetFrameStrata("DIALOG")
+        control:SetFrameLevel(auction:GetFrameLevel() + 20)
+    end
+    host.stockpileList:SetPoint("LEFT", host.stockpile, "RIGHT", 4, 0)
 end
 
 local function openQueuedShopping()
@@ -3692,21 +4079,14 @@ local function openQueuedShopping()
     if host then
         if not host.toggle then
             host.toggle = button(auction, L.auctionShopping, 110, function()
-                local shopping = UI.auctionShopping
-                if shopping and shopping.anchor == auction and shopping:IsVisible() then
-                    hideShopping(shopping, auction)
-                    shopping.dismissedAuction = auction
-                elseif not (auction.BuyDialog and auction.BuyDialog:IsVisible())
-                    and UI.ClearNativeAuctionShoppingSearch(auction, host) then
-                    if shopping then shopping.externalSearch = nil end
-                    UI.OpenAuctionShopping(auction)
-                end
+                UI.ToggleNativeAuctionList(auction, host, "crafting")
             end)
             -- The native window artwork can sit above an ordinary child at
             -- the auction frame's default level, especially on Forever.
             host.toggle:SetFrameStrata("DIALOG")
             host.toggle:SetFrameLevel(auction:GetFrameLevel() + 20)
         end
+        UI.AttachNativeAuctionStockpile(auction, host)
         UI.PositionNativeAuctionShoppingToggle(auction, host)
         if not host.watching then
             host.watching = true
@@ -3772,6 +4152,7 @@ local function openQueuedShopping()
                         hooksecurefunc(auction, "SendBrowseQuery", function(_, text) onBrowseSearch(text) end)
                     end
                     if type(auction.SetDisplayMode) == "function" then hooksecurefunc(auction, "SetDisplayMode", sync) end
+                    if type(auction.SetTitle) == "function" then hooksecurefunc(auction, "SetTitle", sync) end
                     if type(host.browse.Reset) == "function" then
                         hooksecurefunc(host.browse, "Reset", function()
                             host.favoritesSelected, host.shoppingBesideResults = nil, nil
@@ -3791,6 +4172,10 @@ local function openQueuedShopping()
         end
         UI.UpdateNativeAuctionShoppingToggle(auction)
         if pane and pane.dismissedAuction == auction then return end
+        if pane and pane.anchor == auction and pane.scope == "stockpile" and pane:IsShown() then
+            refreshShoppingPane(pane, true)
+            return
+        end
         local besideResults = host.shoppingBesideResults and (host.browse:IsVisible()
             or auction.ItemBuyFrame and auction.ItemBuyFrame:IsVisible()
             or auction.CommoditiesBuyFrame and auction.CommoditiesBuyFrame:IsVisible())
@@ -3800,12 +4185,12 @@ local function openQueuedShopping()
             return
         end
         if pane and pane.anchor == auction and (pane:IsShown() or pane.returnFromSearch == auction) then
-            showShopping(pane, auction, nil, pane.previewOnly)
+            showShopping(pane, auction, nil, pane.previewOnly, nil, pane.scope)
             return
         end
     end
     if auction and (pane and pane:IsVisible() or #groupAuctionEntries(queueAuctionEntries(), {}) > 0) then
-        UI.OpenAuctionShopping(auction)
+        UI.OpenAuctionShopping(auction, nil, pane and pane:IsVisible() and pane.scope or nil)
     elseif pane and pane:IsVisible() and pane.previewOnly then
         UI.OpenAuctionShopping(pane.anchor)
     end
@@ -4549,13 +4934,25 @@ function UI.QueueTooltipEconomics(line)
         local acceptedSale = job.projection and job.projection.saleAssumptions
         local link = acceptedSale and acceptedSale.itemLink or recipe and recipe.outputLink
         local canSell = job.outputKind ~= "enchant" and pricing.CanAuctionOutput(job.rootItemID, link)
-        local cost, unit, profit = pricing.QueueTotals(line.jobs or {job})
+        local remoteMembers = line.remoteMembers or (line.remote and {line.remote})
+        local hasRemote = remoteMembers and #remoteMembers > 0
+        local settings = not hasRemote and FC.Logistics and FC.Logistics.GetSettings and FC.Logistics.GetSettings()
+        local cost, unit, profit, quantity, mode, displayTree = pricing.QueueTotals(line.jobs or {job}, settings, job)
         local expected
-        if not line.remote and not (line.remoteMembers and #line.remoteMembers > 0)
-            and (not line.jobs or #line.jobs == 1 and line.jobs[1] == job) then
-            expected = pricing.AcceptedExpectedOutputText(job, not not canSell)
+        if hasRemote then
+            for _, member in ipairs(remoteMembers) do
+                local memberCost, _, memberProfit, memberSale = UI.QueueTooltipEconomics({remote = member})
+                cost = cost and memberCost and cost + memberCost or nil
+                profit = profit and memberProfit and profit + memberProfit or nil
+                canSell = canSell and memberSale
+                local output = member.requestedQuantity or member.quantity
+                quantity = quantity and output and quantity + output or nil
+            end
+            unit = cost and quantity and quantity > 0 and cost / quantity or nil
+        elseif not line.jobs or #line.jobs == 1 and line.jobs[1] == job then
+            expected = pricing.AcceptedExpectedOutputText(job, not not canSell, cost, mode)
         end
-        return cost, unit, canSell and profit or nil, canSell, expected
+        return cost, unit, canSell and profit or nil, canSell, expected, mode, displayTree
     end
     local remote = line.remote
     if not remote then return end
@@ -4613,7 +5010,12 @@ local function showQueueTooltip(row, onlyIfChanged)
     local cards = FC.NetworkCraftTooltip
     local caption, count = row.caption:GetText(), row.castProgress and row.castProgress.caption
     local tree, snapshot, craftTasks = UI.QueueTooltipTree(line)
-    local cost, unit, profit, canSell, expected = UI.QueueTooltipEconomics(line)
+    local cost, unit, profit, canSell, expected, mode, displayTree = UI.QueueTooltipEconomics(line)
+    local ledger = _G.Flux and _G.Flux.AcquisitionCosts
+    local stockpile = FC.Stockpile
+    local costRevision = mode and ledger and ledger.GetRevision and ledger.GetRevision()
+    local policyRevision = mode and stockpile and stockpile.GetRevision and stockpile.GetRevision()
+    local fallback = mode and FC.Logistics.GetSettings().historicalFallback
     local output, remaining, graphAmount, details, range, rangeAmount, rootCast = UI.QueueTooltipOutput(line)
     local yieldSettings, recipients, materials = UI.QueueYieldSettingsText(line), UI.QueueRecipientText(line), UI.QueueGroupMaterials(line)
     if onlyIfChanged then
@@ -4625,13 +5027,16 @@ local function showQueueTooltip(row, onlyIfChanged)
             or row.tooltipGraphAmount ~= graphAmount or row.tooltipOutputDetails ~= details
             or row.tooltipRange ~= range or row.tooltipRangeAmount ~= rangeAmount or row.tooltipRootCast ~= rootCast
             or row.tooltipRecipients ~= recipients or row.tooltipGroupMaterials ~= materials
-            or row.tooltipYieldSettings ~= yieldSettings
+            or row.tooltipYieldSettings ~= yieldSettings or row.tooltipCostMode ~= mode
+            or row.tooltipCostRevision ~= costRevision or row.tooltipPolicyRevision ~= policyRevision
+            or row.tooltipCostFallback ~= fallback
         if not changed then return end
     end
     row.tooltipTreeSnapshot = snapshot
     row.tooltipTree, row.tooltipTitle, row.tooltipStep, row.tooltipCastCount = tree, caption, row.message, count
     row.tooltipCost, row.tooltipUnitCost, row.tooltipProfit, row.tooltipSale = cost, unit, profit, canSell
-    row.tooltipExpectedDetail = expected
+    row.tooltipExpectedDetail, row.tooltipCostMode = expected, mode
+    row.tooltipCostRevision, row.tooltipPolicyRevision, row.tooltipCostFallback = costRevision, policyRevision, fallback
     row.tooltipOutput, row.tooltipRemaining, row.tooltipGraphAmount, row.tooltipOutputDetails =
         output, remaining, graphAmount, details
     row.tooltipRange, row.tooltipRangeAmount, row.tooltipRootCast = range, rangeAmount, rootCast
@@ -4650,8 +5055,10 @@ local function showQueueTooltip(row, onlyIfChanged)
     if row.tooltipYieldSettings then tip:AddLine(row.tooltipYieldSettings, 0.95, 0.82, 0.58, true) end
     if details then tip:AddLine(details, 0.85, 0.8, 0.67, true) end
     if line.job or line.remote then
-        tip:AddLine(L.planToCraft:format(totalAndUnit(cost, unit)), 1, 1, 1, true)
-        if canSell then
+        local costText = mode == "cash" and L.displayCostBasis.cashCaption:format(amount(cost))
+            or L.planToCraft:format(totalAndUnit(cost, unit))
+        tip:AddLine(costText, 1, 1, 1, true)
+        if canSell and mode ~= "cash" then
             local pricing = FC.Pricing
             local percent = profit and cost and cost > 0 and pricing.FormatProfitPercent(100 * profit / cost)
             tip:AddLine(L.planProfitCompact:format(profit and pricing.FormatProfit(profit) or L.unknown,
@@ -4665,7 +5072,7 @@ local function showQueueTooltip(row, onlyIfChanged)
     if cards and tree then
         local job = line.job
         graphAmount = graphAmount or line.remote and line.remote.quantity > 0 and tostring(line.remote.quantity)
-        cards.AddGraph(tip, tree, itemInfo, graphAmount, job, true,
+        cards.AddGraph(tip, displayTree or tree, itemInfo, graphAmount, job, true,
             {tooltipRanges = true, rootOutputCount = rangeAmount, rootCastAmount = rootCast, craftTasks = craftTasks})
     end
     if line.job then tip:AddLine(L.queueSelectHint, 0.95, 0.82, 0.58, true) end
@@ -5604,6 +6011,16 @@ local function showPricingMenu(owner)
     if provider ~= "auto" then
         choice(L.pricesFallback, "allowFallback", settings.allowFallback ~= true, settings.allowFallback == true)
     end
+    local basis = L.displayCostBasis
+    if basis then
+        for _, mode in ipairs({ "market", "historical", "mixed", "cash" }) do
+            choice(basis[mode], "displayCostBasis", mode, (settings.displayCostBasis or "market") == mode)
+        end
+        choice(basis.unknown, "historicalFallback", "unknown", (settings.historicalFallback or "unknown") == "unknown")
+        choice(basis.marketFallback, "historicalFallback", "market", settings.historicalFallback == "market")
+        choice(basis.manualFallback, "historicalFallback", "manual", settings.historicalFallback == "manual")
+        choice(basis.capFallback, "historicalFallback", "stockpileCap", settings.historicalFallback == "stockpileCap")
+    end
     if FC.ClassicProfessions and MenuUtil and MenuUtil.CreateContextMenu then
         local native, profession = UI.classicNative, UI.professionID
         UI.menu:Hide()
@@ -5936,7 +6353,7 @@ local function createWorkspace(parent, top, nativeList)
     local estimate = CreateFrame("Button", nil, plan)
     UI.estimate = estimate
     estimate:SetHeight(28)
-    estimate:RegisterForClicks("RightButtonUp")
+    estimate:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     estimate:SetScript("OnClick", showPricingMenu)
     UI.planCost = label(estimate)
     UI.planProfit = label(estimate)
@@ -5954,6 +6371,12 @@ local function createWorkspace(parent, top, nativeList)
         if not GameTooltip then return end
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:SetText(L.planEconomicsHint)
+        local settings, basis = FC.Logistics.GetSettings(), L.displayCostBasis
+        local mode = settings.displayCostBasis
+        GameTooltip:AddLine(basis[mode] or basis.market)
+        if (mode == "historical" or mode == "mixed") and settings.historicalFallback == "stockpileCap" then
+            GameTooltip:AddLine(basis.capFallback)
+        end
         if UI.planSummary and UI.planSummary ~= "" then GameTooltip:AddLine(UI.planSummary) end
         if UI.planCostDetail then GameTooltip:AddLine(UI.planCostDetail) end
         local advice = UI.CraftPurchaseAdvice(currentTree())
@@ -7940,6 +8363,10 @@ local function slash(message)
         toggleShoppingList()
     elseif message == "sendcollected" then
         UI.ShowCollectedPurchaseRecovery()
+    elseif message == "stockpile" and FC.Stockpile then
+        FC.Stockpile.Open()
+    elseif message == "inventory" and Flux and Flux.AccountInventory then
+        Flux.AccountInventory.Open()
     elseif message == "status" then
         if FC.Diagnostics then FC.Diagnostics.Print() end
     elseif message == "station" then
@@ -8197,7 +8624,8 @@ FC:On("NATIVE_CRAFT_SETTLED", function(_, job, recipe)
 end)
 FC:On("ACQUISITION_CHANGED", function(_, status, entry, _, message)
     local pane = UI.auctionShopping
-    if pane and entry and pane.selectionKey == (entry.procurementKey or entry.itemID) then
+    if pane and entry and pane.scope == UI.AuctionShoppingScope(entry)
+        and pane.selectionKey == (entry.procurementKey or entry.itemID) then
         if status == "auctionPurchased" then
             pane.advance, pane.continueOffers = true, true
         elseif status == "issued" and entry.job.acquisition and entry.job.acquisition.kind == "auction" then
@@ -8214,6 +8642,26 @@ FC:On("ACQUISITION_CHANGED", function(_, status, entry, _, message)
     if UI.window and UI.window:IsVisible() then UI.RenderQueue() end
     refreshShopping()
 end)
+FC:On("STOCKPILE_CHANGED", function(_, itemID)
+    local pane = UI.auctionShopping
+    if not (pane and pane:IsVisible()) then return end
+    if pane.scope == "stockpile" then
+        refreshShoppingPane(pane, nil, true)
+        return
+    end
+    for _, group in ipairs(pane.entries or {}) do
+        for _, entry in ipairs(group.members) do
+            local fill = entry.stockpileFillPolicy
+            local output = type(fill) == "string" and tonumber(fill:match("^stockpile/(%d+)/"))
+            if (not itemID or itemID == entry.itemID)
+                and (entry.stockpileDirect or UI.AuctionShoppingScope(entry) == "stockpile")
+                or output and (not itemID or itemID == output) then
+                refreshShoppingPane(pane, nil, true)
+                return
+            end
+        end
+    end
+end)
 FC:On("RESTOCK_POLICY_CHANGED", function(_, reason)
     refreshShopping()
     if reason == "coverage" then return end
@@ -8227,9 +8675,10 @@ FC:On("RESTOCK_POLICY_CHANGED", function(_, reason)
 end)
 FC:On("RESTOCK_AUCTION_CHECK", function(_, accepted, message, job)
     if accepted and job and activeAuctionHouse() then
+        local pane = UI.auctionShopping
         local entries = FC.Logistics.GetAuctionShoppingRequirements()
         for _, entry in ipairs(entries) do
-            if entry.job == job then
+            if entry.job == job and (not pane or not pane:IsVisible() or pane.scope == UI.AuctionShoppingScope(entry)) then
                 UI.OpenAuctionShopping(nil, {jobId = job.id, id = entry.id, itemID = entry.itemID,
                     planRevision = job.planRevision})
                 break

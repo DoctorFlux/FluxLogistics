@@ -1,5 +1,5 @@
 local FC = {}
-local Wire = assert(loadfile("FluxCraft/MailStorageWire.lua"))("FluxLogistics", FC)
+local Wire = assert(loadfile("../_FluxUI/Mail/MailStorageWire.lua"))("_FluxUI", { MailStorageContext = FC, Flux = {} })
 assert(FC.MailStorageWire == Wire)
 
 local sender, recipient = "Mailalt-MoonGuard", "Crafter-MoonGuard"

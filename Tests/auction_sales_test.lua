@@ -202,6 +202,32 @@ local function row(id, name, quantity, total)
     }
 end
 
+do
+    local sales = fixture("retail", false)
+    local writes = {}
+    local function rawIdentity(link) return link:match("|H(item:%d+)|h") end
+    sales.environment.Flux.AcquisitionCosts = {
+        GetCurrentOwner = function() return "player" end,
+        GetIdentity = rawIdentity,
+        RecordDisposition = function(receipt) writes[#writes + 1] = receipt end,
+    }
+    local sold = row(110, "Sold Craft", 2, 150)
+    local listed = row(111, "Active Craft", 1, 150)
+    listed.status = 0
+    local unknown = row(112, "Unknown Craft", 1, 150)
+    unknown.itemLink = nil
+    sales.owned = {sold, listed, unknown}
+    sales:notice(sold.name, 110)
+    sales:notice(listed.name, 111)
+    sales:notice(unknown.name, 112)
+    sales:advance(65)
+    assert(#writes == 1 and writes[1].identity == "item:110" and writes[1].quantity == 2
+        and writes[1].confirmed and writes[1].id == "auction-sale:player:110")
+    sales:emit("OWNED_AUCTIONS_UPDATED")
+    sales:advance(65)
+    assert(#writes == 1, "an owned-result refresh must not duplicate the sale")
+end
+
 local function assertSale(message, name, quantity, total, estimated, unit)
     assert(message, "missing sale summary for " .. name)
     local text = message[1]

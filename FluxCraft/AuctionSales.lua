@@ -240,6 +240,23 @@ local function requestOwnedAuctions()
     end)
 end
 
+local function reconcileSoldLot(sale, row)
+    local ledger = Flux and Flux.AcquisitionCosts
+    if not ledger or not ledger.RecordDisposition or not readable(row.itemLink, "string")
+        or itemName(row.itemLink) ~= sale.name then return end
+    local owner = ledger.GetCurrentOwner()
+    local identity = owner and ledger.GetIdentity(row.itemLink)
+    if not identity then return end
+    local itemKey = readable(row.itemKey, "table") and row.itemKey
+    if itemKey then
+        local id = itemKey.itemID
+        if not positive(id) or tonumber(identity:match("^item:(%d+)")) ~= id then return end
+    end
+    ledger.RecordDisposition({id = "auction-sale:" .. owner .. ":" .. row.auctionID,
+        owner = owner, at = serverTime(), identity = identity, quantity = row.quantity,
+        source = "auction-sale", market = row.auctionID, confirmed = true})
+end
+
 local function matchOwnedSales()
     if not modernAH then return end
     local api = C_AuctionHouse
@@ -265,7 +282,10 @@ local function matchOwnedSales()
             -- A winning bid can be lower than the advertised buyout. A sold commodity's
             -- buyout is already the whole sale, while an active listing uses a unit price.
             local copper = positive(row.bidAmount) and row.bidAmount or row.buyoutAmount
-            if sale and not sale.priced and positive(copper) then resolvedPrice(sale, row.quantity, copper) end
+            if sale then
+                reconcileSoldLot(sale, row)
+                if not sale.priced and positive(copper) then resolvedPrice(sale, row.quantity, copper) end
+            end
         end
     end
 end

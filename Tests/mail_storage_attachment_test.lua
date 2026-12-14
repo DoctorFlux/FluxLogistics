@@ -1,5 +1,5 @@
 local FC = {}
-assert(loadfile("FluxCraft/MailStorageTransfer.lua"))("FluxLogistics", FC)
+assert(loadfile("../_FluxUI/Mail/MailStorageTransfer.lua"))("_FluxUI", { MailStorageContext = FC, Flux = {} })
 local Transfer = FC.MailStorageTransfer
 
 local expected = "item:20749:0:0"
